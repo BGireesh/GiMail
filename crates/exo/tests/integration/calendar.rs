@@ -693,7 +693,10 @@ fn time_row(app: &Fixture, part: u8, rows: f32) -> Pos2 {
 }
 
 fn minutes(when: &(jiff::Zoned, jiff::Zoned)) -> i64 {
-    when.1.timestamp().duration_since(when.0.timestamp()).as_mins()
+    when.1
+        .timestamp()
+        .duration_since(when.0.timestamp())
+        .as_mins()
 }
 
 #[test]
@@ -735,7 +738,10 @@ fn a_new_events_day_is_picked_from_the_month_and_its_times_from_their_lists() {
     app.settle();
     app.key(Key::B);
     app.type_text("Lunch with Lena");
-    let opened = app.mail().calendar_form_when().expect("a new event has a time");
+    let opened = app
+        .mail()
+        .calendar_form_when()
+        .expect("a new event has a time");
     assert_eq!(minutes(&opened), 30);
 
     // A click on the date opens the month. A day there moves the event, keeping its length.
@@ -765,7 +771,11 @@ fn a_new_events_day_is_picked_from_the_month_and_its_times_from_their_lists() {
     let later = app.mail().calendar_form_when().expect("a time");
     assert_eq!(
         (
-            later.0.timestamp().duration_since(moved.0.timestamp()).as_mins(),
+            later
+                .0
+                .timestamp()
+                .duration_since(moved.0.timestamp())
+                .as_mins(),
             minutes(&later)
         ),
         (30, 30)
@@ -822,10 +832,27 @@ fn the_right_panes_new_event_opens_with_a_time_to_pick() {
     // `b` in the mail opens the right pane's form, half an hour from the next half hour today.
     app.key(Key::B);
     assert_eq!(app.mail().calendar_form(), Some(true));
-    let when = app.mail().calendar_form_when().expect("a new event has a time");
+    let when = app
+        .mail()
+        .calendar_form_when()
+        .expect("a new event has a time");
     let today = date(2026, 11, 17);
     assert_eq!((when.0.date(), minutes(&when)), (today, 30));
     app.type_text("Lunch with Lena");
+    // The pane is narrow, so `All day` sits under the times, clear of them.
+    let ctx = app.harness.ctx.clone();
+    let drawn = |part: u8| {
+        ctx.read_response(exo_ui::id(&ctx, when_part(part)))
+            .expect("the part is up")
+            .rect
+    };
+    assert!(
+        drawn(ALL_DAY).top() >= drawn(END_TIME).bottom(),
+        "{:?} {:?}",
+        drawn(ALL_DAY),
+        drawn(END_TIME)
+    );
+    assert!(drawn(ALL_DAY).right() <= ctx.content_rect().right());
     // Tab to Who, then to When's date. A typed date moves the event, and Save needs no more.
     app.key(Key::Tab);
     app.key(Key::Tab);

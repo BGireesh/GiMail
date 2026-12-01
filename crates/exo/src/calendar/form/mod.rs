@@ -458,7 +458,7 @@ impl EventForm {
     fn row_height(&self, field: Field, pane: bool) -> f32 {
         match field {
             Field::Guests => self.guests_row_height(pane),
-            Field::When if self.values.when.is_some() => when_edit::HEIGHT,
+            Field::When if self.values.when.is_some() => when_edit::height(pane),
             Field::When
                 if self.mode == Mode::Create
                     && self.when.zone.is_some()

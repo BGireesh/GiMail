@@ -21,6 +21,15 @@ use super::timezones::{ZoneField, ZoneInput};
 
 /// The field's two rows, 20px each and 12px apart (`gap: 12px`).
 pub const HEIGHT: f32 = 20.0 + ROW_GAP + 20.0;
+/// The field's height: its two rows, or three where it's `narrow` (the right pane's form), with
+/// `All day` on a row of its own between the times and the zone.
+pub const fn height(narrow: bool) -> f32 {
+    if narrow {
+        HEIGHT + ROW_GAP + 20.0
+    } else {
+        HEIGHT
+    }
+}
 const ROW_GAP: f32 = 12.0;
 /// The inputs: 12px/16px nudged `top: 1px` over `padding-bottom: 2px` and a 2px border,
 /// transparent until focused.
@@ -126,6 +135,9 @@ pub struct Shown<'a> {
     pub today: Date,
     /// The weekday weeks start on, for the months.
     pub week_start: Weekday,
+    /// Too narrow for `All day` beside the times (the right pane's form), so it takes a row of
+    /// its own under them, and the zone the row after.
+    pub narrow: bool,
 }
 
 impl WhenEdit {
@@ -328,18 +340,22 @@ impl WhenEdit {
             }
         }
 
-        // `All day` and its switch, at the row's end.
-        let right = at.x + width;
+        // `All day` and its switch, at the row's end, or where that's too narrow, on the row
+        // under it, from the left.
+        let second_row = at.y + 20.0 + ROW_GAP;
+        let label_width = SMALL_LINE.width(&ctx, "All day");
+        let (label_left, switch_left, all_day_top) = if shown.narrow {
+            (at.x, at.x + label_width + ALL_DAY_GAP, second_row)
+        } else {
+            let switch = at.x + width - exo_ui::SLIDER_SIZE.x;
+            (switch - ALL_DAY_GAP - label_width, switch, at.y)
+        };
         let switch = Rect::from_min_size(
-            pos2(right - exo_ui::SLIDER_SIZE.x, at.y - 1.0),
+            pos2(switch_left, all_day_top - 1.0),
             exo_ui::SLIDER_SIZE,
         );
-        let label_width = SMALL_LINE.width(&ctx, "All day");
         let label = Rect::from_min_size(
-            pos2(
-                switch.left() - ALL_DAY_GAP - label_width,
-                at.y + SMALL_NUDGE,
-            ),
+            pos2(label_left, all_day_top + SMALL_NUDGE),
             vec2(label_width, SMALL_LINE.line_height),
         );
         let toggle = ui
@@ -379,10 +395,15 @@ impl WhenEdit {
             changes.push(Change::AllDay);
         }
 
-        // The time zone, on the second row.
+        // The time zone, on the second row (the third, under `All day`, where it's narrow).
+        let zone_top = if shown.narrow {
+            second_row + 20.0 + ROW_GAP
+        } else {
+            second_row
+        };
         let zone_line = Rect::from_min_size(
-            pos2(at.x, at.y + 20.0 + ROW_GAP),
-            vec2(ZONE_WIDTH, INPUT.line_height),
+            pos2(at.x, zone_top),
+            vec2(ZONE_WIDTH.min(width), INPUT.line_height),
         );
         let iana = shown.start.time_zone().iana_name().map(str::to_owned);
         let field = ZoneField {
@@ -396,7 +417,11 @@ impl WhenEdit {
             show_rule: true,
             always_ruled: false,
             blur_on_pick: false,
-            list_width: ZONE_LIST_WIDTH,
+            list_width: if shown.narrow {
+                ZONE_LIST_WIDTH.min(width)
+            } else {
+                ZONE_LIST_WIDTH
+            },
             list_offset: super::timezones::DEFAULT_LIST_OFFSET,
             rows: super::timezones::ZoneRows::EDIT_EVENT,
         };
@@ -1148,6 +1173,7 @@ mod tests {
             all_day: false,
             today: start.date(),
             week_start: Weekday::Sunday,
+            narrow: false,
         };
         assert_eq!(
             parse_part_time("3p", Part::EndTime, &shown),
@@ -1175,6 +1201,7 @@ mod tests {
             all_day: false,
             today: start.date(),
             week_start: Weekday::Sunday,
+            narrow: false,
         };
         assert_eq!(
             parse_part_time("10a", Part::EndTime, &same_day),
@@ -1196,6 +1223,7 @@ mod tests {
             all_day: false,
             today: start.date(),
             week_start: Weekday::Sunday,
+            narrow: false,
         };
         let options = time_options(Part::EndTime, &shown);
         let labels: Vec<(&str, &str)> = options

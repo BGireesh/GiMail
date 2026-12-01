@@ -69,7 +69,7 @@ impl EventForm {
             if focus {
                 self.when_edit.focus_first();
             }
-            return self.edited_when(ui, value, shown);
+            return self.edited_when(ui, value, shown, row.pane);
         }
         let palette = exo_ui::palette(ui.ctx());
         let id = Field::When.id(ui.ctx());
@@ -143,7 +143,7 @@ impl EventForm {
     }
 
     /// An edited event's When, with its changes taken.
-    fn edited_when(&mut self, ui: &mut Ui, value: Rect, shown: &Shown<'_>) -> bool {
+    fn edited_when(&mut self, ui: &mut Ui, value: Rect, shown: &Shown<'_>, narrow: bool) -> bool {
         let Some((start, end)) = self.values.when.clone() else {
             return false;
         };
@@ -153,6 +153,7 @@ impl EventForm {
             all_day: self.values.all_day,
             today: shown.now.date(),
             week_start: shown.week_start,
+            narrow,
         };
         let (changes, focused) = self.when_edit.show(ui, value.min, value.width(), &edit);
         for change in changes {
