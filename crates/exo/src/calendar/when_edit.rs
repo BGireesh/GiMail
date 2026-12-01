@@ -350,10 +350,7 @@ impl WhenEdit {
             let switch = at.x + width - exo_ui::SLIDER_SIZE.x;
             (switch - ALL_DAY_GAP - label_width, switch, at.y)
         };
-        let switch = Rect::from_min_size(
-            pos2(switch_left, all_day_top - 1.0),
-            exo_ui::SLIDER_SIZE,
-        );
+        let switch = Rect::from_min_size(pos2(switch_left, all_day_top - 1.0), exo_ui::SLIDER_SIZE);
         let label = Rect::from_min_size(
             pos2(label_left, all_day_top + SMALL_NUDGE),
             vec2(label_width, SMALL_LINE.line_height),
