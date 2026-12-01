@@ -66,7 +66,9 @@ impl EventForm {
     ) -> bool {
         let shown = row.shown;
         if self.mode == Mode::Edit || self.values.when.is_some() {
-            if focus {
+            // A new event's When takes the keyboard on its date. An edited one's parts are asked
+            // for by name ([`EventForm::focus`]).
+            if focus && self.mode == Mode::Create {
                 self.when_edit.focus_first();
             }
             return self.edited_when(ui, value, shown, row.pane);

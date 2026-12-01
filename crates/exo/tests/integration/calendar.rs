@@ -800,6 +800,40 @@ fn a_new_events_day_is_picked_from_the_month_and_its_times_from_their_lists() {
 }
 
 #[test]
+fn a_date_typed_before_a_click_on_save_is_kept_and_escape_closes_the_month_first() {
+    let mut app = start("calendar-when-blur");
+    app.key(Key::Num2);
+    app.settle();
+    app.key(Key::B);
+    app.type_text("Lunch with Lena");
+    let opened = app.mail().calendar_form_when().expect("a time");
+    // Tab to Who, then to When's date, whose month opens. Escape closes the month, not the form.
+    app.key(Key::Tab);
+    app.key(Key::Tab);
+    app.key(Key::Escape);
+    assert_eq!(app.mail().calendar_form(), Some(true));
+    assert_eq!(app.mail().calendar_prompt(), None);
+    // A date typed and left with a click on Save, without Enter, is the event's.
+    click_widget(&mut app, when_part(START_DATE));
+    app.press(Key::A, CMD);
+    app.type_text("nov 20");
+    click_widget(&mut app, ("calendar-form-button", "Save"));
+    assert_eq!(app.mail().calendar_form(), None);
+    let friday = date(2026, 11, 20);
+    let time = opened.0.strftime("%-I:%M %p").to_string();
+    assert!(
+        shown_on(&app, friday).contains(&format!("Lunch with Lena {time}")),
+        "{:?}",
+        shown_on(&app, friday)
+    );
+    assert!(
+        !shown_on(&app, opened.0.date())
+            .iter()
+            .any(|event| event.starts_with("Lunch with Lena"))
+    );
+}
+
+#[test]
 fn a_new_event_is_made_all_day_with_its_switch() {
     let mut app = start("calendar-when-all-day");
     app.key(Key::Num2);
@@ -853,9 +887,26 @@ fn the_right_panes_new_event_opens_with_a_time_to_pick() {
         drawn(END_TIME)
     );
     assert!(drawn(ALL_DAY).right() <= ctx.content_rect().right());
-    // Tab to Who, then to When's date. A typed date moves the event, and Save needs no more.
+    // The month opened from the pane's date stays inside the window.
     app.key(Key::Tab);
     app.key(Key::Tab);
+    let saturday = ctx
+        .read_response(
+            exo_ui::id(&ctx, when_part(START_DATE))
+                .with("month")
+                .with(("day", date(2026, 11, 21))),
+        )
+        .expect("the month is open")
+        .rect;
+    assert!(
+        saturday.right() <= ctx.content_rect().right(),
+        "{saturday:?}"
+    );
+    app.key(Key::Escape);
+    assert_eq!(app.mail().calendar_form(), Some(true));
+    click_widget(&mut app, when_part(START_DATE));
+    app.press(Key::A, CMD);
+    // A typed date moves the event, and Save needs no more.
     app.type_text("nov 19");
     app.key(Key::Enter);
     let moved = app.mail().calendar_form_when().expect("a time");

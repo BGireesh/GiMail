@@ -121,8 +121,16 @@ impl crate::Mail {
         guests: Vec<(Option<String>, String)>,
         date: jiff::civil::Date,
     ) {
+        // Past 23:30 the next half hour is tomorrow's, so it takes the day's last instead.
         let now = self.now.clone();
-        let mut values = self.calendar_new_values(next_half_hour(date, &now), false);
+        let when = next_half_hour(date, &now)
+            .filter(|(start, _)| start.date() == date)
+            .or_else(|| {
+                let start = date.at(23, 30, 0, 0).to_zoned(now.time_zone().clone()).ok()?;
+                let end = start.checked_add(30.minutes()).ok()?;
+                Some((start, end))
+            });
+        let mut values = self.calendar_new_values(when, false);
         values.title = title;
         values.guests = guests
             .into_iter()
@@ -183,8 +191,8 @@ impl crate::Mail {
         self.calendar.form = Some(form);
     }
 
-    /// `b` (and `shift+b`): in the week view, a half hour from the next half hour on its day, and
-    /// elsewhere the right pane's empty form.
+    /// `b` (and `shift+b`): a half hour from the next half hour, in the week view on its day, and
+    /// elsewhere in the right pane's form on the pane's day.
     pub(super) fn calendar_new_event(&mut self, now: &Zoned) {
         let Some(active) = self.calendar_week() else {
             self.calendar_create(None, false, false);
@@ -580,15 +588,17 @@ impl crate::Mail {
         }) {
             form.away = !pane.contains(at);
         }
-        let day_before = form.values.when.as_ref().map(|(start, _)| start.date());
+        // The draft's day as the calendar shows it, which is here's, whatever zone its times are in.
+        let draft_day = |form: &EventForm| {
+            form.values
+                .when
+                .as_ref()
+                .map(|(start, _)| start.with_time_zone(now.time_zone().clone()).date())
+        };
+        let day_before = draft_day(form);
         form.show(ui, form_rect, &shown, true);
-        // The day follows a date picked in When.
-        let picked_day = form
-            .values
-            .when
-            .as_ref()
-            .map(|(start, _)| start.date())
-            .filter(|day| Some(*day) != day_before);
+        // The day follows a date (or a zone) picked in When.
+        let picked_day = draft_day(form).filter(|day| Some(*day) != day_before);
         let clicked = form.footer(ui, footer, true);
         let hint = form::paint_away_hint(ui, pos2(form_rect.left(), form_rect.bottom()), form.away);
         // The day under the form, from the form's bottom (the hint's) to the footer's top. It's
@@ -862,4 +872,40 @@ fn next_half_hour(date: jiff::civil::Date, now: &Zoned) -> Option<(Zoned, Zoned)
         .ok()?;
     let end = start.checked_add(30.minutes()).ok()?;
     Some((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(time: &str) -> Zoned {
+        format!("{time}[America/New_York]").parse().expect("a time")
+    }
+
+    fn times(when: Option<(Zoned, Zoned)>) -> (String, String) {
+        let (start, end) = when.expect("a time");
+        (
+            start.strftime("%F %H:%M").to_string(),
+            end.strftime("%F %H:%M").to_string(),
+        )
+    }
+
+    #[test]
+    fn a_new_event_starts_at_the_next_half_hour_for_half_an_hour() {
+        let day = jiff::civil::date(2026, 11, 19);
+        for (now, start, end) in [
+            ("2026-11-17T09:00", "2026-11-19 09:00", "2026-11-19 09:30"),
+            ("2026-11-17T09:01", "2026-11-19 09:30", "2026-11-19 10:00"),
+            ("2026-11-17T09:30", "2026-11-19 09:30", "2026-11-19 10:00"),
+            ("2026-11-17T09:31", "2026-11-19 10:00", "2026-11-19 10:30"),
+            // Past 23:30 it's the day after's first.
+            ("2026-11-17T23:45", "2026-11-20 00:00", "2026-11-20 00:30"),
+        ] {
+            assert_eq!(
+                times(next_half_hour(day, &at(now))),
+                (start.to_owned(), end.to_owned()),
+                "{now}"
+            );
+        }
+    }
 }
