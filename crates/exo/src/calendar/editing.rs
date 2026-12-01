@@ -49,13 +49,19 @@ impl crate::Mail {
     }
 
     /// A new event's form for `when` (in the week view when `week`), on the primary calendar.
-    /// Over an open form that would lose something, asks first.
+    /// With no time given it starts at the next half hour on the right pane's day (today, with no
+    /// day up), so its date and times are there to pick. Over an open form that would lose
+    /// something, asks first.
     pub(super) fn calendar_create(
         &mut self,
         when: Option<(Zoned, Zoned)>,
         all_day: bool,
         week: bool,
     ) {
+        let when = when.or_else(|| {
+            let now = self.now.clone();
+            next_half_hour(self.calendar_day().unwrap_or(now.date()), &now)
+        });
         let mut form = EventForm::create(self.calendar_new_values(when, all_day), week);
         form.auto_meeting = self.calendar_auto_meeting();
         self.calendar_open_form(form);
@@ -108,14 +114,15 @@ impl crate::Mail {
 
     /// A click on a date in a message opens the right pane's new event titled `title` (the
     /// conversation's subject) with `guests` (its people, as name and address), over the day
-    /// `date` (the one the date's hover showed). When stays empty.
+    /// `date` (the one the date's hover showed), at the next half hour there.
     pub(crate) fn calendar_create_for_thread(
         &mut self,
         title: String,
         guests: Vec<(Option<String>, String)>,
         date: jiff::civil::Date,
     ) {
-        let mut values = self.calendar_new_values(None, false);
+        let now = self.now.clone();
+        let mut values = self.calendar_new_values(next_half_hour(date, &now), false);
         values.title = title;
         values.guests = guests
             .into_iter()
@@ -183,32 +190,7 @@ impl crate::Mail {
             self.calendar_create(None, false, false);
             return;
         };
-        let minutes = now.minute();
-        let (mut hour, rounded) = (
-            now.hour(),
-            if minutes == 0 {
-                0
-            } else if minutes <= 30 {
-                30
-            } else {
-                60
-            },
-        );
-        let mut date = active;
-        if rounded == 60 {
-            hour += 1;
-            if hour >= 24 {
-                hour = 0;
-                date = date.tomorrow().unwrap_or(date);
-            }
-        }
-        let start = date
-            .at(hour, (rounded % 60) as i8, 0, 0)
-            .to_zoned(now.time_zone().clone())
-            .ok();
-        let when =
-            start.and_then(|start| start.checked_add(30.minutes()).ok().map(|end| (start, end)));
-        self.calendar_create(when, false, true);
+        self.calendar_create(next_half_hour(active, now), false, true);
     }
 
     /// Event `key`'s form, with `field` focused.
@@ -598,7 +580,15 @@ impl crate::Mail {
         }) {
             form.away = !pane.contains(at);
         }
+        let day_before = form.values.when.as_ref().map(|(start, _)| start.date());
         form.show(ui, form_rect, &shown, true);
+        // The day follows a date picked in When.
+        let picked_day = form
+            .values
+            .when
+            .as_ref()
+            .map(|(start, _)| start.date())
+            .filter(|day| Some(*day) != day_before);
         let clicked = form.footer(ui, footer, true);
         let hint = form::paint_away_hint(ui, pos2(form_rect.left(), form_rect.bottom()), form.away);
         // The day under the form, from the form's bottom (the hint's) to the footer's top. It's
@@ -617,6 +607,9 @@ impl crate::Mail {
             pos2(pane.left(), form_rect.bottom() + hint + spacing),
             pos2(pane.right(), footer.top()),
         );
+        if picked_day.is_some() {
+            self.calendar.form_day = picked_day;
+        }
         let grid = super::grid::Grid {
             days: &days,
             events: &events,
@@ -840,4 +833,33 @@ impl crate::Mail {
             .append_pair("src", &values.calendar);
         self.open_url(link.as_str());
     }
+}
+
+/// Half an hour from the next half hour by `now`'s clock, on `date` (the day after, past 23:30).
+fn next_half_hour(date: jiff::civil::Date, now: &Zoned) -> Option<(Zoned, Zoned)> {
+    let minutes = now.minute();
+    let (mut hour, rounded) = (
+        now.hour(),
+        if minutes == 0 {
+            0
+        } else if minutes <= 30 {
+            30
+        } else {
+            60
+        },
+    );
+    let mut date = date;
+    if rounded == 60 {
+        hour += 1;
+        if hour >= 24 {
+            hour = 0;
+            date = date.tomorrow().unwrap_or(date);
+        }
+    }
+    let start = date
+        .at(hour, (rounded % 60) as i8, 0, 0)
+        .to_zoned(now.time_zone().clone())
+        .ok()?;
+    let end = start.checked_add(30.minutes()).ok()?;
+    Some((start, end))
 }

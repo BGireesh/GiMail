@@ -323,7 +323,7 @@ impl EventForm {
     pub fn focus(&mut self, field: Field) {
         self.away = false;
         self.focus = Some(field);
-        if field == Field::When && self.mode == Mode::Edit {
+        if field == Field::When && (self.mode == Mode::Edit || self.values.when.is_some()) {
             self.when_edit.focus(when_edit::Part::StartDate);
         }
     }
@@ -335,7 +335,7 @@ impl EventForm {
             || (!self.guest_input.trim().is_empty() && self.focused == Some(Field::Guests))
             || (self.typing_when() && !self.when.text.is_empty())
             || (!self.calendar_input.is_empty() && self.focused == Some(Field::Calendar))
-            || (self.mode == Mode::Edit && self.when_edit.has_dropdown())
+            || self.when_edit.has_dropdown()
             || self.location_query().is_some()
     }
 
@@ -415,10 +415,9 @@ impl EventForm {
         }
         let (start, end) = self.values.when.clone()?;
         let tz = now.time_zone();
-        // An edited event's times put in another zone are labelled in it.
-        let zone = match self.mode {
-            Mode::Create => self.when.zone.clone(),
-            Mode::Edit => (start.time_zone() != tz && !self.values.all_day).then(|| {
+        // Times put in another zone are labelled in it.
+        let zone = self.when.zone.clone().or_else(|| {
+            (start.time_zone() != tz && !self.values.all_day).then(|| {
                 crate::time_suggest::ZoneTime {
                     label: String::new(),
                     tz: Some(start.time_zone().clone()),
@@ -431,8 +430,8 @@ impl EventForm {
                         .to_zoned(tz.clone())
                         .map_or(end.timestamp(), |at| at.timestamp()),
                 }
-            }),
-        };
+            })
+        });
         Some((
             start.with_time_zone(tz.clone()),
             end.with_time_zone(tz.clone()),
@@ -459,15 +458,13 @@ impl EventForm {
     fn row_height(&self, field: Field, pane: bool) -> f32 {
         match field {
             Field::Guests => self.guests_row_height(pane),
+            Field::When if self.values.when.is_some() => when_edit::HEIGHT,
             Field::When
                 if self.mode == Mode::Create
                     && self.when.zone.is_some()
                     && self.values.when.is_some() =>
             {
                 ROW + when::ZONE_LINE
-            }
-            Field::When if self.mode == Mode::Edit && self.values.when.is_some() => {
-                when_edit::HEIGHT
             }
             // The editor's lines, its padding and border (as last laid out).
             Field::About => self.about_height + 2.0 + UNDERLINE,

@@ -54,8 +54,9 @@ pub(super) struct InputSpec<'a> {
 }
 
 impl EventForm {
-    /// When: for a new event, the typed time with its suggestions listed across the `form`, and
-    /// for an edit, the event's dates, times and zone ([`when_edit::WhenEdit`]).
+    /// When: the event's dates, times and zone ([`when_edit::WhenEdit`]), for a new event as for
+    /// an edit. A new event without a time yet has the typed time with its suggestions listed
+    /// across the `form` instead, though every way of opening the form gives it one.
     pub(super) fn when_row(
         &mut self,
         ui: &mut Ui,
@@ -64,7 +65,10 @@ impl EventForm {
         row: &mut RowContext<'_, '_>,
     ) -> bool {
         let shown = row.shown;
-        if self.mode == Mode::Edit {
+        if self.mode == Mode::Edit || self.values.when.is_some() {
+            if focus {
+                self.when_edit.focus_first();
+            }
             return self.edited_when(ui, value, shown);
         }
         let palette = exo_ui::palette(ui.ctx());

@@ -662,31 +662,177 @@ fn an_event_made_offline_waits_through_a_quit_and_goes_once_online() {
     assert_eq!((made("Lunch with Lena"), made("Coffee with Sam")), (1, 0));
 }
 
+/// A part of When's date and time fields, as `when_edit::Part` numbers them.
+const START_DATE: u8 = 0;
+const START_TIME: u8 = 1;
+const END_TIME: u8 = 2;
+const ALL_DAY: u8 = 4;
+
+fn when_part(part: u8) -> (&'static str, u8) {
+    ("calendar-when-edit", part)
+}
+
+/// The row `rows` under the top one of the time list open under When's `part`: the list hangs
+/// 16px under the field's line, its first item 6px down, each 32px.
+fn time_row(app: &Fixture, part: u8, rows: f32) -> Pos2 {
+    let ctx = app.harness.ctx.clone();
+    let field = ctx
+        .read_response(exo_ui::id(&ctx, when_part(part)))
+        .expect("the time field is up")
+        .rect;
+    Pos2::new(
+        field.left() + 20.0,
+        field.bottom() + 16.0 + 6.0 + 32.0 * (rows + 0.5),
+    )
+}
+
+fn minutes(when: &(jiff::Zoned, jiff::Zoned)) -> i64 {
+    when.1.timestamp().duration_since(when.0.timestamp()).as_mins()
+}
+
 #[test]
-fn a_new_events_time_is_typed() {
+fn a_new_events_date_and_times_are_typed_in_their_fields() {
     let mut app = start("calendar-when");
     app.key(Key::Num2);
     app.settle();
     app.key(Key::B);
     app.type_text("Lunch with Lena");
-    // Tab to Who, then to When, whose text is the draft's time.
+    // Tab to Who, then to When's date. Enter takes a typed date and moves on to the start's
+    // time, then its end.
     app.key(Key::Tab);
     app.key(Key::Tab);
-    app.press(Key::A, CMD);
-    app.type_text("blah");
+    app.type_text("nov 20");
     app.key(Key::Enter);
-    assert_eq!(app.mail().calendar_form(), Some(true), "nothing to take");
-    app.press(Key::A, CMD);
-    app.type_text("tomorrow 2pm");
+    app.type_text("2p");
     app.key(Key::Enter);
+    app.type_text("3p");
+    app.key(Key::Enter);
+    let when = app.mail().calendar_form_when().expect("a time");
+    assert_eq!(
+        (when.0.date(), when.0.hour(), when.1.hour(), minutes(&when)),
+        (date(2026, 11, 20), 14, 15, 60)
+    );
     app.press(Key::Enter, CMD);
     assert_eq!(app.mail().calendar_form(), None);
-    let wednesday = date(2026, 11, 18);
+    let friday = date(2026, 11, 20);
     assert!(
-        shown_on(&app, wednesday).contains(&"Lunch with Lena 2:00 PM".to_owned()),
+        shown_on(&app, friday).contains(&"Lunch with Lena 2:00 PM".to_owned()),
         "{:?}",
-        shown_on(&app, wednesday)
+        shown_on(&app, friday)
     );
+}
+
+#[test]
+fn a_new_events_day_is_picked_from_the_month_and_its_times_from_their_lists() {
+    let mut app = start("calendar-when-pick");
+    app.key(Key::Num2);
+    app.settle();
+    app.key(Key::B);
+    app.type_text("Lunch with Lena");
+    let opened = app.mail().calendar_form_when().expect("a new event has a time");
+    assert_eq!(minutes(&opened), 30);
+
+    // A click on the date opens the month. A day there moves the event, keeping its length.
+    click_widget(&mut app, when_part(START_DATE));
+    let ctx = app.harness.ctx.clone();
+    let friday = date(2026, 11, 20);
+    let day = ctx
+        .read_response(
+            exo_ui::id(&ctx, when_part(START_DATE))
+                .with("month")
+                .with(("day", friday)),
+        )
+        .expect("the month is open")
+        .rect;
+    app.click(day.center());
+    let moved = app.mail().calendar_form_when().expect("a time");
+    assert_eq!(
+        (moved.0.date(), moved.0.time(), minutes(&moved)),
+        (friday, opened.0.time(), 30)
+    );
+
+    // The start's list opens at its time. Two rows down is half an hour later, and the end
+    // follows.
+    click_widget(&mut app, when_part(START_TIME));
+    let row = time_row(&app, START_TIME, 2.0);
+    app.click(row);
+    let later = app.mail().calendar_form_when().expect("a time");
+    assert_eq!(
+        (
+            later.0.timestamp().duration_since(moved.0.timestamp()).as_mins(),
+            minutes(&later)
+        ),
+        (30, 30)
+    );
+
+    // The end's list starts a quarter of an hour after the start and opens at the end. Two rows
+    // down makes the event an hour long, and the start stays.
+    click_widget(&mut app, when_part(END_TIME));
+    let row = time_row(&app, END_TIME, 2.0);
+    app.click(row);
+    let longer = app.mail().calendar_form_when().expect("a time");
+    assert_eq!((longer.0.clone(), minutes(&longer)), (later.0.clone(), 60));
+
+    app.press(Key::Enter, CMD);
+    assert_eq!(app.mail().calendar_form(), None);
+    let time = longer.0.strftime("%-I:%M %p").to_string();
+    assert!(
+        shown_on(&app, friday).contains(&format!("Lunch with Lena {time}")),
+        "{:?}",
+        shown_on(&app, friday)
+    );
+}
+
+#[test]
+fn a_new_event_is_made_all_day_with_its_switch() {
+    let mut app = start("calendar-when-all-day");
+    app.key(Key::Num2);
+    app.settle();
+    app.key(Key::B);
+    app.type_text("Offsite");
+    let opened = app.mail().calendar_form_when().expect("a time");
+    assert_eq!(app.mail().calendar_form_all_day(), Some(false));
+    click_widget(&mut app, when_part(ALL_DAY));
+    assert_eq!(app.mail().calendar_form_all_day(), Some(true));
+    let when = app.mail().calendar_form_when().expect("a time");
+    assert_eq!(
+        (when.0.date(), when.1.date()),
+        (opened.0.date(), opened.0.date().tomorrow().expect("a day"))
+    );
+    app.press(Key::Enter, CMD);
+    assert_eq!(app.mail().calendar_form(), None);
+    assert!(
+        shown_on(&app, opened.0.date())
+            .iter()
+            .any(|event| event.starts_with("Offsite")),
+        "{:?}",
+        shown_on(&app, opened.0.date())
+    );
+}
+
+#[test]
+fn the_right_panes_new_event_opens_with_a_time_to_pick() {
+    let mut app = start("calendar-when-pane");
+    // `b` in the mail opens the right pane's form, half an hour from the next half hour today.
+    app.key(Key::B);
+    assert_eq!(app.mail().calendar_form(), Some(true));
+    let when = app.mail().calendar_form_when().expect("a new event has a time");
+    let today = date(2026, 11, 17);
+    assert_eq!((when.0.date(), minutes(&when)), (today, 30));
+    app.type_text("Lunch with Lena");
+    // Tab to Who, then to When's date. A typed date moves the event, and Save needs no more.
+    app.key(Key::Tab);
+    app.key(Key::Tab);
+    app.type_text("nov 19");
+    app.key(Key::Enter);
+    let moved = app.mail().calendar_form_when().expect("a time");
+    assert_eq!(
+        (moved.0.date(), moved.0.time(), minutes(&moved)),
+        (date(2026, 11, 19), when.0.time(), 30)
+    );
+    app.press(Key::Enter, CMD);
+    assert_eq!(app.mail().calendar_prompt(), None, "nothing more to ask");
+    assert_eq!(app.mail().calendar_form(), None);
 }
 
 #[test]

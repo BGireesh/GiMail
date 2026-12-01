@@ -134,6 +134,11 @@ impl WhenEdit {
         self.focus = Some(part);
     }
 
+    /// Takes the keyboard to the start's date on the next frame, unless a part was asked for.
+    pub fn focus_first(&mut self) {
+        self.focus.get_or_insert(Part::StartDate);
+    }
+
     /// Whether a list or month is open, which Escape closes first.
     pub fn has_dropdown(&self) -> bool {
         self.start_time.open

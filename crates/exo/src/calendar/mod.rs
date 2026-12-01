@@ -472,6 +472,11 @@ impl crate::Mail {
         self.calendar.form.as_ref()?.values.when.clone()
     }
 
+    /// Whether the open form's event is all day (for tests).
+    pub fn calendar_form_all_day(&self) -> Option<bool> {
+        Some(self.calendar.form.as_ref()?.values.all_day)
+    }
+
     /// Meet's guests' addresses, in the order they were added (for tests).
     pub fn calendar_meet_guests(&self) -> Vec<String> {
         self.calendar
