@@ -126,7 +126,10 @@ impl crate::Mail {
         let when = next_half_hour(date, &now)
             .filter(|(start, _)| start.date() == date)
             .or_else(|| {
-                let start = date.at(23, 30, 0, 0).to_zoned(now.time_zone().clone()).ok()?;
+                let start = date
+                    .at(23, 30, 0, 0)
+                    .to_zoned(now.time_zone().clone())
+                    .ok()?;
                 let end = start.checked_add(30.minutes()).ok()?;
                 Some((start, end))
             });

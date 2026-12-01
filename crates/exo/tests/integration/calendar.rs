@@ -800,7 +800,7 @@ fn a_new_events_day_is_picked_from_the_month_and_its_times_from_their_lists() {
 }
 
 #[test]
-fn a_date_typed_before_a_click_on_save_is_kept_and_escape_closes_the_month_first() {
+fn a_date_typed_before_a_click_elsewhere_is_kept_and_escape_closes_the_month_first() {
     let mut app = start("calendar-when-blur");
     app.key(Key::Num2);
     app.settle();
@@ -813,13 +813,17 @@ fn a_date_typed_before_a_click_on_save_is_kept_and_escape_closes_the_month_first
     app.key(Key::Escape);
     assert_eq!(app.mail().calendar_form(), Some(true));
     assert_eq!(app.mail().calendar_prompt(), None);
-    // A date typed and left with a click on Save, without Enter, is the event's.
+    // A date typed and left with a click elsewhere (the start's time, which the month doesn't
+    // cover), without Enter, is the event's.
     click_widget(&mut app, when_part(START_DATE));
     app.press(Key::A, CMD);
     app.type_text("nov 20");
-    click_widget(&mut app, ("calendar-form-button", "Save"));
-    assert_eq!(app.mail().calendar_form(), None);
+    click_widget(&mut app, when_part(START_TIME));
     let friday = date(2026, 11, 20);
+    let moved = app.mail().calendar_form_when().expect("a time");
+    assert_eq!((moved.0.date(), moved.0.time()), (friday, opened.0.time()));
+    app.press(Key::Enter, CMD);
+    assert_eq!(app.mail().calendar_form(), None);
     let time = opened.0.strftime("%-I:%M %p").to_string();
     assert!(
         shown_on(&app, friday).contains(&format!("Lunch with Lena {time}")),
