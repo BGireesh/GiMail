@@ -12,13 +12,9 @@ use support::{Fixture, start};
 const FOOTER_CALENDAR: Pos2 = Pos2::new(1217.0, 777.0);
 /// The day view's next-day chevron at 1280×800 (1105.8,72 20×24).
 const NEXT_DAY: Pos2 = Pos2::new(1115.0, 84.0);
-/// The week's new event form's Repeat at 1280×800 (543,369 85×20), and the day view's Today
-/// (1210,72 24×19) and `+` (1234,72 19×19).
-const REPEAT: Pos2 = Pos2::new(570.0, 378.0);
+/// The day view's Today (1210,72 24×19) and `+` (1234,72 19×19) at 1280×800.
 const DAY_TODAY: Pos2 = Pos2::new(1222.0, 81.0);
 const DAY_CREATE: Pos2 = Pos2::new(1244.0, 81.0);
-/// The week's new event form's `Add a meeting link` at 1280×800.
-const MEETING: Pos2 = Pos2::new(600.0, 409.0);
 /// In the week view at 1280×800: the rail's Calendar, Thursday's 2pm `Calloway: Atlas feedback
 /// call`, and its details' `Yes`.
 const RAIL_CALENDAR: Pos2 = Pos2::new(20.0, 112.0);
@@ -452,6 +448,16 @@ fn drag(app: &mut Fixture, from: Pos2, to: Pos2) {
     });
     app.harness.run_steps(1);
     app.settle();
+}
+
+/// Clicks the open event form's Repeat (`repeat`) or meeting link (`meeting`) where it was drawn.
+fn click_form_row(app: &mut Fixture, row: &str) {
+    let ctx = app.harness.ctx.clone();
+    let rect = app
+        .mail()
+        .calendar_form_row(&ctx, row)
+        .expect("the form's row is up");
+    app.click(rect.center());
 }
 
 fn shown_on(app: &Fixture, day: jiff::civil::Date) -> Vec<String> {
@@ -1390,7 +1396,7 @@ fn a_new_event_repeats_and_shows_its_instances_at_once() {
         Some(("Does not repeat".to_owned(), false))
     );
     // The presets, for the draft's Tuesday: Weekly on Tuesday is the third.
-    app.click(REPEAT);
+    click_form_row(&mut app, "repeat");
     app.key(Key::ArrowDown);
     app.key(Key::ArrowDown);
     app.key(Key::Enter);
@@ -1452,7 +1458,7 @@ fn a_click_opens_the_meeting_links_and_enter_takes_google_meet() {
     app.settle();
     app.key(Key::B);
     assert_eq!(app.mail().calendar_form_new_meet(), Some(false));
-    app.click(MEETING);
+    click_form_row(&mut app, "meeting");
     app.key(Key::Enter);
     assert_eq!(app.mail().calendar_form_new_meet(), Some(true));
 }
@@ -1463,7 +1469,7 @@ fn repeat_s_custom_dialog_makes_a_rule_and_escape_closes_it() {
     app.key(Key::Num2);
     app.settle();
     app.key(Key::B);
-    app.click(REPEAT);
+    click_form_row(&mut app, "repeat");
     for _ in 0..6 {
         app.key(Key::ArrowDown);
     }
@@ -1480,7 +1486,7 @@ fn repeat_s_custom_dialog_makes_a_rule_and_escape_closes_it() {
         "Escape closes it, not the form"
     );
     assert_eq!(app.mail().calendar_form(), Some(true));
-    app.click(REPEAT);
+    click_form_row(&mut app, "repeat");
     for _ in 0..6 {
         app.key(Key::ArrowDown);
     }
@@ -1500,7 +1506,7 @@ fn tab_goes_through_the_custom_dialogs_fields() {
     app.key(Key::Num2);
     app.settle();
     app.key(Key::B);
-    app.click(REPEAT);
+    click_form_row(&mut app, "repeat");
     for _ in 0..6 {
         app.key(Key::ArrowDown);
     }

@@ -52,9 +52,6 @@ fn at(day: usize, hour: f32) -> Pos2 {
     )
 }
 
-/// Week's new-event form controls at 1280×800.
-const REPEAT: Pos2 = pos2(570.0, 378.0);
-const MEETING: Pos2 = pos2(600.0, 409.0);
 /// Thursday's 2pm `Calloway: Atlas feedback call` and its details' `Yes`.
 const CALLOWAY: Pos2 = pos2(660.0, 520.0);
 const YES: Pos2 = pos2(271.0, 754.0);
@@ -70,6 +67,16 @@ fn palette(app: &mut Fixture, query: &str) {
         .push(Event::Text(query.to_owned()));
     app.harness.run_steps(1);
     app.key(Key::Enter);
+}
+
+/// Clicks the open event form's Repeat (`repeat`) or meeting link (`meeting`) where it was drawn.
+fn click_form_row(app: &mut Fixture, row: &str) {
+    let ctx = app.harness.ctx.clone();
+    let rect = app
+        .mail()
+        .calendar_form_row(&ctx, row)
+        .expect("the form's row is up");
+    app.click(rect.center());
 }
 
 fn shown_on(app: &Fixture, day: jiff::civil::Date) -> Vec<String> {
@@ -254,7 +261,7 @@ fn outlook_create_event_with_teams_link_and_default_meeting_setting() {
     assert_eq!(app.mail().calendar_form_new_meet(), Some(false));
 
     // Clicking Meeting dropdown and pressing Enter selects Microsoft Teams (not Google Meet).
-    app.click(MEETING);
+    click_form_row(&mut app, "meeting");
     app.key(Key::Enter);
     assert_eq!(app.mail().calendar_form_new_teams(), Some(true));
     assert_eq!(app.mail().calendar_form_new_meet(), Some(false));
@@ -450,7 +457,7 @@ fn outlook_recurring_create_and_split_this_and_following() {
     // Create a weekly recurring event on Outlook.
     app.key(Key::B);
     app.type_text("Outlook Standup");
-    app.click(REPEAT);
+    click_form_row(&mut app, "repeat");
     app.key(Key::ArrowDown);
     app.key(Key::ArrowDown);
     app.key(Key::Enter);
