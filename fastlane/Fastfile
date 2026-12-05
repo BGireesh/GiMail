@@ -33,7 +33,8 @@ lane :release do
 
   begin
     match(type: "developer_id", platform: "macos", readonly: true, skip_provisioning_profiles: true)
-    sign(app, "Developer ID Application", hardened: true)
+    # The hardened runtime lets Exo use the microphone, for recording a meeting, only with this.
+    sign(app, "Developer ID Application", hardened: true, entitlements: File.join(__dir__, "Exo.entitlements"))
     app_store_connect_api_key
     notarize(package: app, print_log: true)
     sh("xcrun", "stapler", "validate", app)
@@ -120,6 +121,7 @@ def info_plist(version)
     "NSPrefersDisplaySafeAreaCompatibilityMode" => false,
     "LSApplicationCategoryType" => "public.app-category.productivity",
     "NSDownloadsFolderUsageDescription" => "Exo saves the attachments you download to your Downloads folder.",
+    "NSMicrophoneUsageDescription" => "Exo records your microphone when you record a meeting, so your side of the call is in the recording.",
     "CFBundleURLTypes" => [
       { "CFBundleTypeRole" => "Viewer", "CFBundleURLName" => "Exo", "CFBundleURLSchemes" => ["exo"] },
       { "CFBundleTypeRole" => "Editor", "CFBundleURLName" => "Email", "CFBundleURLSchemes" => ["mailto"] },
@@ -140,8 +142,9 @@ def disk_image(app, version)
   image
 end
 
-def sign(path, identity, hardened: false, timestamped: hardened)
+def sign(path, identity, hardened: false, timestamped: hardened, entitlements: nil)
   flags = (hardened ? ["--options", "runtime"] : []) + (timestamped ? ["--timestamp"] : [])
+  flags += ["--entitlements", entitlements] if entitlements
   sh("codesign", "--force", "--sign", identity, *flags, path)
   sh("codesign", "--verify", "--strict", "--deep", path)
 end

@@ -392,6 +392,36 @@ impl Fixture {
         self.dir.0.join(name)
     }
 
+    /// Links the film at `path` to the calendar event `key`, as recording that meeting now would
+    /// have, and runs a frame.
+    pub fn add_recording(&mut self, key: &str, path: &Path) {
+        let started = self.now.lock().expect("the clock's lock").timestamp();
+        self.add_recording_at(key, path, started);
+    }
+
+    /// Links the film at `path`, begun at `started`, to the calendar event `key`, and runs a
+    /// frame.
+    pub fn add_recording_at(&mut self, key: &str, path: &Path, started: jiff::Timestamp) {
+        self.mail()
+            .calendar_add_recording_for_test(key, path.to_owned(), started);
+        self.harness.run_steps(1);
+    }
+
+    /// Links the film at `path` to the meeting the account has under way at `at`, as a recording
+    /// started then would be, and runs a frame. Returns the account and the event's key it was
+    /// linked by, or `None` when no meeting is under way then.
+    pub fn record_at(&mut self, path: &Path, at: jiff::Timestamp) -> Option<(String, String)> {
+        let linked = self.mail().calendar_record_for_test(path.to_owned(), at);
+        self.harness.run_steps(1);
+        linked
+    }
+
+    /// Has Calendar Settings offer its `Recordings folder` row, whatever this Mac's macOS.
+    pub fn offer_recordings(&mut self) {
+        self.mail().calendar_offer_recordings_for_test();
+        self.harness.run_steps(1);
+    }
+
     /// Runs frames until the app has nothing in flight and animations (such as the 550 ms
     /// slide-out) are over. While waiting on background work, egui's virtual clock is held steady
     /// so heavy parallel load doesn't advance past short UI timers; once idle, virtual time jumps

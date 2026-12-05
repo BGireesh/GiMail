@@ -613,6 +613,83 @@ impl crate::Mail {
         self.calendar_rule_line(&event, &source)
     }
 
+    /// The key of the open details' event (for tests).
+    pub fn calendar_details_key(&self) -> Option<String> {
+        Some(self.calendar.details.as_ref()?.key.clone())
+    }
+
+    /// The file names of the recordings the open details list, oldest first (for tests).
+    pub fn calendar_details_recordings(&self) -> Vec<String> {
+        let Some(details) = &self.calendar.details else {
+            return Vec::new();
+        };
+        let guest = self.calendar_detailed(&details.key, &self.now).is_none();
+        self.calendar_recordings(&details.key, guest)
+            .iter()
+            .filter_map(|entry| entry.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Which of the open details' recordings shows, by its place in the list (for tests).
+    pub fn calendar_details_recording_selected(&self) -> Option<usize> {
+        Some(self.calendar.details.as_ref()?.recording())
+    }
+
+    /// Links the film at `path`, begun at `started`, to the event `key` of this account, as
+    /// recording that meeting would have (for tests, where nothing records).
+    pub fn calendar_add_recording_for_test(
+        &self,
+        key: &str,
+        path: std::path::PathBuf,
+        started: jiff::Timestamp,
+    ) {
+        let entry = crate::recording::library::Entry {
+            path,
+            started,
+            event: Some(crate::recording::library::Linked {
+                account: self.account.email().to_owned(),
+                key: key.to_owned(),
+                title: String::new(),
+            }),
+        };
+        details::link_recording_for_test(&self.ctx, entry);
+    }
+
+    /// Links the film at `path` to the event this account has under way at `at`, found as the
+    /// recorder finds it for a recording started then (`recording::sources`, read from the
+    /// account's store), and returns the account and the event's key it was linked by. `None`,
+    /// with nothing linked, when no meeting is under way then (for tests, where nothing records).
+    pub fn calendar_record_for_test(
+        &self,
+        path: std::path::PathBuf,
+        at: jiff::Timestamp,
+    ) -> Option<(String, String)> {
+        let source = crate::recording::sources::of(&self.account);
+        let event = crate::recording::event_at(&[source], at)?;
+        let linked = (event.account.clone(), event.key.clone());
+        let entry = crate::recording::library::Entry {
+            path,
+            started: at,
+            event: Some(event),
+        };
+        details::link_recording_for_test(&self.ctx, entry);
+        Some(linked)
+    }
+
+    /// Has Calendar Settings offer its `Recordings folder` row whatever the Mac (for tests,
+    /// whose Mac may be too old to record).
+    pub fn calendar_offer_recordings_for_test(&self) {
+        options::offer_for_test(&self.ctx);
+    }
+
+    /// The recordings folder as Calendar Settings shows it before cutting it to fit, with the
+    /// home folder as `~`, while the dialog is up and has the row (for tests).
+    pub fn calendar_options_recordings_folder(&self) -> Option<String> {
+        (self.calendar.options_open && options::offered(&self.ctx))
+            .then(|| options::tilde(&crate::recording::settings::folder(&self.ctx)))
+    }
+
     /// The open form's Repeat as its trigger reads, and whether its Custom dialog is up.
     pub fn calendar_form_repeat(&self) -> Option<(String, bool)> {
         let form = self.calendar.form.as_ref()?;

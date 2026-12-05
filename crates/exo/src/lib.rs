@@ -58,6 +58,7 @@ pub mod profile_pictures;
 pub mod quick_tips;
 mod raw_source;
 mod reachability;
+pub mod recording;
 pub mod recovery;
 mod remind;
 mod remote_content;

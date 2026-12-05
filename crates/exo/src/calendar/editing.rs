@@ -296,6 +296,27 @@ impl crate::Mail {
             .update_settings(|settings| change.clone().apply(&mut settings.calendar.cache));
     }
 
+    /// `Choose…` beside Calendar Settings' recordings folder: the folder chooser, starting at the
+    /// folder in use. Nothing changes for that same folder or a cancelled chooser, and a folder
+    /// that can't be used says why in a toast.
+    fn calendar_choose_recordings_folder(&mut self, ctx: &egui::Context) {
+        let current = crate::recording::settings::folder(ctx);
+        let Some(folder) =
+            crate::downloads::pick(Some(&current)).filter(|folder| *folder != current)
+        else {
+            return;
+        };
+        if let Err(error) = crate::recording::settings::choose(ctx, folder) {
+            log::error!("changing the recordings folder: {error}");
+            let text = match error {
+                crate::downloads::Error::InsideApp(_) => "Recordings can't be kept inside the app.",
+                crate::downloads::Error::Save(_) => "Could not change recordings folder.",
+            };
+            self.commands
+                .toast(exo_commands::Toast::new(text).kind(exo_ui::ToastKind::Error));
+        }
+    }
+
     /// Calendar Settings over `page`, while it's up or fading.
     pub(super) fn calendar_show_options(&mut self, ctx: &egui::Context, page: Rect) {
         use super::options::{OptionsAction, Setting};
@@ -363,11 +384,15 @@ impl crate::Mail {
                     primary: key == own_key,
                 })
                 .collect();
+        // Where recordings go, on a Mac that can record.
+        let recordings =
+            super::options::offered(ctx).then(|| crate::recording::settings::folder(ctx));
         let shown = super::options::Shown {
             options,
             zone: zone.as_deref(),
             now: self.now.timestamp(),
             meeting_link: link.as_deref(),
+            recordings_folder: recordings.as_deref(),
             accounts: &accounts,
             cache: &calendar.cache,
             book: book.as_deref(),
@@ -411,6 +436,9 @@ impl crate::Mail {
                     settings.meeting_links.default_meeting_link = link.clone()
                 }),
                 OptionsAction::Cache(change) => self.calendar_cache_change(change),
+                OptionsAction::ChooseRecordingsFolder => {
+                    self.calendar_choose_recordings_folder(ctx)
+                }
                 OptionsAction::Close => self.calendar.options_open = false,
                 // Adding an account closes the dialog, opens the week view, and starts OAuth.
                 OptionsAction::SignIn(provider) => {

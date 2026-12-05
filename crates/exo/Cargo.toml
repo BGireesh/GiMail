@@ -58,6 +58,11 @@ x509-parser = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
+objc2-screen-capture-kit = { workspace = true }
+objc2-av-foundation = { workspace = true }
+objc2-av-kit = { workspace = true }
+objc2-core-media = { workspace = true }
+objc2-core-video = { workspace = true }
 dispatch2 = { workspace = true }
 libc = { workspace = true }
 objc2 = { workspace = true }
@@ -68,6 +73,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSBitmapImageRep",
     "NSButton",
     "NSCell",
+    "NSColor",
     "NSControl",
     "NSDockTile",
     "NSDragging",
@@ -92,6 +98,9 @@ objc2-app-kit = { workspace = true, features = [
     "NSSavePanel",
     "NSScreen",
     "NSSpellChecker",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
     "NSView",
     "NSWindow",
     "NSWorkspace",
@@ -122,10 +131,12 @@ objc2-foundation = { workspace = true, features = [
     "NSRunLoop",
     "NSString",
     "NSTextCheckingResult",
+    "NSTimer",
     "NSURL",
     "NSURLRequest",
     "NSURLResponse",
     "NSUserDefaults",
+    "NSValue",
 ] }
 objc2-web-kit = { workspace = true, features = [
     "WKContentWorld",

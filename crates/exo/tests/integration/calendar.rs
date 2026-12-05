@@ -1739,6 +1739,263 @@ fn a_series_details_say_its_rule() {
     );
 }
 
+/// Opens the week view and the details of Monday's weekly series, a short popover with room
+/// under it for a film, and returns the event's key.
+fn details_with_room(app: &mut Fixture) -> String {
+    app.key(Key::Num2);
+    app.settle();
+    app.click(at(1, 10.2));
+    assert_eq!(app.mail().calendar_details(), Some(false));
+    app.wait(0.5);
+    app.mail()
+        .calendar_details_key()
+        .expect("the open details' event")
+}
+
+/// Where a film called `name` goes in the fixture's `recordings` folder.
+fn film_path(app: &Fixture, name: &str) -> std::path::PathBuf {
+    let folder = app.folder("recordings");
+    std::fs::create_dir_all(&folder).expect("a folder for recordings");
+    folder.join(name)
+}
+
+/// An empty file called `name` in the fixture's `recordings` folder, standing for a film.
+fn film(app: &Fixture, name: &str) -> std::path::PathBuf {
+    let path = film_path(app, name);
+    std::fs::write(&path, b"").expect("an empty film");
+    path
+}
+
+/// Whether the widget `source` names (through `exo_ui::id`) was drawn last frame.
+fn drawn(app: &Fixture, source: impl egui::AsId) -> bool {
+    let ctx = &app.harness.ctx;
+    ctx.read_response(exo_ui::id(ctx, source)).is_some()
+}
+
+/// The Recording row's `Show in Finder` and `Locate…`.
+const RECORDING_REVEAL: &str = "calendar-details-recording-reveal";
+const RECORDING_LOCATE: &str = "calendar-details-recording-locate";
+
+/// The line of the recording at `index` in the Recording row's list.
+fn recording_line(index: usize) -> (&'static str, usize) {
+    ("calendar-details-recording", index)
+}
+
+#[test]
+fn an_event_with_a_recording_shows_it_in_its_details() {
+    let mut app = start("calendar-recording");
+    let key = details_with_room(&mut app);
+    let path = film(&app, "2026-11-16 10.00 Focus time.mov");
+    app.add_recording(&key, &path);
+    assert_eq!(
+        app.mail().calendar_details_recordings(),
+        ["2026-11-16 10.00 Focus time.mov"]
+    );
+    assert!(
+        drawn(&app, RECORDING_REVEAL),
+        "Show in Finder, under the film"
+    );
+    assert!(!drawn(&app, RECORDING_LOCATE), "the file is there");
+    assert!(
+        !drawn(&app, recording_line(0)),
+        "one recording needs no list"
+    );
+    assert_eq!(
+        app.mail().calendar_details(),
+        Some(false),
+        "the details stay up"
+    );
+}
+
+#[test]
+fn an_event_without_one_has_no_recording_section() {
+    let mut app = start("calendar-no-recording");
+    let key = details_with_room(&mut app);
+    assert!(app.mail().calendar_details_recordings().is_empty());
+    assert!(!drawn(&app, RECORDING_REVEAL));
+    assert!(!drawn(&app, RECORDING_LOCATE));
+    // Another event's recording isn't this one's.
+    let path = film(&app, "2026-11-16 11.00 Standup.mov");
+    app.add_recording(&format!("{key}-another"), &path);
+    assert!(app.mail().calendar_details_recordings().is_empty());
+    assert!(!drawn(&app, RECORDING_REVEAL));
+    assert!(!drawn(&app, RECORDING_LOCATE));
+}
+
+#[test]
+fn a_recording_whose_file_is_gone_says_so_and_offers_to_locate_it() {
+    let mut app = start("calendar-recording-gone");
+    let key = details_with_room(&mut app);
+    // Linked, but its file was never written.
+    let path = film_path(&app, "2026-11-16 10.00 Focus time.mov");
+    app.add_recording(&key, &path);
+    assert_eq!(
+        app.mail().calendar_details_recordings(),
+        ["2026-11-16 10.00 Focus time.mov"],
+        "still listed"
+    );
+    assert!(
+        drawn(&app, RECORDING_LOCATE),
+        "`Recording not found`, with `Locate…`"
+    );
+    assert!(
+        !drawn(&app, RECORDING_REVEAL),
+        "no film and no Show in Finder for a file that's gone"
+    );
+    // Back where it was, it shows again.
+    std::fs::write(&path, b"").expect("the film is back");
+    // Two frames: a widget's last frame is still read for one frame after it goes.
+    app.harness.run_steps(2);
+    assert!(drawn(&app, RECORDING_REVEAL));
+    assert!(!drawn(&app, RECORDING_LOCATE));
+}
+
+/// The title of the event whose details are open.
+fn details_title(app: &Fixture) -> Option<String> {
+    app.mail().calendar_details_event().map(|(title, _)| title)
+}
+
+#[test]
+fn a_recording_started_in_a_meeting_shows_in_that_meetings_details() {
+    let mut app = start("calendar-recording-linked");
+    // Monday's `Weekly product sync`, one meeting of a weekly series.
+    let series = details_with_room(&mut app);
+    assert_eq!(details_title(&app).as_deref(), Some("Weekly product sync"));
+
+    // Nothing is under way at three in the morning, so a recording belongs to no event.
+    let night = film(&app, "2026-11-16 03.00 Recording.mov");
+    let nothing = app.record_at(&night, "2026-11-16T03:00:00-05:00".parse().expect("a time"));
+    assert_eq!(nothing, None);
+    assert!(app.mail().calendar_details_recordings().is_empty());
+
+    // Five minutes into Monday's meeting, the recorder's event is the one the details show.
+    let synced = film(&app, "2026-11-16 10.05 Weekly product sync.mov");
+    let linked = app.record_at(
+        &synced,
+        "2026-11-16T10:05:00-05:00".parse().expect("a time"),
+    );
+    assert_eq!(
+        linked,
+        Some(("maya@brightmoor.co".to_owned(), series.clone())),
+        "the account and the key the details look recordings up by"
+    );
+    assert_eq!(
+        app.mail().calendar_details_recordings(),
+        ["2026-11-16 10.05 Weekly product sync.mov"]
+    );
+    assert!(drawn(&app, RECORDING_REVEAL), "and its film shows");
+
+    // Tuesday's 1:1 is another event, and its recording isn't Monday's.
+    let one_on_one = film(&app, "2026-11-17 11.05 Priya Maya 1-1.mov");
+    let other = app
+        .record_at(
+            &one_on_one,
+            "2026-11-17T11:05:00-05:00".parse().expect("a time"),
+        )
+        .expect("the 1:1 is under way");
+    assert_ne!(other.1, series);
+    assert_eq!(
+        app.mail().calendar_details_recordings(),
+        ["2026-11-16 10.05 Weekly product sync.mov"]
+    );
+
+    // Thursday's call, which is no series: the same holds.
+    app.key(Key::Escape);
+    assert_eq!(app.mail().calendar_details(), None);
+    app.click(CALLOWAY);
+    app.wait(0.5);
+    assert_eq!(
+        details_title(&app).as_deref(),
+        Some("Calloway: Atlas feedback call")
+    );
+    let call = app
+        .mail()
+        .calendar_details_key()
+        .expect("the open details' event");
+    assert!(app.mail().calendar_details_recordings().is_empty());
+    let called = film(&app, "2026-11-19 14.05 Calloway Atlas feedback call.mov");
+    let linked = app.record_at(
+        &called,
+        "2026-11-19T14:05:00-05:00".parse().expect("a time"),
+    );
+    assert_eq!(linked, Some(("maya@brightmoor.co".to_owned(), call)));
+    assert_eq!(
+        app.mail().calendar_details_recordings(),
+        ["2026-11-19 14.05 Calloway Atlas feedback call.mov"]
+    );
+}
+
+#[test]
+fn two_recordings_of_one_event_are_listed_in_order() {
+    let mut app = start("calendar-recordings");
+    let key = details_with_room(&mut app);
+    let later = film(&app, "2026-11-16 10.30 Focus time.mov");
+    let earlier = film(&app, "2026-11-16 10.00 Focus time.mov");
+    app.add_recording_at(
+        &key,
+        &later,
+        "2026-11-16T15:30:00Z".parse().expect("a time"),
+    );
+    app.add_recording_at(
+        &key,
+        &earlier,
+        "2026-11-16T15:00:00Z".parse().expect("a time"),
+    );
+    assert_eq!(
+        app.mail().calendar_details_recordings(),
+        [
+            "2026-11-16 10.00 Focus time.mov",
+            "2026-11-16 10.30 Focus time.mov"
+        ],
+        "the oldest first, whichever was linked first"
+    );
+    assert_eq!(
+        app.mail().calendar_details_recording_selected(),
+        Some(0),
+        "the first shows"
+    );
+    assert!(drawn(&app, recording_line(0)) && drawn(&app, recording_line(1)));
+    assert!(!drawn(&app, recording_line(2)));
+    // The second's line shows it in the first's place.
+    click_widget(&mut app, recording_line(1));
+    assert_eq!(app.mail().calendar_details_recording_selected(), Some(1));
+    assert!(drawn(&app, RECORDING_REVEAL));
+    assert_eq!(
+        app.mail().calendar_details(),
+        Some(false),
+        "the details stay up"
+    );
+}
+
+#[test]
+fn calendar_settings_show_the_recordings_folder() {
+    let mut app = start("calendar-recordings-folder");
+    app.key(Key::Num2);
+    app.settle();
+    assert_eq!(
+        app.mail().calendar_options_recordings_folder(),
+        None,
+        "nothing to say while the dialog is closed"
+    );
+    app.offer_recordings();
+    palette(&mut app, "Calendar Settings");
+    assert!(app.mail().calendar_settings_open());
+    assert_eq!(
+        app.mail().calendar_options_recordings_folder().as_deref(),
+        Some("~/Movies/Exo Recordings"),
+        "the default folder, from the home folder"
+    );
+    assert!(
+        drawn(&app, "calendar-settings-recordings"),
+        "`Choose…` is beside it"
+    );
+    // The rows under it are still where their clicks land.
+    click_widget(&mut app, "calendar-cache-enabled");
+    assert!(app.mail().account().settings().calendar.cache.enabled);
+    assert!(drawn(&app, "calendar-settings-sign-in-google"));
+    assert!(drawn(&app, "calendar-settings-notifications"));
+}
+
 #[test]
 fn the_details_date_opens_the_form_on_the_start_s_date() {
     let mut app = start("calendar-details-date");
@@ -2517,6 +2774,8 @@ fn calendar_settings_say_when_each_colleague_was_synced_and_resync_one_on_demand
         &cache_on(&[PRIYA, LENA]),
         std::time::Duration::from_millis(300),
     );
+    // Tall enough for both colleagues' rows under the `Recordings folder` row.
+    app.harness.set_size(egui::vec2(1280.0, 900.0));
     let nine = new_york("2026-11-17T09:00").timestamp();
     assert_eq!(
         synced(&app, PRIYA),
@@ -2611,6 +2870,8 @@ fn calendar_settings_say_when_each_colleague_was_synced_and_resync_one_on_demand
 fn a_resync_in_calendar_settings_shows_its_new_time_without_another_touch() {
     let mut app =
         support::start_with_settings("calendar-cached-resync-label", &cache_on(&[PRIYA, LENA]));
+    // Tall enough for both colleagues' rows under the `Recordings folder` row.
+    app.harness.set_size(egui::vec2(1280.0, 900.0));
     app.key(Key::Num2);
     app.settle();
     palette(&mut app, "Calendar Settings");

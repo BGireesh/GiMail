@@ -1,6 +1,9 @@
 //! Calendar Settings, the dialog that the week view's gear, its time zone labels and the palette
 //! open. It holds the calendar's options (the secondary time zone's input among them), its meeting
-//! links, the way to its notifications, and its calendar accounts, with a way to sign another in.
+//! links and where recordings of meetings go, the way to its notifications, and its calendar
+//! accounts, with a way to sign another in.
+
+use std::path::Path;
 
 use egui::{Color32, CornerRadius, Rect, Sense, Ui, Vec2, pos2, vec2};
 use exo_ui::{Dialog, Family, Font, TextStyle};
@@ -63,6 +66,11 @@ const ZONES: usize = 5;
 /// The Notifications link: 12px/20px in the link colour, `#54acdc`.
 const LINK_INK: Color32 = Color32::from_rgb(0x54, 0xac, 0xdc);
 const NUDGE: f32 = 3.0;
+/// The `Recordings folder` row, a row under the last meeting link: its label, the folder's path
+/// 8px after it in the subdued ink, and `Choose…` in the link colour at the row's right. The path
+/// stops 12px short of the link.
+const RECORDINGS_GAP: f32 = 8.0;
+const RECORDINGS_LINK_GAP: f32 = 12.0;
 
 /// The default meeting links Exo offers: Meet/Teams for Google/Outlook events, or none (Zoom
 /// links need a server Exo doesn't have).
@@ -102,6 +110,8 @@ pub enum OptionsAction {
     MeetingLink(Option<String>),
     /// A change in the Calendar Cache section.
     Cache(CacheChange),
+    /// `Choose…` beside the recordings folder, which opens the folder chooser.
+    ChooseRecordingsFolder,
     /// `Manage notification settings`, which puts the Notifications dialog in this one's place.
     Notifications,
     /// `Sign in with Google` / `Sign in with Microsoft`, for another calendar account.
@@ -130,6 +140,8 @@ pub struct Shown<'a> {
     pub zone: Option<&'a str>,
     pub now: Timestamp,
     pub meeting_link: Option<&'a str>,
+    /// Where recordings go, when the row is offered ([`offered`]).
+    pub recordings_folder: Option<&'a Path>,
     /// The calendar accounts, the mail account's first and the others by address.
     pub accounts: &'a [ShownAccount<'a>],
     /// The calendar cache's settings, and the address book its people are picked from.
@@ -155,6 +167,7 @@ fn body_height(shown: &Shown<'_>, rows: usize) -> f32 {
         + RADIOS_BELOW
         + (MEETING_LINKS.len() as f32 - 1.0) * ROW
         + 20.0
+        + recordings_height(shown)
         + ACCOUNTS_GAP
         + options_cache::height(shown.cache, rows)
         + NOTIFICATIONS_HEIGHT
@@ -170,6 +183,113 @@ fn links_top(shown: &Shown<'_>) -> f32 {
         0.0
     };
     CHECK_TOP + (OPTIONS.len() as f32 - 1.0) * ROW + zone + LINKS_BELOW
+}
+
+/// How much the `Recordings folder` row adds under the meeting links: a row while it's offered,
+/// and nothing otherwise, so the dialog is as it was where Exo can't record.
+fn recordings_height(shown: &Shown<'_>) -> f32 {
+    if shown.recordings_folder.is_some() {
+        ROW
+    } else {
+        0.0
+    }
+}
+
+/// Where the context keeps a test's wish to see the `Recordings folder` row.
+fn offer_id() -> egui::Id {
+    egui::Id::new("exo::calendar::options::recordings-offered")
+}
+
+/// Whether Calendar Settings has the `Recordings folder` row: on a Mac that can record, and in a
+/// test that asked for it ([`offer_for_test`]), since a test's Mac may be too old to record.
+pub(crate) fn offered(ctx: &egui::Context) -> bool {
+    crate::recording::supported()
+        || ctx
+            .data(|data| data.get_temp::<bool>(offer_id()))
+            .unwrap_or(false)
+}
+
+/// Offers the `Recordings folder` row in `ctx`'s app whatever the Mac (for tests).
+pub(crate) fn offer_for_test(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(offer_id(), true));
+}
+
+/// `path` as the dialog shows it, with the home folder as `~`.
+pub(crate) fn tilde(path: &Path) -> String {
+    let home = crate::downloads::downloads_folder();
+    let home = home.as_deref().and_then(Path::parent);
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// `text` cut in its middle with `…` to fit `width` in the row's text, keeping as much of its
+/// start and end as fits.
+fn elide_middle(ctx: &egui::Context, text: &str, width: f32) -> String {
+    if TEXT.width(ctx, text) <= width {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cut = |kept: usize| -> String {
+        let head = kept.div_ceil(2);
+        let tail = kept / 2;
+        chars[..head]
+            .iter()
+            .chain(std::iter::once(&'…'))
+            .chain(&chars[chars.len() - tail..])
+            .collect()
+    };
+    // The most characters that fit, found by halving: none kept is taken to fit, and all of them
+    // don't.
+    let (mut fits, mut over) = (0, chars.len());
+    while over - fits > 1 {
+        let middle = (fits + over) / 2;
+        if TEXT.width(ctx, &cut(middle)) <= width {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    cut(fits)
+}
+
+/// Paints the `Recordings folder` row `width` wide with its top left at `origin`. Returns whether
+/// `Choose…` was clicked.
+fn recordings_row(ui: &mut Ui, origin: egui::Pos2, width: f32, folder: &Path) -> bool {
+    let palette = exo_ui::palette(ui.ctx());
+    let label = TEXT.paint_line(
+        ui.painter(),
+        origin,
+        "Recordings folder",
+        palette.ink(0.8, 0.8),
+        None,
+    );
+    let link = "Choose…";
+    let link_width = TEXT.width(ui.ctx(), link);
+    let button = Rect::from_min_size(
+        pos2(origin.x + width - link_width, origin.y),
+        vec2(link_width, TEXT.line_height),
+    );
+    let path_left = origin.x + label + RECORDINGS_GAP;
+    let room = (button.left() - RECORDINGS_LINK_GAP - path_left).max(0.0);
+    let path = elide_middle(ui.ctx(), &tilde(folder), room);
+    TEXT.paint_line(
+        ui.painter(),
+        pos2(path_left, origin.y),
+        &path,
+        palette.text_base_subdued,
+        None,
+    );
+    TEXT.paint_line(ui.painter(), button.min, link, LINK_INK, None);
+    ui.interact(
+        button,
+        exo_ui::id(ui.ctx(), "calendar-settings-recordings"),
+        Sense::click(),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
 }
 
 /// Paints the dialog over `area` while `open` (and as it fades), and returns what was changed.
@@ -293,6 +413,13 @@ fn body_ui(
             text,
             Some(body.width() - RADIO_LABEL_LEFT),
         );
+        top += ROW;
+    }
+    // Where recordings of meetings go, on a Mac that can record.
+    if let Some(folder) = shown.recordings_folder {
+        if recordings_row(ui, pos2(left, top), body.width(), folder) {
+            actions.push(OptionsAction::ChooseRecordingsFolder);
+        }
         top += ROW;
     }
     let cache_top = top - ROW + TEXT.line_height + ACCOUNTS_GAP;
@@ -496,4 +623,25 @@ fn zone_input(
         rows: timezones::ZoneRows::SIDEBAR,
     };
     zone.show(ui, &field).picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_in_the_home_folder_reads_from_a_tilde() {
+        let downloads = crate::downloads::downloads_folder().expect("a home folder");
+        let home = downloads.parent().expect("Downloads is in the home folder");
+        assert_eq!(
+            tilde(&home.join("Movies").join("Exo Recordings")),
+            "~/Movies/Exo Recordings"
+        );
+        assert_eq!(tilde(home), "~");
+        assert_eq!(
+            tilde(Path::new("/Volumes/Archive/Recordings")),
+            "/Volumes/Archive/Recordings",
+            "a folder elsewhere is said in full"
+        );
+    }
 }
