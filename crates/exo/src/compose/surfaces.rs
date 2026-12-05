@@ -56,7 +56,7 @@ impl Compose {
             pressed_inside: &mut self.pressed_inside,
             pane,
             popped: self.popped.as_deref(),
-            alert: self.alert.is_some() || self.palette_open,
+            alert: self.alert.is_some() || self.palette_open || self.rewrite_typing,
             thread,
             aliases,
             me,
@@ -322,7 +322,8 @@ impl crate::Mail {
         let me = self.account.email().to_owned();
         let focused = self.compose.focus.as_deref() == Some(id.as_str())
             && self.compose.alert.is_none()
-            && !self.compose.palette_open;
+            && !self.compose.palette_open
+            && !self.compose.rewrite_typing;
         let Some(open) = self.compose.drafts.iter_mut().find(|open| open.id == id) else {
             self.compose.pane = None;
             return;

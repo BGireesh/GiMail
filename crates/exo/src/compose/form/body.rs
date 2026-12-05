@@ -83,12 +83,14 @@ pub(super) fn show(
     }
     let find = viewport
         .map(|viewport| exo_ui::find::Scope::begin(&ctx, find_scope(&ctx, open), viewport, scroll));
+    // A mail draft's selection bar ends in the AI button (Improve writing). A snippet's doesn't.
+    let ai = !open.is_snippet();
     let edited = open.editor.ui(
         &mut body_ui,
         &EditorStyle {
             placeholder,
             min_height: layout.body_height,
-            ai: false,
+            ai,
         },
     );
     drop(find);

@@ -75,7 +75,9 @@ impl Mail {
     }
 
     /// Shows `AI` in the settings menu for `ai`, the app's AI settings, or no such row with `None`.
+    /// Improve writing asks through the same settings.
     pub fn set_ai(&mut self, ai: Option<exo_ai::Ai>) {
+        self.ai.clone_from(&ai);
         self.settings.set_ai(ai);
     }
 
@@ -153,6 +155,7 @@ impl Mail {
         // What an open note editor holds is kept as its draft, which the notes' backup takes
         // before the store goes.
         self.notes_keep();
+        self.rewrite_close(false);
         self.account.discard();
     }
 
@@ -165,6 +168,8 @@ impl Mail {
     /// keystrokes of its open drafts are saved and go to Gmail now, not at their pace, and it asks
     /// for no more frames.
     pub(crate) fn leave_screen(&mut self) {
+        // A rewrite isn't kept off screen: its request is stopped and its panel closes.
+        self.rewrite_close(false);
         self.save_drafts();
         self.notes_keep();
         self.account.write_drafts_now();
@@ -435,6 +440,7 @@ impl Mail {
         self.account.is_idle()
             && self.notes.files_idle()
             && self.ui_tasks.is_idle()
+            && !self.rewrite_running()
             && self.bodies.is_idle()
             && self.snippets.is_idle()
             && self.backdrop.is_loaded()
