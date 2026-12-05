@@ -190,14 +190,15 @@ fn without_held_ends<'a>(
     end: Pos,
     markup: &'a str,
 ) -> (Pos, Pos, Cow<'a, str>) {
-    let held = as_written(doc.fragment(start, end));
+    let real = doc.fragment(start, end);
+    let held = as_written(real.clone());
     let new = html::parse(markup).blocks;
     let (lead, trail) = held_ends(&held, &new);
     let left_out = lead + trail;
     if left_out == 0
         || left_out >= held.len()
         || left_out >= new.len()
-        || !ends_stay(&held, &new, lead, trail)
+        || !ends_stay(&real, &new, lead, trail)
     {
         return (start, end, Cow::Borrowed(markup));
     }
@@ -281,11 +282,16 @@ fn alike(a: &Block, b: &Block) -> usize {
     both.take_while(|(a, b)| a.element == b.element).count()
 }
 
-/// Whether replacing only the middle of `held` (all but its first `lead` and last `trail`
+/// Whether replacing only the middle of `real` (all but its first `lead` and last `trail`
 /// blocks) with the middle of `new` leaves the blocks left out in the containers they share
 /// with the text in `new`.
-fn ends_stay(held: &[Block], new: &[Block], lead: usize, trail: usize) -> bool {
-    let old = &held[lead..held.len() - trail];
+///
+/// `real` is the range as the document holds it, each block with its own copy of a container's
+/// element, because those copies are what [`replace_range`] compares when it joins containers.
+/// They can differ from what is written ([`as_written`]), and a container the markup has once
+/// would then come out as two. This says no to that, and everything is replaced instead.
+fn ends_stay(real: &[Block], new: &[Block], lead: usize, trail: usize) -> bool {
+    let old = &real[lead..real.len() - trail];
     let rest = &new[lead..new.len() - trail];
     let (Some(old_first), Some(old_last)) = (old.first(), old.last()) else {
         return false;
@@ -297,19 +303,24 @@ fn ends_stay(held: &[Block], new: &[Block], lead: usize, trail: usize) -> bool {
     if rest.len() == 1 && first.path.is_empty() && first.is_inline() {
         return old_first.path.is_empty();
     }
-    // The text's first line joins the containers like its own that the range's first line was
-    // in, and so shares with the block before it those the range's first line shared with it.
+    // How deep the text's first line joins the containers the range's first line was in, and
+    // its last line those of the range's last line. A container joined at one end is joined for
+    // every line of the text in it, so the other end is in it too where both ends shared it.
+    let head = alike(first, old_first);
+    let tail = alike(last, old_last);
+    let across = shared(first, last).min(shared(old_first, old_last));
+    // The first line shares with the block before it what the range's first line shared.
     if lead > 0 {
-        let joined = alike(first, old_first).min(shared(&held[lead - 1], old_first));
-        if joined != shared(&new[lead - 1], first) {
+        let joined = head.max(tail.min(across));
+        if joined.min(shared(&real[lead - 1], old_first)) != shared(&new[lead - 1], first) {
             return false;
         }
     }
-    // And its last line, those of the range's last line.
+    // And the last line, with the block after it.
     if trail > 0 {
-        let (was_next, next) = (&held[held.len() - trail], &new[new.len() - trail]);
-        let joined = alike(last, old_last).min(shared(old_last, was_next));
-        if joined != shared(last, next) {
+        let (was_next, next) = (&real[real.len() - trail], &new[new.len() - trail]);
+        let joined = tail.max(head.min(across));
+        if joined.min(shared(old_last, was_next)) != shared(last, next) {
             return false;
         }
     }
@@ -1210,6 +1221,53 @@ mod tests {
         // One undo brings the draft back.
         editor.undo();
         assert_eq!(editor.html(), before);
+    }
+
+    #[test]
+    fn accepting_a_second_rewrite_of_a_whole_draft_leaves_its_quoted_mail_exactly_as_it_was() {
+        let old = "i will look at it tomorow";
+        let (first, second) = ("I will look at it tomorrow.", "Will look tomorrow.");
+        let mut editor = Editor::from_html(&format!("<div>hi tom</div><div>{old}</div>"));
+        editor.reveal_quoted(None, Some(&quote_with_a_pixel()));
+        let before = editor.html();
+        editor.select_all();
+        let range = editor.selection();
+        let prepared = rewrite::prepare(&editor.selection_markup());
+        let shown = rewrite::restore(&prepared.html().replace(old, first), &prepared)
+            .expect("the answer has text");
+        // A follow-up is asked about the markup of the answer before it.
+        let again = rewrite::prepare(&shown);
+        let sent = again.html().to_owned();
+        assert!(sent.contains(first), "the first answer is sent");
+        for kept in ["Heads up", "open.gif", "Room 4", "Tom Becker"] {
+            assert!(!sent.contains(kept), "{kept} is sent");
+        }
+        let markup =
+            rewrite::restore(&sent.replace(first, second), &again).expect("the answer has text");
+        editor.replace_with_html(range, &markup);
+        let after = editor.html();
+        for held in ["open.gif", "<table>", r#"target="_blank""#, "Room 4"] {
+            assert!(after.contains(held), "the quote still has {held}");
+        }
+        assert_eq!(after, before.replace(old, second));
+    }
+
+    #[test]
+    fn a_container_whose_copies_differ_is_not_split_between_the_text_and_kept_mail() {
+        // The text's first line is outside the `div` that holds the rest of it and the quoted
+        // mail, and only that `div`'s first line has the empty class a reveal gives it.
+        let body = concat!(
+            "<div>hi tom</div><div><div>one thing</div><div>i will look tomorow</div>",
+            r#"<div class="gmail_quote">Heads up, the invoice is late.</div></div>"#,
+        );
+        let mut editor = Editor::from_html(body);
+        outgoing::add_empty_classes(&mut editor.doc.blocks);
+        let before = editor.html();
+        assert_eq!(before.matches(r#"<div class=""><div class="">one"#).count(), 1);
+        let (old, new) = ("i will look tomorow", "I will look tomorrow.");
+        let sent = accept_rewrite_of_everything(&mut editor, old, new);
+        assert!(!sent.contains("Heads up"), "the quoted mail is sent");
+        assert_eq!(editor.html(), before.replace(old, new));
     }
 
     #[test]

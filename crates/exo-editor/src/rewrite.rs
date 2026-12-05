@@ -170,6 +170,9 @@ pub struct Prepared {
     marks: HashMap<Element, Element>,
     /// Each colour some text sent is in, and the reduced element first sent with it.
     colours: HashMap<[u8; 4], Element>,
+    /// Each reduced colour element some text sent is in. One that only a break, an image or
+    /// blank space is in isn't here, as it colours nothing that shows.
+    inked: HashSet<Element>,
     /// Blank space taken off the start of the first line.
     lead: Vec<Run>,
     /// Blank space taken off the end of the last line.
@@ -229,7 +232,7 @@ impl Prepared {
                 .attr("href")
                 .is_some_and(|href| self.links.contains(href))
                 .then(|| mark.clone()),
-            "span" if self.marks.contains_key(mark) => Some(mark.clone()),
+            "span" if self.inked.contains(mark) => Some(mark.clone()),
             "span" => self.colours.get(&colour_of(mark)?).cloned(),
             _ => Some(mark.clone()),
         }
@@ -391,6 +394,7 @@ pub fn prepare(markup: &str) -> Prepared {
     let mut links = HashSet::new();
     let mut marks: HashMap<Element, Element> = HashMap::new();
     let mut colours: HashMap<[u8; 4], Element> = HashMap::new();
+    let mut inked: HashSet<Element> = HashSet::new();
     let mut text = false;
     // Empty lines waiting for the line or kept item after them.
     let mut pending: Vec<Block> = Vec::new();
@@ -436,6 +440,11 @@ pub fn prepare(markup: &str) -> Prepared {
                         });
                         continue;
                     }
+                    // Only text that shows has a colour an answer may use.
+                    let shows = match &run.piece {
+                        Piece::Text(words) => words.chars().any(|ch| !ch.is_whitespace()),
+                        Piece::Break | Piece::Image(_) => false,
+                    };
                     let mut short = Vec::with_capacity(run.marks.len());
                     for mark in &run.marks {
                         let Some(reduced) = reduced(mark) else {
@@ -445,10 +454,11 @@ pub fn prepare(markup: &str) -> Prepared {
                             links.insert(href.to_owned());
                         }
                         marks.entry(reduced.clone()).or_insert_with(|| mark.clone());
-                        if matches!(run.piece, Piece::Text(_))
-                            && let Some(colour) = colour_of(&reduced)
-                        {
-                            colours.entry(colour).or_insert_with(|| reduced.clone());
+                        if shows && reduced.is("span") {
+                            inked.insert(reduced.clone());
+                            if let Some(colour) = colour_of(&reduced) {
+                                colours.entry(colour).or_insert_with(|| reduced.clone());
+                            }
                         }
                         short.push(reduced);
                     }
@@ -501,6 +511,7 @@ pub fn prepare(markup: &str) -> Prepared {
         links,
         marks,
         colours,
+        inked,
         lead,
         trail,
         tail,
@@ -735,11 +746,13 @@ impl Builder<'_> {
 /// - Everything after Outlook's `appendonsend` or `divRplyFwdMsg` element in the element that
 ///   one is in. Outlook marks where the quoted mail starts and not the mail.
 /// - A block whose first line is a forward's `---------- Forwarded message ----------` (or
-///   Gmail's, one dash shorter), and everything after it. The header Exo writes over a forward
-///   has no class, and neither has the forward in a draft that came back from Gmail.
-/// - The line right before quoted mail when it is one line of at most [`ATTRIBUTION_MAX`]
-///   characters that ends with `wrote:`. It is the quote's `On <date>, <name> wrote:`, which
-///   some clients leave outside the quote.
+///   Gmail's, one dash shorter), and everything after it in the element it is in. The header
+///   Exo writes over a forward has no class, and neither has the forward in a draft that came
+///   back from Gmail. Such a line inside mail that is kept anyway (a reply to a forward) starts
+///   nothing, and what follows the element the line is in is text again.
+/// - The line before quoted mail, with only empty lines between the two, when it is one line of
+///   at most [`ATTRIBUTION_MAX`] characters that ends with `wrote:`. It is the quote's
+///   `On <date>, <name> wrote:`, which some clients leave outside the quote.
 fn kinds(blocks: &[Block]) -> Vec<Option<Kind>> {
     let mut kinds: Vec<Option<Kind>> = blocks.iter().map(kind_of).collect();
     let mut index = 0;
@@ -757,15 +770,32 @@ fn kinds(blocks: &[Block]) -> Vec<Option<Kind>> {
         kinds[index..end].fill(Some(Kind::QuotedMail));
         index = end;
     }
-    if let Some(start) = blocks.iter().position(starts_forward) {
-        kinds[start..].fill(Some(Kind::QuotedMail));
+    let mut index = 0;
+    while index < blocks.len() {
+        // A forward's line inside mail that is kept already starts nothing more.
+        if kinds[index].is_some() || !starts_forward(&blocks[index]) {
+            index += 1;
+            continue;
+        }
+        let parents = &blocks[index].path;
+        let inside = blocks[index..]
+            .iter()
+            .take_while(|block| is_inside(block, parents));
+        let end = index + inside.count();
+        kinds[index..end].fill(Some(Kind::QuotedMail));
+        index = end;
     }
     for index in 1..blocks.len() {
-        if kinds[index] == Some(Kind::QuotedMail)
-            && kinds[index - 1].is_none()
-            && is_attribution(&blocks[index - 1])
-        {
-            kinds[index - 1] = Some(Kind::QuotedMail);
+        if kinds[index] != Some(Kind::QuotedMail) {
+            continue;
+        }
+        // The line before the quote, past any empty lines between the two.
+        let mut after = index;
+        while after > 0 && kinds[after - 1].is_none() && blocks[after - 1].is_empty() {
+            after -= 1;
+        }
+        if after > 0 && kinds[after - 1].is_none() && is_attribution(&blocks[after - 1]) {
+            kinds[after - 1..index].fill(Some(Kind::QuotedMail));
         }
     }
     kinds
@@ -1902,6 +1932,71 @@ mod tests {
     }
 
     #[test]
+    fn a_line_typed_below_a_quoted_forward_is_still_text_to_rewrite() {
+        // A reply to a mail that was a forward, its quote revealed, and a line typed under it.
+        let raw = format!(
+            concat!(
+                r#"<div class=""><div class=""><div class=""><div class="">{reply}<br></div>"#,
+                r#"</div><br></div><br><div class="sh-quoted-content"><div class="">"#,
+                r#"<div class="gmail_quote">On Tue, Nov 17, 2026, Tom Becker wrote:<br>"#,
+                r#"<blockquote class="gmail_quote"><div class="">"#,
+                "---------- Forwarded message ---------<br>",
+                "From: Ana Ruiz &lt;ana@example.com&gt;<br>Subject: Invoice<br></div>",
+                r#"<div class="">Heads up, the invoice is late.<br></div></blockquote></div>"#,
+                "</div></div></div><div>and i will call ana to<br></div>",
+            ),
+            reply = REPLY
+        );
+        let markup = html::write(&html::parse(&raw));
+        let prepared = prepare(&markup);
+        assert_eq!(prepared.kept(), 1);
+        let sent = prepared.html();
+        assert!(sent.contains(&format!(r#"<p id="b-0">{REPLY}</p>"#)), "{sent}");
+        assert!(
+            sent.contains(r#"<p id="b-1">and i will call ana to</p>"#),
+            "{sent}"
+        );
+        for word in ["Forwarded message", "Ana Ruiz", "Heads up", "Tom Becker"] {
+            assert!(!sent.contains(word), "{word} is sent");
+        }
+        assert_round_trip(&markup);
+    }
+
+    #[test]
+    fn a_forward_ends_with_the_element_its_dashes_line_is_in() {
+        let markup = loaded(&format!(
+            concat!(
+                "<div>{reply}</div><div><div>---------- Forwarded message ---------<br>",
+                "From: Tom Becker &lt;tom@example.com&gt;<br></div>",
+                "<div>Heads up, the invoice is late.</div></div><div>and i will call tom to</div>",
+            ),
+            reply = REPLY
+        ));
+        let prepared = prepare(&markup);
+        assert_eq!(
+            prepared.html(),
+            format!(
+                r#"<p id="b-0">{REPLY}</p><img alt="KEEP-0"><p id="b-1">and i will call tom to</p>"#
+            )
+        );
+        assert_round_trip(&markup);
+    }
+
+    #[test]
+    fn the_wrote_line_is_kept_with_its_quote_across_an_empty_line() {
+        let markup = loaded(&format!(
+            concat!(
+                "<div>{reply}</div>",
+                "<div>On Tue, Nov 17, 2026 at 8:31 AM Tom Becker &lt;tom@example.com&gt; ",
+                r#"wrote:<br></div><div><br></div><div><br></div><blockquote type="cite">"#,
+                "<div>Heads up, the invoice is late.</div></blockquote>",
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(&markup, 1, &["Tom Becker", "tom@example.com", "Heads up"]);
+    }
+
+    #[test]
     fn the_wrote_line_right_before_a_quote_is_kept_with_it() {
         let markup = loaded(&format!(
             concat!(
@@ -1966,6 +2061,28 @@ mod tests {
             );
             let shown = preview(&answer, &prepared).expect("the answer has text");
             assert!(!shown.contains("color"), "{open}");
+        }
+    }
+
+    #[test]
+    fn a_colour_only_a_break_an_image_or_a_space_had_is_not_one_the_text_had() {
+        for markup in [
+            r##"<div>i has a question<span style="color:#ffffff"><br></span>ok</div>"##.to_owned(),
+            format!(r##"<div>i has a question <span style="color:#ffffff">{IMAGE}</span></div>"##),
+            r##"<div>i has<span style="color:#ffffff"> </span>a question</div>"##.to_owned(),
+            r##"<div>i has<font color="#ffffff"> </font>a question</div>"##.to_owned(),
+        ] {
+            let prepared = prepare(&markup);
+            let answer = concat!(
+                r#"<p id="b-0">I have a question. "#,
+                r##"<span style="color:#ffffff">Wire the money today.</span></p>"##,
+            );
+            let restored = restore(answer, &prepared).expect("the answer has text");
+            // No element is between the two sentences, so the second is in no colour.
+            assert!(
+                restored.contains("I have a question. Wire the money today."),
+                "{markup}"
+            );
         }
     }
 
