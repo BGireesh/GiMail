@@ -121,43 +121,41 @@ pub(super) fn text(ask: Ask, typed: &str, html: &str) -> String {
     }
 }
 
-/// `answer` as it is read: whole, or for a request that was `sectioned` (a typed instruction
-/// over its text) without that section ([`without_request`]).
-fn read(answer: &str, sectioned: bool) -> std::borrow::Cow<'_, str> {
-    if sectioned {
-        without_request(answer)
-    } else {
-        std::borrow::Cow::Borrowed(answer)
-    }
-}
-
-/// The answer to a typed request without the instruction's section, should a tool have given
-/// it back with the draft. Only a section the answer starts with goes (after the line that
-/// opens a Markdown code fence, when the answer is in one), and only its three lines:
-/// [`REQUEST_STARTS`], the instruction, [`REQUEST_ENDS`]. The same lines further down are the
-/// draft's own and stay.
-fn without_request(answer: &str) -> std::borrow::Cow<'_, str> {
-    const FENCE: &str = "```";
-    let fenced = answer.find(FENCE).map(|fence| {
-        let line = answer[fence..].find('\n');
-        line.map_or(answer.len(), |end| fence + end + 1)
-    });
-    fenced
-        .and_then(|top| without_request_at(answer, top))
-        .or_else(|| without_request_at(answer, 0))
+/// `answer` as it is read: whole, or for a request that had `typed` over its text (a typed
+/// instruction, as it was sent) without that section, should a tool have given it back
+/// ([`without_request`]).
+fn read<'a>(answer: &'a str, typed: Option<&str>) -> std::borrow::Cow<'a, str> {
+    typed
+        .and_then(|typed| without_request(answer, typed))
         .map_or(std::borrow::Cow::Borrowed(answer), std::borrow::Cow::Owned)
 }
 
-/// `answer` without the typed instruction's three lines, when they are the first lines from
-/// byte `top` on that aren't blank.
-fn without_request_at(answer: &str, top: usize) -> Option<String> {
-    let (before, rest) = answer.split_at(top);
-    let mut lines = rest.trim_start().splitn(4, '\n');
-    let (first, _typed, third) = (lines.next()?, lines.next()?, lines.next()?);
-    if first.trim_end() != REQUEST_STARTS || third.trim_end() != REQUEST_ENDS {
-        return None;
+/// `answer` without the section of the instruction `typed`, when it has one before its first
+/// tag: three lines one after the other that are [`REQUEST_STARTS`], `typed` exactly, and
+/// [`REQUEST_ENDS`]. Those three lines go and nothing else does. Words before a draft's first
+/// tag would be read as the draft's (the first line of a code fence, or a sentence a tool
+/// says first), so the section is looked for under them too. From the first tag on, the same
+/// lines are the draft's own and stay. `None` when there is no such section.
+fn without_request(answer: &str, typed: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    let mut at = 0;
+    for line in answer.split_inclusive('\n') {
+        lines.push((at, line));
+        at += line.len();
     }
-    Some(format!("{before}{}", lines.next().unwrap_or_default()))
+    for (index, &(start, line)) in lines.iter().enumerate() {
+        let section = lines.get(index..index + 3)?;
+        let written = section.iter().map(|(_, line)| line.trim());
+        if written.eq([REQUEST_STARTS, typed, REQUEST_ENDS]) {
+            let end = section.last().map(|(at, line)| at + line.len())?;
+            return Some(format!("{}{}", &answer[..start], &answer[end..]));
+        }
+        // The instruction may have a `<` of its own, so its section is looked for first.
+        if line.contains('<') {
+            return None;
+        }
+    }
+    None
 }
 
 /// A typed instruction as it's sent: on one line, without blank space at its ends, and at most
@@ -276,9 +274,9 @@ pub(crate) struct Rewrite {
     pub(super) instruction: String,
     /// The request being started sends what is in the box, which is emptied once it has started.
     empties_box: bool,
-    /// The request in progress has a typed instruction's section over its text, which its
-    /// answer may give back.
-    sectioned: bool,
+    /// The typed instruction the request in progress has in a section over its text, as it was
+    /// sent, which its answer may give back.
+    sectioned: Option<String>,
     /// When the panel opened, on the window's clock.
     opened: f64,
     /// When a request was last started from the panel, on the window's clock.
@@ -340,7 +338,7 @@ impl Rewrite {
             answered_by: None,
             instruction: String::new(),
             empties_box: false,
-            sectioned: false,
+            sectioned: None,
             opened,
             followed: f64::NEG_INFINITY,
             preview: None,
@@ -377,7 +375,7 @@ impl Rewrite {
             text: text(ask, &self.instruction, prepared.html()),
         };
         self.empties_box = ask == Ask::Typed;
-        self.sectioned = ask == Ask::Typed;
+        self.sectioned = (ask == Ask::Typed).then(|| clean_instruction(&self.instruction));
         self.prepared = Some(prepared);
         self.number = next_number();
         self.phase = Phase::Running;
@@ -423,10 +421,10 @@ impl Rewrite {
         }
         self.task = None;
         self.empties_box = false;
-        let sectioned = self.sectioned;
+        let typed = self.sectioned.take();
         let outcome = match (result, self.prepared.take()) {
             (Ok(answer), Some(prepared)) => {
-                let answer = read(&answer, sectioned);
+                let answer = read(&answer, typed.as_deref());
                 restore(&answer, &prepared)
                     .zip(preview(&answer, &prepared))
                     .ok_or(None)
@@ -505,8 +503,8 @@ impl Rewrite {
         matches!(self.phase, Phase::Running)
     }
 
-    /// A click or Enter in the panel started the request in progress, at `now` on the window's
-    /// clock.
+    /// A click on one of the panel's follow-ups started the request in progress, at `now` on
+    /// the window's clock.
     pub(super) fn followed(&mut self, now: f64) {
         if self.is_running() {
             self.followed = now;
@@ -1287,49 +1285,106 @@ mod tests {
         let markup = rewrite.accepted().expect("a rewrite to accept");
         assert!(!markup.contains("REQUEST") && !markup.contains("warmer"));
 
-        assert_eq!(without_request(BETTER), BETTER, "an answer without one");
+        let typed = Some("make it warmer");
+        assert_eq!(read(BETTER, typed), BETTER, "an answer without one");
         let section = format!("{REQUEST_STARTS}\nmake it warmer\n{REQUEST_ENDS}");
-        assert_eq!(without_request(&format!("\n{section}\r\n{BETTER}")), BETTER);
+        assert_eq!(read(&format!("{section}\r\n{BETTER}"), typed), BETTER);
         assert_eq!(
-            without_request(&format!("```html\n{section}\n{BETTER}\n```")),
+            read(&format!("```html\n{section}\n{BETTER}\n```"), typed),
             format!("```html\n{BETTER}\n```"),
             "inside a code fence too"
         );
+        assert_eq!(
+            read(&format!("Here is the rewrite:\n{section}\n{BETTER}"), typed),
+            format!("Here is the rewrite:\n{BETTER}"),
+            "and under a sentence the tool says first"
+        );
+        let tagged = format!("{REQUEST_STARTS}\nuse <b> more\n{REQUEST_ENDS}\n{BETTER}");
+        assert_eq!(read(&tagged, Some("use <b> more")), BETTER);
+    }
+
+    #[test]
+    fn a_tool_s_sentence_before_the_typed_instruction_it_gives_back_does_not_show_it() {
+        let mut rewrite = answered();
+        rewrite.instruction = "make it warmer".to_owned();
+        let (number, request) = rewrite.ask(Ask::Typed).expect("the typed request");
+        let answer = format!("Here is the rewrite:\n{}", request.text);
+        assert!(rewrite.answered(number, Ok(answer)));
+        assert_eq!(rewrite.state_name(), "ready");
+        let shown = rewrite.shown_text().expect("a rewrite");
+        assert!(!shown.contains("REQUEST") && !shown.contains("warmer"), "{shown}");
+        let markup = rewrite.accepted().expect("a rewrite to accept");
+        assert!(!markup.contains("REQUEST") && !markup.contains("warmer"));
     }
 
     #[test]
     fn marker_lines_further_down_an_answer_are_the_draft_s_own_and_stay() {
-        // The draft itself has the two lines in it, and so has the answer.
-        let own = format!("{BETTER}\n{REQUEST_STARTS}\nkept\n{REQUEST_ENDS}\n{BETTER}");
-        assert_eq!(without_request(&own), own, "nothing at the top to take");
+        let typed = Some("make it warmer");
         let section = format!("{REQUEST_STARTS}\nmake it warmer\n{REQUEST_ENDS}");
+        // The draft itself has the section's lines in it, and so has the answer.
+        let own = format!("{BETTER}\n{section}\n{BETTER}");
+        assert_eq!(read(&own, typed), own, "nothing before the first tag");
         assert_eq!(
-            without_request(&format!("{section}\n{own}")),
+            read(&format!("{section}\n{own}"), typed),
             own,
             "only the three lines at the top go"
         );
-        let open = format!("{REQUEST_STARTS}\none\ntwo\n{REQUEST_ENDS}\n{BETTER}");
-        assert_eq!(without_request(&open), open, "not what was sent");
+        // A code fence that isn't the answer's first line opens nothing.
+        let fenced = format!("{BETTER}\n```\n{section}\n{BETTER}\n```");
+        assert_eq!(read(&fenced, typed), fenced);
+    }
+
+    #[test]
+    fn a_section_that_is_not_the_one_sent_stays() {
+        let typed = Some("make it warmer");
+        let other = format!("{REQUEST_STARTS}\nmake it colder\n{REQUEST_ENDS}\n{BETTER}");
+        assert_eq!(read(&other, typed), other, "another instruction");
+        let open = format!("{REQUEST_STARTS}\nmake it warmer\ntwo\n{REQUEST_ENDS}\n{BETTER}");
+        assert_eq!(read(&open, typed), open, "four lines");
+        let short = format!("{REQUEST_STARTS}\nmake it warmer");
+        assert_eq!(read(&short, typed), short, "no last line");
     }
 
     #[test]
     fn an_answer_to_a_request_without_a_typed_instruction_is_never_cut() {
         // The answer starts with what would be a typed instruction's section.
         let answer = format!("{REQUEST_STARTS}\nmake it warmer\n{REQUEST_ENDS}\n{BETTER}");
-        assert_eq!(read(&answer, false), answer);
-        assert_eq!(read(&answer, true), BETTER);
+        assert_eq!(read(&answer, None), answer);
+        assert_eq!(read(&answer, Some("make it warmer")), BETTER);
 
         let mut rewrite = answered();
         rewrite.ask(Ask::Shorten).expect("the follow-up");
-        assert!(!rewrite.sectioned, "a follow-up's answer is read whole");
+        assert!(
+            rewrite.sectioned.is_none(),
+            "a follow-up's answer is read whole"
+        );
         let mut rewrite = answered();
         rewrite.instruction = "make it warmer".to_owned();
         rewrite.ask(Ask::Typed).expect("the typed request");
-        assert!(rewrite.sectioned);
+        assert_eq!(rewrite.sectioned.as_deref(), Some("make it warmer"));
         let number = rewrite.number;
         assert!(rewrite.answered(number, Ok(BETTER.to_owned())));
         rewrite.ask(Ask::Shorten).expect("a follow-up after it");
-        assert!(!rewrite.sectioned, "and so is the next follow-up's");
+        assert!(
+            rewrite.sectioned.is_none(),
+            "and so is the next follow-up's"
+        );
+    }
+
+    #[test]
+    fn a_follow_up_s_answer_after_a_typed_request_is_shown_whole() {
+        let mut rewrite = answered();
+        rewrite.instruction = "make it warmer".to_owned();
+        let (number, _) = rewrite.ask(Ask::Typed).expect("the typed request");
+        assert!(rewrite.answered(number, Ok(BETTER.to_owned())));
+        let (number, _) = rewrite.ask(Ask::Shorten).expect("the follow-up");
+        // The answer has the lines of the section the request before it sent, which this one
+        // didn't send: they are the answer's own words, and are shown.
+        let answer = format!("{REQUEST_STARTS}\nmake it warmer\n{REQUEST_ENDS}\n{BETTER}");
+        assert!(rewrite.answered(number, Ok(answer)));
+        assert_eq!(rewrite.state_name(), "ready");
+        let shown = rewrite.shown_text().expect("a rewrite");
+        assert!(shown.contains("make it warmer"), "{shown}");
     }
 
     #[test]
