@@ -1,5 +1,6 @@
 //! The Quick Look panel, which is the shared `QLPreviewPanel` showing one item (the file) under the
-//! title it was given.
+//! title it was given. The app has one panel, so it has one [`QuickLook`], which every account's
+//! page previews through: [`preview`] and [`poll`].
 
 use std::{
     cell::RefCell,
@@ -62,7 +63,7 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "ExoQuickLookController"]
     #[ivars = RefCell<Option<Retained<PreviewItem>>>]
-    struct Controller;
+    pub(super) struct Controller;
 
     // The `QLPreviewPanelController` methods. The panel picks the first object in the responder
     // chain that accepts control of it, and hands itself over while it's open.
@@ -133,7 +134,7 @@ pub(super) trait Window {
 }
 
 /// The app's window and the shared `QLPreviewPanel`.
-pub(super) struct AppKit(pub(super) MainThreadMarker);
+pub(super) struct AppKit(MainThreadMarker);
 
 impl Window for AppKit {
     type Controller = &'static Controller;
@@ -190,11 +191,31 @@ impl Window for AppKit {
     }
 }
 
-/// Quick Look for the app's window.
-pub(super) struct QuickLook<W: Window = AppKit> {
+thread_local! {
+    /// The app's Quick Look, on the main thread. Pages don't keep their own: the panel asks only
+    /// the first controller after the window for its file, so a second page's controller would
+    /// hide the first's, and each page would go by a different idea of what the panel shows.
+    static QUICK_LOOK: RefCell<QuickLook> = RefCell::default();
+}
+
+/// Previews `path` under `title` in the app's Quick Look. Returns how soon to call [`poll`].
+pub(super) fn preview(mtm: MainThreadMarker, path: PathBuf, title: String) -> Option<Duration> {
+    QUICK_LOOK.with_borrow_mut(|quick_look| {
+        quick_look.preview(&mut AppKit(mtm), path, title, Instant::now())
+    })
+}
+
+/// Shows the file the app's Quick Look is waiting to, once its pause is over. Returns how long is
+/// left of the pause.
+pub(super) fn poll(mtm: MainThreadMarker) -> Option<Duration> {
+    QUICK_LOOK.with_borrow_mut(|quick_look| quick_look.poll(&mut AppKit(mtm), Instant::now()))
+}
+
+/// Quick Look for the app's window, whichever page asks.
+struct QuickLook<W: Window = AppKit> {
     /// The panel's controller, in the window's responder chain since the first preview.
     controller: Option<W::Controller>,
-    /// The file asked for last.
+    /// The file asked for last, by any page.
     last: Option<PathBuf>,
     /// A different file and its title, shown once the closed panel has had its pause.
     pending: Option<(PathBuf, String, Instant)>,
@@ -214,7 +235,7 @@ impl<W: Window> QuickLook<W> {
     /// Previews `path` under `title`, at once when it's the file asked for last, and otherwise once
     /// the panel has been closed for [`REOPEN_DELAY`]. Returns how soon to call
     /// [`QuickLook::poll`].
-    pub(super) fn preview(
+    fn preview(
         &mut self,
         window: &mut W,
         path: PathBuf,
@@ -236,7 +257,7 @@ impl<W: Window> QuickLook<W> {
     }
 
     /// Shows the pending file once its pause is over. Returns how long is left of the pause.
-    pub(super) fn poll(&mut self, window: &mut W, now: Instant) -> Option<Duration> {
+    fn poll(&mut self, window: &mut W, now: Instant) -> Option<Duration> {
         if let Some((path, title, _)) = self.pending.take_if(|(_, _, due)| *due <= now) {
             self.show(window, &path, &title);
         }
@@ -301,29 +322,67 @@ mod tests {
         }
     }
 
-    /// Asks `page` for `file` and waits out the pause.
-    fn preview(page: &mut QuickLook<Fake>, window: &mut Fake, file: &str, now: &mut Instant) {
-        page.preview(window, PathBuf::from(file), file.to_owned(), *now);
+    /// Asks for `file`, as any page does, and waits out the pause.
+    fn preview(app: &mut QuickLook<Fake>, window: &mut Fake, file: &str, now: &mut Instant) {
+        app.preview(window, PathBuf::from(file), file.to_owned(), *now);
         *now += REOPEN_DELAY;
-        page.poll(window, *now);
+        app.poll(window, *now);
     }
 
     #[test]
     fn a_file_clicked_on_one_page_shows_after_another_page_previewed_its_own() {
         let mut window = Fake::default();
-        let (mut work, mut personal) = (QuickLook::default(), QuickLook::default());
+        // Both pages preview through the app's one Quick Look.
+        let mut app = QuickLook::default();
         let mut now = Instant::now();
 
-        preview(&mut work, &mut window, "work/report.pdf", &mut now);
+        preview(&mut app, &mut window, "work/report.pdf", &mut now);
         assert_eq!(window.shown(), Some(Path::new("work/report.pdf")));
 
-        preview(&mut personal, &mut window, "personal/statement.pdf", &mut now);
+        preview(&mut app, &mut window, "personal/statement.pdf", &mut now);
         assert_eq!(window.shown(), Some(Path::new("personal/statement.pdf")));
 
-        preview(&mut work, &mut window, "work/invoice.pdf", &mut now);
+        preview(&mut app, &mut window, "work/invoice.pdf", &mut now);
         assert_eq!(window.shown(), Some(Path::new("work/invoice.pdf")));
 
-        preview(&mut work, &mut window, "work/report.pdf", &mut now);
+        preview(&mut app, &mut window, "work/report.pdf", &mut now);
+        assert_eq!(window.shown(), Some(Path::new("work/report.pdf")));
+        assert_eq!(window.items.len(), 1, "one controller, however many previews");
+    }
+
+    #[test]
+    fn a_file_asked_for_during_the_pause_replaces_the_one_waiting() {
+        let mut window = Fake::default();
+        let mut app = QuickLook::default();
+        let mut now = Instant::now();
+        preview(&mut app, &mut window, "work/report.pdf", &mut now);
+
+        // One page asks, and another does before the first's file has opened.
+        let work = PathBuf::from("work/invoice.pdf");
+        let wait = app.preview(&mut window, work, "invoice".to_owned(), now);
+        assert_eq!(wait, Some(REOPEN_DELAY));
+        assert_eq!(window.shown(), None, "the panel closes for the pause");
+        now += REOPEN_DELAY / 2;
+        let personal = PathBuf::from("personal/statement.pdf");
+        app.preview(&mut window, personal, "statement".to_owned(), now);
+        now += REOPEN_DELAY / 2;
+        assert!(app.poll(&mut window, now).is_some(), "the later file has its own pause");
+        assert_eq!(window.shown(), None);
+        now += REOPEN_DELAY / 2;
+        assert_eq!(app.poll(&mut window, now), None);
+        assert_eq!(window.shown(), Some(Path::new("personal/statement.pdf")));
+    }
+
+    #[test]
+    fn the_file_shown_last_reopens_at_once_after_the_panel_was_closed_by_hand() {
+        let mut window = Fake::default();
+        let mut app = QuickLook::default();
+        let mut now = Instant::now();
+        preview(&mut app, &mut window, "work/report.pdf", &mut now);
+
+        window.close();
+        let again = PathBuf::from("work/report.pdf");
+        assert_eq!(app.preview(&mut window, again, "report".to_owned(), now), None);
         assert_eq!(window.shown(), Some(Path::new("work/report.pdf")));
     }
 }
