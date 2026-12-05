@@ -171,6 +171,8 @@ pub(crate) struct SyncState {
     pub adopt: Option<String>,
     /// When it first changed since the last save.
     pub changed: Option<f64>,
+    /// How many changes it has had since it was opened ([`Open::touch`]).
+    pub edits: u64,
     /// When it was last saved.
     pub saved_at: f64,
     /// The record as the store has it, once the store has one: what it was last saved as, or
@@ -188,6 +190,7 @@ impl Default for SyncState {
         Self {
             adopt: None,
             changed: None,
+            edits: 0,
             saved_at: f64::NEG_INFINITY,
             saved: None,
             upload: exo_store::Upload::default(),
@@ -556,6 +559,7 @@ impl Open {
     /// Notes a change, to be saved within the second.
     pub fn touch(&mut self, now: f64) {
         self.sync.changed.get_or_insert(now);
+        self.sync.edits = self.sync.edits.wrapping_add(1);
     }
 
     /// Whether the field with the keyboard takes typing (the body, the subject, a recipient

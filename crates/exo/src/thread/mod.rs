@@ -370,7 +370,8 @@ impl ThreadView {
     /// Paints the thread view in `rect` (the content pane) and handles the mouse. `region` is
     /// where the keyboard is, and the messages' focus bar shows while the keyboard is theirs.
     /// `drafts` are the thread's drafts, drawn under the messages they answer. `typing` says one
-    /// of them has the keyboard, so its bottom is kept in view.
+    /// of them has the keyboard. `followed` is how many changes that draft has had, when its form
+    /// is under its message, so its bottom is kept in view.
     #[expect(
         clippy::too_many_arguments,
         reason = "one screen, drawn from the app's state; a struct would only rename them"
@@ -386,6 +387,7 @@ impl ThreadView {
         events: &[Event],
         mut drafts: Option<&mut crate::compose::Inline<'_>>,
         typing: bool,
+        followed: Option<u64>,
         notes: &mut Notes,
     ) -> Vec<Action> {
         let ctx = ui.ctx().clone();
@@ -712,6 +714,7 @@ impl ThreadView {
             reveal,
             wheel.y,
             typing,
+            followed,
             bodies,
             drafts.as_deref(),
             &draft_heights,

@@ -738,6 +738,27 @@ fn the_wheel_scrolls_a_long_thread_while_the_reply_under_it_has_the_keyboard() {
     app.type_text("!");
     app.wait(0.5);
     assert_eq!(scroll(&app), at_reply, "back at the reply");
+
+    // Scrolled up again and popped out, as the hint said, the reply leaves the thread where it
+    // is, and so does typing in the pop-out.
+    app.harness
+        .input_mut()
+        .events
+        .push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 800.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+    app.wait(0.5);
+    let read = scroll(&app);
+    assert!(read < at_reply - 500.0, "scrolled up again: {read}");
+    app.press(Key::P, COMMAND.plus(Modifiers::SHIFT));
+    app.wait(0.5);
+    assert_eq!(scroll(&app), read, "popping the reply out left the thread");
+    app.type_text(" More soon.");
+    app.wait(0.5);
+    assert_eq!(scroll(&app), read, "typing in the pop-out left the thread");
 }
 
 #[test]
