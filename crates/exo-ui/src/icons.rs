@@ -317,6 +317,13 @@ pub fn paint_spinner(painter: &egui::Painter, rect: Rect, now: f64, color: Color
     );
 }
 
+/// The loading disc's fill, which is white in both themes.
+const LOADING_DISC: Color32 = Color32::WHITE;
+/// The loading disc's arc: the light theme's icon colour (black at 30%) in both themes, since
+/// the disc is white in both. The dark theme's icon colour is white at 30%, which can't be seen
+/// on it.
+const LOADING_ARC: Color32 = Color32::from_black_alpha(77);
+
 /// Paints a page's centered loading disc: a 48px white circle with its top-left at the window's
 /// center (`top: 50%; left: 50%`), three soft shadows, and a 16px (7px-radius, 2px-stroked,
 /// three-quarter-turn) spinner in its middle.
@@ -341,20 +348,19 @@ pub fn paint_loading_spinner(ui: &Ui) {
             Color32::from_rgba_premultiplied(0, 0, 0, 20),
         ),
     ];
-    let palette = crate::palette(ui.ctx());
     let disc = Rect::from_min_size(ui.ctx().content_rect().center(), Vec2::splat(48.0));
     for shadow in SHADOWS {
         shadow.paint(ui.painter(), disc, egui::CornerRadius::same(24));
     }
     ui.painter()
-        .circle_filled(disc.center(), 24.0, Color32::WHITE);
+        .circle_filled(disc.center(), 24.0, LOADING_DISC);
     let now = ui.input(|input| input.time);
     paint_spinner_arc(
         ui.painter(),
         disc.center(),
         7.0,
         1.5 * std::f32::consts::PI,
-        egui::Stroke::new(2.0, palette.icon_base_default),
+        egui::Stroke::new(2.0, LOADING_ARC),
         now,
     );
 }
@@ -384,6 +390,38 @@ pub fn paint_dots_spinner(painter: &egui::Painter, rect: Rect, now: f64, color: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_loading_disc_s_arc_can_be_seen_on_it() {
+        // The arc over the disc, as painted, and each one's relative luminance (WCAG).
+        let alpha = f32::from(LOADING_ARC.a()) / 255.0;
+        let luminance = |channels: [f32; 3]| {
+            let linear = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(channels[0])
+                + 0.7152 * linear(channels[1])
+                + 0.0722 * linear(channels[2])
+        };
+        let disc =
+            [LOADING_DISC.r(), LOADING_DISC.g(), LOADING_DISC.b()].map(|c| f32::from(c) / 255.0);
+        // Premultiplied: the arc's channels already carry its alpha.
+        let arc = [LOADING_ARC.r(), LOADING_ARC.g(), LOADING_ARC.b()].map(|c| f32::from(c) / 255.0);
+        let over = [0, 1, 2].map(|i| arc[i] + disc[i] * (1.0 - alpha));
+        let (lighter, darker) = (
+            luminance(disc).max(luminance(over)),
+            luminance(disc).min(luminance(over)),
+        );
+        let contrast = (lighter + 0.05) / (darker + 0.05);
+        assert!(
+            contrast >= 2.0,
+            "the arc stands out from the disc ({contrast:.2}:1)"
+        );
+    }
 
     #[test]
     fn every_icon_is_compiled_in_with_its_geometry() {

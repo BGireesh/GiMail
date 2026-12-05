@@ -5,7 +5,12 @@
 //!
 //! Exo has no server for Calendar to push changes through, so it polls. It reads the days on
 //! screen every minute while the window is focused and every five minutes otherwise, and the
-//! calendar lists every ten, for the mail account and the calendar accounts signed in.
+//! calendar lists every ten, for the mail account and the calendar accounts signed in. A calendar
+//! with nothing on those days is read every fifteen minutes instead ([`QUIET`]).
+//!
+//! Calendars are fetched off the task, a few at a time ([`FETCHES`]), and each answer comes back
+//! to it as a request. So the task goes on answering meanwhile: other days show what the store
+//! has at once, and a guest's calendar doesn't wait for an account's many calendars.
 //!
 //! Changes go into the store's calendar queue ([`CalendarChange`]), which shows them on the
 //! calendar at once, keeps them across a quit and sends them once the connection allows. New
@@ -19,7 +24,7 @@
 //! clock at least every minute, so a Mac that wakes past a refresh refreshes then.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -33,9 +38,9 @@ use exo_store::{
     CalendarRemote, Connection, InviteLinks, Outage, Recurrence, Refusal, RsvpStatus, Store,
     StoredEvent,
 };
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::Clock;
 use crate::account::{Loader, Presence, Repaint};
@@ -55,6 +60,14 @@ const HOLD: SignedDuration = SignedDuration::from_secs(10);
 const CACHE_CHECK: Duration = Duration::from_secs(60);
 /// How many colleagues' calendars a refresh of the cache reads at a time.
 const CACHE_READS: usize = 4;
+/// How many of my calendars are fetched at a time.
+const FETCHES: usize = 4;
+/// How long the fetched days of a calendar with nothing on them stay fresh, when that's longer
+/// than [`FOCUSED`] or [`UNFOCUSED`] says. An account can sync hundreds of calendars it took over
+/// from colleagues, nearly all of them empty.
+const QUIET: Duration = Duration::from_secs(900);
+/// While calendars come in, the events on screen are read again this often at most.
+const READ_EVERY: Duration = Duration::from_millis(250);
 
 /// Days of events, from some calendars, in a time zone.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +96,7 @@ pub struct Data {
     pub events: Vec<StoredEvent>,
     /// The `.ics` of the last thread asked about that has an invite, by thread.
     pub invite: Option<(String, Vec<u8>)>,
-    /// A new window's events are being fetched.
+    /// A new window's events are being fetched. What the store has of them shows meanwhile.
     pub loading: bool,
     /// Free/busy as last asked for (my shown calendars, for Find Time): each calendar's busy
     /// spans, or `None` when Calendar won't say, and the time it covers.
@@ -230,6 +243,15 @@ enum Request {
         (Timestamp, Timestamp),
         Option<Option<Vec<CalendarEvent>>>,
     ),
+    /// From the task fetching it: `days` of `calendar`, asked of the provider at `started`.
+    /// `came` says whether they were fetched, or is `None` when they weren't asked for, because
+    /// other days were on screen by its turn.
+    Fetched {
+        calendar: String,
+        days: Range<Date>,
+        started: Instant,
+        came: Option<bool>,
+    },
     /// From a refresh of the cache of colleagues' calendars: one person's answer.
     CacheLoaded(Box<CacheAnswer>),
     /// Refresh this listed colleague's cached calendar now, whatever the schedule says.
@@ -328,6 +350,7 @@ impl CalendarSync {
         let handle = store.clone();
         recovery::spawn(restarts, {
             let (requests, shared) = (requests.clone(), shared.clone());
+            let restarts = restarts.clone();
             move || {
                 if std::mem::replace(&mut resumed, true) {
                     shared.busy.fetch_add(1, Ordering::SeqCst);
@@ -342,6 +365,16 @@ impl CalendarSync {
                     shared: shared.clone(),
                     window: None,
                     fetched: Vec::new(),
+                    in_flight: HashSet::new(),
+                    fetches: Arc::new(Semaphore::new(FETCHES)),
+                    restarts: restarts.clone(),
+                    read_due: false,
+                    quiet: HashSet::new(),
+                    read_at: None,
+                    loading: false,
+                    first_loads: HashSet::new(),
+                    failed_at: HashMap::new(),
+                    sent_at: HashMap::new(),
                     listed: None,
                     retry_at: None,
                     invite: LatestInvite::default(),
@@ -618,6 +651,27 @@ struct Task {
     window: Option<Window>,
     /// Calendar and days fetched, and when.
     fetched: Vec<(String, Range<Date>, Instant)>,
+    /// Calendar and days being fetched off the task.
+    in_flight: HashSet<(String, Range<Date>)>,
+    /// Lets [`FETCHES`] fetches run at a time.
+    fetches: Arc<Semaphore>,
+    /// Stops the fetches with the account's loops, before its store goes.
+    restarts: Arc<Restarts>,
+    /// A shown calendar came since the events on screen were last read.
+    read_due: bool,
+    /// The synced calendars with nothing on the window's days, as last looked ([`QUIET`]).
+    quiet: HashSet<String>,
+    /// When the events on screen were last read because a calendar came.
+    read_at: Option<Instant>,
+    /// The window's days are being fetched for the first time ([`Task::first_loads`]).
+    loading: bool,
+    /// The days whose first fetch is under way, on screen or not.
+    first_loads: HashSet<Range<Date>>,
+    /// When each calendar's fetch last failed. It isn't asked again for [`RETRY`].
+    failed_at: HashMap<String, Instant>,
+    /// When a change was last sent to each calendar. A fetch asked before that may have missed
+    /// it.
+    sent_at: HashMap<String, Instant>,
     /// When the calendar list was last fetched.
     listed: Option<Instant>,
     /// When the next queued change is due, once its hold or its backoff is over.
@@ -679,8 +733,8 @@ impl Task {
                 .clone();
             if resumed && let Some(window) = window {
                 self.window = Some(window);
-                self.fetch(false).await;
                 self.read().await;
+                self.start_fetch(false);
             }
             self.flush(false).await;
         }
@@ -726,8 +780,8 @@ impl Task {
                     if self.listed.is_none_or(|at| at.elapsed() >= LIST_FRESH) {
                         self.list().await;
                     }
-                    if self.fetch(true).await {
-                        self.read().await;
+                    if !self.down() {
+                        self.start_fetch(true);
                     }
                 }
             }
@@ -1054,13 +1108,20 @@ impl Task {
     async fn handle(&mut self, request: Request) {
         match request {
             Request::Show(window) => {
+                let days = window.days.clone();
                 self.window = Some(window);
-                self.set_loading(true);
-                self.read().await;
-                if self.fetch(false).await {
-                    self.read().await;
+                let before = self.in_flight.len();
+                self.start_fetch(false);
+                // Loading while the days are fetched for the first time: started now, or still
+                // under way from when they were last on screen.
+                if self.in_flight.len() > before {
+                    self.first_loads.insert(days.clone());
                 }
-                self.set_loading(false);
+                self.loading = self.first_loads.contains(&days) && self.fetching();
+                // What the store has shows at once, and what's fetched as it comes.
+                self.note_quiet().await;
+                self.read().await;
+                self.set_loading(self.loading);
             }
             Request::Queue {
                 token,
@@ -1124,9 +1185,7 @@ impl Task {
                     });
                 }
                 self.list().await;
-                if self.fetch(false).await {
-                    self.read().await;
-                }
+                self.start_fetch(false);
                 self.flush(false).await;
             }
             Request::Forget { email, removed } => {
@@ -1190,6 +1249,12 @@ impl Task {
                     self.repaint.request();
                 }
             }
+            Request::Fetched {
+                calendar,
+                days,
+                started,
+                came,
+            } => self.take_fetched(calendar, days, started, came).await,
             Request::CacheLoaded(answer) => {
                 self.cache_reading = self.cache_reading.saturating_sub(1);
                 self.cache_answer(*answer).await;
@@ -1229,16 +1294,47 @@ impl Task {
         }
     }
 
-    /// When to look at the days on screen again.
-    fn next_poll(&self) -> Duration {
+    /// How long `calendar`'s days on screen stay fresh.
+    fn fresh_for(&self, calendar: &str) -> Duration {
         let fresh = self.freshness();
-        let oldest = self.fetched.iter().map(|(_, _, at)| *at).min();
-        match (self.window.as_ref(), oldest) {
-            (Some(_), Some(at)) => fresh
-                .saturating_sub(at.elapsed())
-                .max(Duration::from_secs(1)),
-            (Some(_), None) => RETRY,
-            (None, _) => LIST_FRESH,
+        if self.quiet.contains(calendar) {
+            fresh.max(QUIET)
+        } else {
+            fresh
+        }
+    }
+
+    /// When to look at the days on screen again: once the first calendar fetched for them is
+    /// no longer fresh.
+    fn next_poll(&self) -> Duration {
+        let Some(window) = &self.window else {
+            return LIST_FRESH;
+        };
+        let now = Instant::now();
+        let mut have = HashSet::new();
+        let wait = self
+            .fetched
+            .iter()
+            .filter(|(_, days, _)| covers(days, &window.days))
+            .map(|(calendar, _, at)| {
+                have.insert(calendar.as_str());
+                self.fresh_for(calendar)
+                    .saturating_sub(now.saturating_duration_since(*at))
+            })
+            .min()
+            .map_or(RETRY, |wait| wait.max(Duration::from_secs(1)));
+        // A calendar whose fetch failed, or never ran, is asked again as soon as a busy one
+        // would be, however long the others stay fresh.
+        let missing = window.synced.iter().any(|calendar| {
+            !have.contains(calendar.as_str())
+                && !self
+                    .in_flight
+                    .contains(&(calendar.clone(), window.days.clone()))
+        });
+        if missing {
+            wait.min(self.freshness())
+        } else {
+            wait
         }
     }
 
@@ -1465,9 +1561,14 @@ impl Task {
         if changed.is_empty() {
             return;
         }
-        // A series' instances, or what a refusal left, come with a fetch.
+        // A series' instances, or what a refusal left, come with a fetch. One asked for before
+        // the change went out is fetched again when it comes (`Task::take_fetched`).
+        let now = Instant::now();
+        for calendar in &changed {
+            self.sent_at.insert(calendar.clone(), now);
+        }
         self.fetched.retain(|(id, ..)| !changed.contains(id));
-        self.fetch(false).await;
+        self.fetch_now(&changed).await;
         self.read().await;
     }
 
@@ -1507,6 +1608,9 @@ impl Task {
     }
 
     fn set_loading(&self, loading: bool) {
+        if self.shared.data.borrow().loading == loading {
+            return;
+        }
         let mut data = Data::clone(&self.shared.data.borrow());
         data.loading = loading;
         self.shared.data.send_replace(Arc::new(data));
@@ -1520,23 +1624,196 @@ impl Task {
         self.repaint.request();
     }
 
-    /// Fetches the window's days of each synced calendar that hasn't been (or, when
-    /// `refresh`, was fetched longer ago than the freshness allows). Returns whether anything
-    /// came.
-    async fn fetch(&mut self, refresh: bool) -> bool {
+    /// Starts fetching the window's days of each synced calendar that hasn't been fetched (or,
+    /// when `refresh`, was fetched longer ago than its freshness allows) and isn't being fetched
+    /// already. They're fetched off the task, [`FETCHES`] at a time, in order: the accounts' own
+    /// calendars first and then the shown ones. Each answer comes back as a request ([`Task::take_fetched`]),
+    /// counted busy until it's handled, so the task answers others meanwhile.
+    fn start_fetch(&mut self, refresh: bool) {
         let Some(window) = self.window.clone() else {
-            return false;
+            return;
         };
-        let fresh = self.freshness();
-        let mut fetched_any = false;
-        for calendar in &window.synced {
-            let covered = self.fetched.iter().any(|(id, days, at)| {
-                id == calendar
-                    && days.start <= window.days.start
-                    && days.end >= window.days.end
-                    && (!refresh || at.elapsed() < fresh)
+        let mut due = due(
+            &window,
+            &self.fetched,
+            &self.in_flight,
+            Instant::now(),
+            |calendar| refresh.then(|| self.fresh_for(calendar)),
+        );
+        // One that just failed waits for its retry.
+        due.retain(|calendar| {
+            !self
+                .failed_at
+                .get(calendar)
+                .is_some_and(|at| at.elapsed() < RETRY)
+        });
+        if due.is_empty() {
+            return;
+        }
+        let own = self.own_calendars();
+        let shown: HashSet<&str> = window.shown.iter().map(String::as_str).collect();
+        due.sort_by_key(|calendar| (!own.contains(calendar), !shown.contains(calendar.as_str())));
+        // Each says how it went when dropped, so a fetch that's stopped or panics is answered too.
+        let mut answers = Vec::with_capacity(due.len());
+        for calendar in due {
+            self.in_flight
+                .insert((calendar.clone(), window.days.clone()));
+            self.shared.busy.fetch_add(1, Ordering::SeqCst);
+            answers.push(Answer {
+                requests: self.requests.clone(),
+                shared: self.shared.clone(),
+                calendar,
+                days: window.days.clone(),
+                started: Instant::now(),
+                came: Some(false),
             });
-            if covered {
+        }
+        let (store, fetches, tz) = (self.store.clone(), self.fetches.clone(), window.tz);
+        // One task takes them in order, so the first ones' turns come first.
+        let fetch = futures::stream::iter(answers)
+            .map(move |mut answer| {
+                let (store, fetches, tz) = (store.clone(), fetches.clone(), tz.clone());
+                async move {
+                    // Never closed, so its turn always comes.
+                    let _turn = fetches.acquire().await;
+                    // Days left since aren't asked for. Those on screen have the turn.
+                    let left = answer
+                        .shared
+                        .window
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        .is_some_and(|on_screen| on_screen.days != answer.days);
+                    if left {
+                        answer.set(None);
+                        return;
+                    }
+                    answer.started = Instant::now();
+                    // A panic fails this calendar alone, not the ones after it.
+                    let fetched = std::panic::AssertUnwindSafe(store.sync_events(
+                        &answer.calendar,
+                        answer.days.clone(),
+                        &tz,
+                    ))
+                    .catch_unwind()
+                    .await;
+                    match fetched {
+                        Ok(Ok(())) => answer.set(Some(true)),
+                        Ok(Err(error)) => log::warn!("fetching a calendar's events: {error}"),
+                        Err(_) => log::error!("fetching a calendar's events panicked"),
+                    }
+                }
+            })
+            .buffer_unordered(FETCHES)
+            .for_each(|()| std::future::ready(()));
+        self.restarts
+            .spawn_task(&tokio::runtime::Handle::current(), fetch);
+    }
+
+    /// The accounts' own (primary) calendars, as last listed.
+    fn own_calendars(&self) -> HashSet<String> {
+        self.shared
+            .data
+            .borrow()
+            .calendars
+            .iter()
+            .flatten()
+            .filter(|listed| listed.calendar.primary)
+            .map(|listed| listed.calendar.id.clone())
+            .collect()
+    }
+
+    /// Whether any calendar's days on screen are being fetched.
+    fn fetching(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|window| self.in_flight.iter().any(|(_, days)| *days == window.days))
+    }
+
+    /// Takes a fetch's answer ([`Task::start_fetch`]). When it's for the days on screen, the
+    /// events are read again: once a shown calendar came, [`READ_EVERY`] at most (a later answer
+    /// reads what an earlier one left), and after the last one, which also ends the window's
+    /// loading and notes which calendars are quiet.
+    async fn take_fetched(
+        &mut self,
+        calendar: String,
+        days: Range<Date>,
+        started: Instant,
+        came: Option<bool>,
+    ) {
+        self.in_flight.remove(&(calendar.clone(), days.clone()));
+        if !self.in_flight.iter().any(|(_, coming)| *coming == days) {
+            self.first_loads.remove(&days);
+        }
+        match came {
+            Some(true) => {
+                self.failed_at.remove(&calendar);
+            }
+            Some(false) => {
+                self.failed_at.insert(calendar.clone(), Instant::now());
+            }
+            None => {}
+        }
+        let on_screen = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.days == days);
+        let shown = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.shown.contains(&calendar));
+        if came == Some(true) {
+            // A change sent since it was asked for may be missing from it, and what it wrote
+            // may cover days on screen. So it doesn't count, and the calendar is fetched again.
+            let missed = self
+                .sent_at
+                .get(&calendar)
+                .is_some_and(|sent| started < *sent);
+            if missed {
+                self.fetched.retain(|(id, ..)| id != &calendar);
+                self.fetch_now(std::slice::from_ref(&calendar)).await;
+                self.read().await;
+            } else {
+                self.note_fetched(&calendar, &days);
+                self.read_due |= on_screen && shown;
+            }
+        }
+        if !on_screen {
+            return;
+        }
+        if came.is_none() {
+            // It was passed over for other days just before these came back on screen.
+            self.start_fetch(false);
+        }
+        if !self.fetching() {
+            self.loading = false;
+            self.note_quiet().await;
+        } else if !self.read_due || self.read_at.is_some_and(|at| at.elapsed() < READ_EVERY) {
+            // Nothing new to show, or it was read a moment ago: a later answer reads it.
+            return;
+        }
+        self.read().await;
+        self.read_due = false;
+        self.read_at = self.fetching().then(Instant::now);
+        self.set_loading(self.loading);
+    }
+
+    /// Records that `calendar`'s `days` were fetched just now.
+    fn note_fetched(&mut self, calendar: &str, days: &Range<Date>) {
+        self.fetched
+            .retain(|(id, had, _)| !(id == calendar && covers(days, had)));
+        self.fetched
+            .push((calendar.to_owned(), days.clone(), Instant::now()));
+    }
+
+    /// Fetches the window's days of those of `calendars` it syncs, in turn, before anything else
+    /// is answered: the few a change was just sent to.
+    async fn fetch_now(&mut self, calendars: &[String]) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        for calendar in calendars {
+            if !window.synced.contains(calendar) {
                 continue;
             }
             match self
@@ -1544,20 +1821,26 @@ impl Task {
                 .sync_events(calendar, window.days.clone(), &window.tz)
                 .await
             {
-                Ok(()) => {
-                    self.fetched.retain(|(id, days, _)| {
-                        !(id == calendar
-                            && days.start >= window.days.start
-                            && days.end <= window.days.end)
-                    });
-                    self.fetched
-                        .push((calendar.clone(), window.days.clone(), Instant::now()));
-                    fetched_any = true;
-                }
+                Ok(()) => self.note_fetched(calendar, &window.days),
                 Err(error) => log::warn!("fetching a calendar's events: {error}"),
             }
         }
-        fetched_any
+    }
+
+    /// Looks which synced calendars have nothing on the window's days, to fetch those less often
+    /// ([`QUIET`]).
+    async fn note_quiet(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        match self
+            .store
+            .events(&window.synced, window.days.clone(), &window.tz)
+            .await
+        {
+            Ok(events) => self.quiet = quiet(&window.synced, &events, &self.own_calendars()),
+            Err(error) => log::error!("reading events: {error}"),
+        }
     }
 
     /// Reads the window's events and the queued changes made to them from the store, and
@@ -1573,12 +1856,92 @@ impl Task {
                 let mut data = Data::clone(&self.shared.data.borrow());
                 data.window = Some(window.clone());
                 data.events = events;
+                data.loading = self.loading;
                 self.shared.data.send_replace(Arc::new(data));
                 self.repaint.request();
             }
             Err(error) => log::error!("reading events: {error}"),
         }
     }
+}
+
+/// A fetch's answer to the task, sent when it's dropped: at the fetch's end, or when the fetch is
+/// stopped or panics, so the task never waits for one that's gone.
+struct Answer {
+    requests: mpsc::UnboundedSender<Request>,
+    shared: Arc<Shared>,
+    calendar: String,
+    days: Range<Date>,
+    started: Instant,
+    came: Option<bool>,
+}
+
+impl Answer {
+    /// Says whether the days came (`None`: they weren't asked for).
+    fn set(&mut self, came: Option<bool>) {
+        self.came = came;
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        let answer = Request::Fetched {
+            calendar: std::mem::take(&mut self.calendar),
+            days: self.days.clone(),
+            started: self.started,
+            came: self.came,
+        };
+        if self.requests.send(answer).is_err() {
+            self.shared.busy.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Whether `days` take in all of `within`.
+fn covers(days: &Range<Date>, within: &Range<Date>) -> bool {
+    days.start <= within.start && days.end >= within.end
+}
+
+/// The calendars of `window.synced` to fetch at `now`: those whose days in `window` weren't
+/// fetched, or were longer ago than `fresh_for` says for them (`None`: however long ago will do),
+/// unless they're being fetched already.
+fn due(
+    window: &Window,
+    fetched: &[(String, Range<Date>, Instant)],
+    in_flight: &HashSet<(String, Range<Date>)>,
+    now: Instant,
+    fresh_for: impl Fn(&str) -> Option<Duration>,
+) -> Vec<String> {
+    window
+        .synced
+        .iter()
+        .filter(|calendar| {
+            if in_flight.contains(&((*calendar).clone(), window.days.clone())) {
+                return false;
+            }
+            let fresh = fresh_for(calendar);
+            !fetched.iter().any(|(id, days, at)| {
+                id == *calendar
+                    && covers(days, &window.days)
+                    && fresh.is_none_or(|fresh| now.saturating_duration_since(*at) < fresh)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Those of the `synced` calendars with none of `events` (the events on screen), leaving out the
+/// accounts' `own` calendars, which are never quiet.
+fn quiet(synced: &[String], events: &[StoredEvent], own: &HashSet<String>) -> HashSet<String> {
+    let busy: HashSet<&str> = events
+        .iter()
+        .map(|stored| stored.calendar_id.as_str())
+        .collect();
+    synced
+        .iter()
+        .filter(|calendar| !busy.contains(calendar.as_str()) && !own.contains(*calendar))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1598,11 +1961,22 @@ mod tests {
         std::path::PathBuf,
         crate::account::Account,
     ) {
+        account_on(name, mock_servers::Config::default())
+    }
+
+    /// [`account`], on mock servers built from `config`.
+    fn account_on(
+        name: &str,
+        config: mock_servers::Config,
+    ) -> (
+        tokio::runtime::Runtime,
+        mock_servers::MockServer,
+        std::path::PathBuf,
+        crate::account::Account,
+    ) {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let server = runtime
-            .block_on(mock_servers::MockServer::start(
-                mock_servers::Config::default(),
-            ))
+            .block_on(mock_servers::MockServer::start(config))
             .expect("mock starts");
         let tokens = Arc::new(gmail::StaticToken(mock_servers::DEV_ACCESS_TOKEN.into()));
         let dir = std::env::temp_dir().join(format!("exo-calendar-{name}-{}", std::process::id()));
@@ -1759,6 +2133,252 @@ mod tests {
         assert!(
             found["items"].as_array().is_some_and(Vec::is_empty),
             "Calendar never heard of it"
+        );
+    }
+
+    #[test]
+    fn calendars_are_due_when_not_fetched_or_no_longer_fresh() {
+        let day = Date::constant(2026, 11, 16);
+        let window = Window {
+            days: day..Date::constant(2026, 11, 23),
+            shown: vec![ME.into()],
+            synced: vec![
+                ME.into(),
+                "team".into(),
+                "quiet".into(),
+                "new".into(),
+                "coming".into(),
+                "elsewhere".into(),
+            ],
+            tz: TimeZone::UTC,
+        };
+        let now = Instant::now() + Duration::from_secs(3600);
+        let ago = |seconds| now - Duration::from_secs(seconds);
+        let fetched = vec![
+            (ME.to_owned(), window.days.clone(), ago(120)),
+            ("team".to_owned(), window.days.clone(), ago(30)),
+            ("quiet".to_owned(), window.days.clone(), ago(120)),
+            // Other days than the window's.
+            (
+                "elsewhere".to_owned(),
+                Date::constant(2026, 12, 1)..Date::constant(2026, 12, 8),
+                ago(5),
+            ),
+        ];
+        let in_flight = HashSet::from([("coming".to_owned(), window.days.clone())]);
+        let fresh = |calendar: &str| Some(if calendar == "quiet" { QUIET } else { FOCUSED });
+        assert_eq!(
+            due(&window, &fetched, &in_flight, now, fresh),
+            [ME, "new", "elsewhere"],
+            "a refresh: fetched over a minute ago, never, or on other days"
+        );
+        assert_eq!(
+            due(&window, &fetched, &in_flight, now, |_| None),
+            ["new", "elsewhere"],
+            "new days: whatever was fetched will do"
+        );
+        let later = now + QUIET;
+        assert_eq!(
+            due(&window, &fetched, &HashSet::new(), later, fresh),
+            [ME, "team", "quiet", "new", "coming", "elsewhere"],
+            "the quiet one's turn comes too"
+        );
+    }
+
+    #[test]
+    fn calendars_with_nothing_on_screen_are_quiet_except_my_own() {
+        let stored = |calendar: &str| StoredEvent {
+            calendar_id: calendar.into(),
+            event: CalendarEvent::default(),
+            unsynced: false,
+        };
+        let synced: Vec<String> = [ME, "team", "transferred-1", "transferred-2"]
+            .map(String::from)
+            .to_vec();
+        let own = HashSet::from([ME.to_owned()]);
+        assert_eq!(
+            quiet(&synced, &[stored("team"), stored("team")], &own),
+            HashSet::from(["transferred-1".to_owned(), "transferred-2".to_owned()]),
+        );
+        assert_eq!(
+            quiet(&synced, &[stored(ME), stored("transferred-2")], &own),
+            HashSet::from(["team".to_owned(), "transferred-1".to_owned()]),
+        );
+    }
+
+    const LENA: &str = "lena@brightmoor.co";
+    /// How many `Transferred from …` calendars the busy account has besides its own.
+    const TRANSFERRED: usize = 48;
+    /// How long each of Google's answers takes for the busy account. One at a time, its
+    /// calendars take [`TRANSFERRED`] times this to fetch.
+    const LATENCY: Duration = Duration::from_millis(250);
+
+    /// An account that syncs [`TRANSFERRED`] empty calendars besides its own, as one that took
+    /// over many colleagues' calendars does, with every answer of Google's [`LATENCY`] late.
+    fn busy_account(
+        name: &str,
+    ) -> (
+        tokio::runtime::Runtime,
+        mock_servers::MockServer,
+        std::path::PathBuf,
+        crate::account::Account,
+    ) {
+        account_on(
+            name,
+            mock_servers::Config {
+                extra_calendars: TRANSFERRED,
+                latency: LATENCY,
+                ..mock_servers::Config::default()
+            },
+        )
+    }
+
+    /// `days` of the busy account's own calendar, with every calendar of its synced.
+    fn busy_window(days: Range<Date>) -> Window {
+        let mut synced: Vec<String> = (0..TRANSFERRED)
+            .map(|n| format!("transferred-{n}@group.calendar.google.com"))
+            .collect();
+        synced.push(ME.into());
+        Window {
+            days,
+            shown: vec![ME.into()],
+            synced,
+            tz: TimeZone::get("America/New_York").expect("zone"),
+        }
+    }
+
+    /// Waits until `done` holds, idle or not, for `within` at most.
+    fn soon(calendar: &CalendarSync, within: Duration, done: impl Fn(&Data) -> bool) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < within {
+            if done(&calendar.data()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Waits until the task is idle, for as long as the busy account's calendars take one at a
+    /// time and more.
+    fn idle(calendar: &CalendarSync) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < LATENCY * (TRANSFERRED as u32) * 3 {
+            if calendar.is_idle() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn a_guest_s_calendar_comes_while_my_calendars_are_fetched() {
+        let (_runtime, _server, dir, account) = busy_account("calendar-busy-guest");
+        let calendar = account.calendar();
+        assert!(idle(calendar), "the calendars are listed");
+        let monday = Date::constant(2026, 11, 16);
+        let window = busy_window(monday..Date::constant(2026, 11, 23));
+        let tz = window.tz.clone();
+        calendar.show(window);
+        // Meanwhile, a guest's calendar is asked for, as Meet does.
+        let day = |date: Date| date.to_zoned(tz.clone()).expect("exists").timestamp();
+        calendar.load_guests(
+            &[LENA.to_owned()],
+            day(Date::constant(2026, 11, 17)),
+            day(Date::constant(2026, 11, 18)),
+        );
+        let came = soon(calendar, Duration::from_millis(2500), |data| {
+            data.guests.get(LENA).is_some_and(|guest| !guest.loading)
+        });
+        let loading = calendar.data().loading;
+        assert!(idle(calendar));
+        drop(account);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(came, "Lena's calendar came");
+        assert!(loading, "while my calendars were still being fetched");
+    }
+
+    #[test]
+    fn days_asked_for_during_a_fetch_show_their_stored_events_at_once() {
+        let (_runtime, _server, dir, account) = busy_account("calendar-busy-days");
+        let calendar = account.calendar();
+        let this_week = busy_window(Date::constant(2026, 11, 16)..Date::constant(2026, 11, 23));
+        calendar.show(this_week.clone());
+        assert!(idle(calendar), "this week is fetched");
+        assert!(
+            !calendar.data().events.is_empty(),
+            "the fixtures have events this week"
+        );
+        // Days never fetched, whose fetch takes a while.
+        let spring = busy_window(Date::constant(2027, 3, 1)..Date::constant(2027, 3, 8));
+        calendar.show(spring.clone());
+        assert!(
+            soon(calendar, Duration::from_secs(2), |data| {
+                data.window.as_ref() == Some(&spring)
+            }),
+            "spring is on screen"
+        );
+        // Back to this week while spring is still being fetched.
+        calendar.show(this_week.clone());
+        let shown = soon(calendar, Duration::from_secs(2), |data| {
+            data.window.as_ref() == Some(&this_week) && !data.events.is_empty()
+        });
+        assert!(idle(calendar));
+        drop(account);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            shown,
+            "this week's stored events show without waiting for spring"
+        );
+    }
+
+    #[test]
+    fn shown_calendars_show_as_they_come_not_after_the_last_one() {
+        const TEAM: &str = "c_8f3b2a1d9e7c4b6a5f01@group.calendar.google.com";
+        let (_runtime, _server, dir, account) = busy_account("calendar-busy-shown");
+        let calendar = account.calendar();
+        assert!(idle(calendar), "the calendars are listed");
+        let mut window = busy_window(Date::constant(2026, 11, 16)..Date::constant(2026, 11, 23));
+        window.shown.push(TEAM.into());
+        window.synced.push(TEAM.into());
+        calendar.show(window);
+        // Mine and the team's are fetched first and come together, long before the last one.
+        let has = |data: &Data, id: &str| data.events.iter().any(|stored| stored.calendar_id == id);
+        // However long that takes on a slow machine: `loading` below says it was before the last.
+        let both = soon(calendar, Duration::from_secs(10), |data| {
+            has(data, ME) && has(data, TEAM)
+        });
+        let loading = calendar.data().loading;
+        assert!(idle(calendar));
+        drop(account);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(both, "my events and the team's show");
+        assert!(
+            loading,
+            "while the other calendars were still being fetched"
+        );
+    }
+
+    #[test]
+    fn my_calendars_are_fetched_several_at_a_time() {
+        let (_runtime, _server, dir, account) = busy_account("calendar-busy-together");
+        let calendar = account.calendar();
+        assert!(idle(calendar), "the calendars are listed");
+        let window = busy_window(Date::constant(2026, 11, 16)..Date::constant(2026, 11, 23));
+        let started = Instant::now();
+        calendar.show(window.clone());
+        assert!(idle(calendar), "the week is fetched");
+        let took = started.elapsed();
+        let data = calendar.data();
+        drop(account);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(data.window.as_ref(), Some(&window));
+        assert!(!data.loading, "nothing is loading once every calendar came");
+        // One at a time they take the latency each, at least.
+        assert!(
+            took < LATENCY * (TRANSFERRED as u32) * 3 / 4,
+            "{TRANSFERRED} calendars came in {took:?}"
         );
     }
 
