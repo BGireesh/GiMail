@@ -39,6 +39,17 @@ fn hangs() -> String {
     )
 }
 
+/// A fake that notes the folder it runs in in `$HOME/folder` and its child in `$HOME/child`, as
+/// the others do, and then writes files into that folder, over and over, until it is killed.
+const WRITES: &str = r#"pwd > "$HOME/folder"
+sleep 300 &
+echo $! > "$HOME/child"
+n=0
+while :; do
+n=$(( (n + 1) % 200 ))
+echo written > "file-$n"
+done"#;
+
 /// A made-up Mac's folders: the home folder, its one search folder, and the state folder.
 struct Mac(tempfile::TempDir);
 
@@ -211,11 +222,16 @@ async fn kill_all_kills_every_running_tool() {
     kill_all();
 
     let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let body = format!("pwd > \"$HOME/folder\"\n{}", fakes::HANGS);
+    // One only waits. The other is in the middle of writing a file whenever it is killed.
+    let bodies = [
+        format!("pwd > \"$HOME/folder\"\n{}", fakes::HANGS),
+        WRITES.to_owned(),
+    ];
     let running: Vec<_> = homes
         .iter()
-        .map(|home| {
-            let tool = fakes::tool(home.path(), "tool", &body);
+        .zip(&bodies)
+        .map(|(home, body)| {
+            let tool = fakes::tool(home.path(), "tool", body);
             let program = Program {
                 path: tool,
                 args: Vec::new(),
@@ -238,8 +254,16 @@ async fn kill_all_kills_every_running_tool() {
         assert!(folder.is_dir());
     }
 
+    let writing = &folders[1];
+    fakes::wait_for("the fake to write in its folder", || {
+        std::fs::read_dir(writing)
+            .is_ok_and(|mut files| files.next().is_some())
+            .then_some(())
+    })
+    .await;
+
     kill_all();
-    // The folders went before it returned.
+    // The folders went before it returned, the one that was being written in too.
     for folder in &folders {
         assert!(!folder.exists(), "{}", folder.display());
     }

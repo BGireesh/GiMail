@@ -163,6 +163,9 @@ struct Inner {
     off: watch::Sender<u64>,
     /// The number of the newest look. An older look listens, and ends when it isn't the newest.
     newest: watch::Sender<u64>,
+    /// `Shared::test_run` as it is now. A running test listens, and ends when the number has
+    /// gone past its own: its tool is killed and its place is free again.
+    newest_test: watch::Sender<u64>,
     permits: Semaphore,
     version: AtomicU64,
     save_failed: AtomicBool,
@@ -179,8 +182,8 @@ struct Shared {
     /// Goes up when a key is saved or removed here, so an older read of the store is dropped.
     key_edits: u64,
     tested: Tested,
-    /// Goes up when a test starts and when `tested` is reset, so a test that ends after a reset
-    /// doesn't show.
+    /// Goes up when a test starts and when `tested` is reset, so a test that is running at a
+    /// reset is ended and doesn't show.
     test_run: u64,
     /// The number of the newest look. An older look's findings are dropped.
     look: u64,
@@ -188,14 +191,6 @@ struct Shared {
     looking: bool,
     /// Set by turning on: the look that finishes next picks a default if there is none.
     pick_first: bool,
-}
-
-impl Shared {
-    /// Forgets how the last test went. One still running ends unseen.
-    fn forget_test(&mut self) {
-        self.tested = Tested::Never;
-        self.test_run += 1;
-    }
 }
 
 /// What is known about one tool.
@@ -248,6 +243,7 @@ impl Ai {
             .collect();
         let (off, _) = watch::channel(0);
         let (newest, _) = watch::channel(0);
+        let (newest_test, _) = watch::channel(0);
         Ai(Arc::new(Inner {
             config,
             client: api::client(),
@@ -264,6 +260,7 @@ impl Ai {
             }),
             off,
             newest,
+            newest_test,
             permits: Semaphore::new(AT_ONCE),
             version: AtomicU64::new(0),
             save_failed: AtomicBool::new(false),
@@ -278,7 +275,8 @@ impl Ai {
 
     /// Turns the switch on or off. Off stops every request and sign-in check in progress. On
     /// looks for the tools, and when that is done picks the first signed-in row as the default
-    /// if there is no default. Either way, how the last test went is forgotten.
+    /// if there is no default. Either way, how the last test went is forgotten, and a test still
+    /// running is ended.
     pub fn set_on(&self, on: bool) {
         {
             let mut shared = self.shared();
@@ -286,7 +284,7 @@ impl Ai {
                 return;
             }
             shared.saved.on = on;
-            shared.forget_test();
+            self.forget_test(&mut shared);
             if !on {
                 self.cancel(&mut shared);
             }
@@ -331,13 +329,23 @@ impl Ai {
             .send_modify(|times| *times = times.wrapping_add(1));
     }
 
+    /// Forgets how the last test went. One still running is ended as turning the switch off
+    /// would end it, its tool killed and its place given back, and no other request is touched.
+    /// Called with the lock held.
+    fn forget_test(&self, shared: &mut Shared) {
+        shared.tested = Tested::Never;
+        shared.test_run += 1;
+        // Sent with the lock held, so the numbers go out in order. A running test ends here.
+        self.0.newest_test.send_replace(shared.test_run);
+    }
+
     /// The tool or key every request goes to.
     pub fn default(&self) -> Option<Choice> {
         self.shared().saved.default
     }
 
     /// Makes `choice` the default. Ignored unless its row can be picked. How the last test went
-    /// is forgotten: it was another row's.
+    /// is forgotten, and a test still running is ended: it was another row's.
     pub fn set_default(&self, choice: Choice) {
         {
             let mut shared = self.shared();
@@ -348,7 +356,7 @@ impl Ai {
                 return;
             }
             shared.saved.default = Some(choice);
-            shared.forget_test();
+            self.forget_test(&mut shared);
             self.save(&shared);
         }
         self.bump();
@@ -372,7 +380,8 @@ impl Ai {
         self.shared().looking
     }
 
-    /// Points `tool` at a program the user chose by hand.
+    /// Points `tool` at a program the user chose by hand. If `tool` is the default, how the last
+    /// test went is forgotten: it was another program's.
     ///
     /// # Errors
     /// The sentence for the user when `path` isn't a file the user may run, or isn't an absolute
@@ -387,6 +396,9 @@ impl Ai {
             shared
                 .tools
                 .insert(tool, Seen::at(Some(path.to_path_buf())));
+            if shared.saved.default == Some(Choice::Tool(tool)) {
+                self.forget_test(&mut shared);
+            }
             self.save(&shared);
         }
         self.bump();
@@ -395,7 +407,8 @@ impl Ai {
     }
 
     /// Forgets the program the user pointed `tool` at by hand, so the tool is the one the search
-    /// finds, and looks again. Does nothing for a tool with no such path.
+    /// finds, and looks again. If `tool` is the default, how the last test went is forgotten.
+    /// Does nothing for a tool with no such path.
     pub fn clear_path(&self, tool: Tool) {
         let found = find(tool, None, &self.0.config.folders);
         {
@@ -404,6 +417,9 @@ impl Ai {
                 return;
             }
             shared.tools.insert(tool, Seen::at(found));
+            if shared.saved.default == Some(Choice::Tool(tool)) {
+                self.forget_test(&mut shared);
+            }
             self.save(&shared);
         }
         self.bump();
@@ -412,7 +428,7 @@ impl Ai {
 
     /// Saves what was typed as `provider`'s key, replacing any earlier one. This writes the
     /// Keychain on the caller's thread, and may block as signing in does. The default is left as
-    /// it is.
+    /// it is. If it is this key, how the last test went is forgotten: it was the earlier key's.
     ///
     /// # Errors
     /// What [`checked`] refuses, and [`KeyError::Store`] when the Keychain can't be written.
@@ -423,6 +439,9 @@ impl Ai {
             let mut shared = self.shared();
             shared.keys.insert(provider, ending(&key));
             shared.key_edits += 1;
+            if shared.saved.default == Some(Choice::Key(provider)) {
+                self.forget_test(&mut shared);
+            }
         }
         self.bump();
         Ok(())
@@ -442,7 +461,7 @@ impl Ai {
             shared.key_edits += 1;
             if shared.saved.default == Some(Choice::Key(provider)) {
                 shared.saved.default = None;
-                shared.forget_test();
+                self.forget_test(&mut shared);
                 self.save(&shared);
             }
         }
@@ -455,7 +474,8 @@ impl Ai {
     ///
     /// Two requests run at a time and one more waits. The default is read when the request
     /// starts, not when it is asked, so one that waited goes to what is the default by then. The
-    /// time a request gets ([`Config::ask_limit`]) counts from when it is asked.
+    /// time a request gets ([`Config::ask_limit`]) counts from when it is asked, and one whose
+    /// time is up when its turn comes starts nothing.
     ///
     /// Dropping the future cancels the request and kills the tool. So does turning the switch
     /// off, and the future then returns [`AiError::Off`].
@@ -480,6 +500,7 @@ impl Ai {
             }
             shared.tested = Tested::Running;
             shared.test_run += 1;
+            self.0.newest_test.send_replace(shared.test_run);
             shared.test_run
         };
         self.bump();
@@ -490,14 +511,23 @@ impl Ai {
                 instructions: TEST_INSTRUCTIONS.to_owned(),
                 text: TEST_TEXT.to_owned(),
             };
-            let tested = match ai.asked(request).await {
+            // Whatever the number is by now, it is seen: a test forgotten already ends at once.
+            let mut newest = ai.0.newest_test.subscribe();
+            // Leaving here drops the request, and a dropped request kills its tool and gives
+            // its place back. A forgotten test has nothing to show.
+            let asked = tokio::select! {
+                biased;
+                () = newer_than(&mut newest, test_run) => return,
+                asked = ai.asked(request) => asked,
+            };
+            let tested = match asked {
                 Ok((choice, _)) => Tested::Answered {
                     choice,
                     seconds: seconds(started.elapsed()),
                 },
                 Err(error) => Tested::Failed(error),
             };
-            // A test the switch or a new default has made stale ends unseen.
+            // A test forgotten just as it ended doesn't show either.
             let shown = {
                 let mut shared = ai.shared();
                 let newest = shared.test_run == test_run;
@@ -654,7 +684,7 @@ impl Ai {
                 return false;
             };
             shared.saved.default = Some(first.choice);
-            shared.forget_test();
+            self.forget_test(shared);
             self.save(shared);
             true
         });
@@ -787,6 +817,14 @@ impl Ai {
             // Read now and not when asked: a request that waited goes to today's default.
             let (choice, model) = self.chosen_now()?;
             *chosen.lock().unwrap_or_else(PoisonError::into_inner) = Some(choice);
+            // Its time ran out as it got its place: nothing is built or started, and no key is
+            // read.
+            if deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .is_zero()
+            {
+                return Err(AiError::TimedOut(choice));
+            }
             self.ask_choice(choice, model.as_deref(), request, deadline)
                 .await
         };
@@ -872,15 +910,16 @@ impl Ai {
     }
 }
 
-/// Ends once a look newer than `look` has started.
-async fn newer_than(newest: &mut watch::Receiver<u64>, look: u64) {
+/// Ends once the number in `newest` is past `number`: a look newer than look `number` has
+/// started, or test `number` was forgotten.
+async fn newer_than(newest: &mut watch::Receiver<u64>, number: u64) {
     loop {
         let seen = *newest.borrow_and_update();
-        if seen > look {
+        if seen > number {
             return;
         }
         if newest.changed().await.is_err() {
-            // The handle is gone, and its looks with it.
+            // The handle is gone, and its looks and tests with it.
             std::future::pending::<()>().await;
         }
     }

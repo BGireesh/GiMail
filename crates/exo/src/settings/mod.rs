@@ -713,12 +713,7 @@ impl Settings {
         };
         let page = &mut self.ai_page;
         match event {
-            AiEvent::SetOn(on) => {
-                ai.set_on(on);
-                if !on {
-                    page.form.close();
-                }
-            }
+            AiEvent::SetOn(on) => page.set_on(ai, on),
             AiEvent::Choose(choice) => ai.set_default(choice),
             AiEvent::ChoosePath(tool) => {
                 // A cancelled chooser leaves the row as it was.
@@ -734,10 +729,7 @@ impl Settings {
                 ai.clear_path(tool);
             }
             AiEvent::Test => ai.test(),
-            AiEvent::LookAgain => {
-                page.errors = ai::RowErrors::default();
-                ai.look_again();
-            }
+            AiEvent::LookAgain => page.look_again(ai),
             AiEvent::AddKey => page.form.open(ai::provider_to_add(&ai.rows())),
             AiEvent::ReplaceKey(provider) => page.form.open(provider),
             AiEvent::KeyProvider(provider) => page.form.set_provider(provider),

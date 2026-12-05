@@ -384,10 +384,8 @@ mod tests {
     #[test]
     fn the_system_knows_who_runs_the_tests() {
         let account = account_name().expect("the tests run as some user");
+        // Only that it has one: `USER` is whatever started the tests chose to say.
         assert!(!account.is_empty());
-        if let Some(user) = std::env::var("USER").ok().filter(|user| !user.is_empty()) {
-            assert_eq!(account, user);
-        }
     }
 
     #[test]

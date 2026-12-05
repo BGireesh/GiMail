@@ -253,6 +253,22 @@ pub struct State {
 }
 
 impl State {
+    /// The switch, turned on or off: what went wrong on the rows is forgotten, since they are
+    /// hidden or looked at afresh, and turning off closes the key form.
+    pub fn set_on(&mut self, ai: &exo_ai::Ai, on: bool) {
+        ai.set_on(on);
+        self.errors = RowErrors::default();
+        if !on {
+            self.form.close();
+        }
+    }
+
+    /// `Look again`: the rows are looked at afresh, so what went wrong on them is forgotten.
+    pub fn look_again(&mut self, ai: &exo_ai::Ai) {
+        self.errors = RowErrors::default();
+        ai.look_again();
+    }
+
     /// `Remove` on `provider`'s key: removes it, or says on its row that it couldn't be.
     pub fn remove_key(&mut self, ai: &exo_ai::Ai, provider: Provider) {
         match ai.remove_key(provider) {
@@ -1757,6 +1773,60 @@ mod tests {
             Some(Event::RemoveKey(Provider::Openai)),
             "it can be tried again"
         );
+    }
+
+    #[test]
+    fn the_switch_and_look_again_clear_what_went_wrong_on_the_rows() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // No folder can be made there, so the switch is kept in memory and nothing is written.
+        let nowhere = std::path::PathBuf::from("/dev/null");
+        let ai = exo_ai::Ai::load(exo_ai::Config {
+            state: nowhere.join("state"),
+            home: nowhere.clone(),
+            user: "maya".to_owned(),
+            folders: Vec::new(),
+            keys: Arc::new(Locked),
+            endpoints: exo_ai::Endpoints::mock("http://127.0.0.1:1"),
+            runtime: runtime.handle().clone(),
+            status_limit: std::time::Duration::from_secs(1),
+            ask_limit: std::time::Duration::from_secs(1),
+            changed: Arc::new(|| {}),
+        });
+        // Both sentences a row can say, and the key form open.
+        let failed = || {
+            let mut state = State::default();
+            state.errors.paths.insert(
+                Tool::Claude,
+                "That isn't a program Email can run.".to_owned(),
+            );
+            state
+                .errors
+                .keys
+                .insert(Provider::Openai, KEY_NOT_REMOVED.to_owned());
+            state.form.open(Provider::Openai);
+            state
+        };
+        let clear = |state: &State| state.errors.paths.is_empty() && state.errors.keys.is_empty();
+        assert!(!clear(&failed()));
+
+        let mut state = failed();
+        state.set_on(&ai, true);
+        assert!(ai.is_on());
+        assert!(clear(&state), "{:?}", state.errors);
+        assert!(state.form.is_open(), "turning on leaves the form alone");
+
+        let mut state = failed();
+        state.look_again(&ai);
+        assert!(clear(&state), "{:?}", state.errors);
+        assert!(state.form.is_open(), "looking again leaves the form alone");
+
+        let mut state = failed();
+        state.set_on(&ai, false);
+        assert!(!ai.is_on());
+        assert!(clear(&state), "{:?}", state.errors);
+        assert!(!state.form.is_open());
     }
 
     /// The key form open on a page with AI on, drawn, with the keyboard in its field.

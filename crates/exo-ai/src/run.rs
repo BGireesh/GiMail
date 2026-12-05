@@ -34,6 +34,12 @@ pub const GRACE: Duration = Duration::from_secs(2);
 /// How much is read from a pipe at a time.
 const CHUNK: usize = 16 * 1024;
 
+/// How often [`kill_all`] tries to remove a folder.
+const REMOVE_TRIES: usize = 5;
+
+/// How long [`kill_all`] waits between two tries.
+const REMOVE_PAUSE: Duration = Duration::from_millis(20);
+
 /// The process group of every program running now, with the folder it runs in. A group is put
 /// here as its program starts and taken off as its [`Group`] kills it.
 static LIVE: Mutex<BTreeMap<libc::pid_t, PathBuf>> = Mutex::new(BTreeMap::new());
@@ -47,19 +53,44 @@ fn live() -> MutexGuard<'static, BTreeMap<libc::pid_t, PathBuf>> {
 
 /// Kills every program [`run`] has running in this process, from any `Ai` and any thread, and
 /// removes the folders they ran in as far as that can be done. It returns once the signals are
-/// sent. Calling it twice, or with nothing running, does nothing more.
+/// sent and the folders were tried, which for a program that was writing as it was killed takes
+/// a few tries and some hundredths of a second. Calling it twice, or with nothing running, does
+/// nothing more.
 ///
 /// This is for quitting: the app's futures aren't dropped then, so nothing else would kill the
 /// tools. A [`run`] whose program is killed here ends as it does when a signal ends its program.
 pub fn kill_all() {
-    // The list stays locked, so no program starts and no group's number is given up meanwhile.
-    let mut live = live();
-    for (leader, dir) in std::mem::take(&mut *live) {
-        // SAFETY: `killpg` only sends a signal. `leader` leads a group this process started and
-        // hasn't finished with, so the signal can't reach Exo or a stranger.
-        unsafe { libc::killpg(leader, libc::SIGKILL) };
-        // Only this user could write there, and a run that still wants it is being stopped.
-        let _ = std::fs::remove_dir_all(dir);
+    let killed = {
+        // The list stays locked, so no program starts and no group's number is given up
+        // meanwhile.
+        let mut live = live();
+        let killed = std::mem::take(&mut *live);
+        for leader in killed.keys() {
+            // SAFETY: `killpg` only sends a signal. `leader` leads a group this process started
+            // and hasn't finished with, so the signal can't reach Exo or a stranger.
+            unsafe { libc::killpg(*leader, libc::SIGKILL) };
+        }
+        killed
+    };
+    // Only this user could write there, and a run that still wants it is being stopped.
+    for dir in killed.values() {
+        remove_folder(dir);
+    }
+}
+
+/// Removes `dir` and all in it, trying again a few times: a program killed a moment ago may
+/// still have been writing there, and a folder that gets a new file while it is emptied can't
+/// be removed. What is still there after the last try is left.
+fn remove_folder(dir: &Path) {
+    for tries_left in (0..REMOVE_TRIES).rev() {
+        let gone = match std::fs::remove_dir_all(dir) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if gone || tries_left == 0 {
+            return;
+        }
+        std::thread::sleep(REMOVE_PAUSE);
     }
 }
 
