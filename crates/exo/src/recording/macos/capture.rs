@@ -37,9 +37,9 @@ use objc2_foundation::{
     ns_string,
 };
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream,
-    SCStreamConfiguration, SCStreamDelegate, SCStreamErrorCode, SCStreamErrorDomain,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCStreamDelegate, SCStreamErrorCode, SCStreamErrorDomain, SCStreamFrameInfoStatus,
+    SCStreamOutput, SCStreamOutputType,
 };
 
 use super::permissions;
@@ -292,7 +292,11 @@ impl Movie {
             (compression_key, any(compression)),
         ]);
         let video = input(&writer, video, &picture)?;
-        let computer = input(&writer, audio, &sound(COMPUTER_CHANNELS, encoding.audio_bitrate))?;
+        let computer = input(
+            &writer,
+            audio,
+            &sound(COMPUTER_CHANNELS, encoding.audio_bitrate),
+        )?;
         let microphone = input(
             &writer,
             audio,
@@ -392,7 +396,8 @@ impl State {
         };
         // SAFETY: the input belongs to a writer that's writing, the buffer is of the input's
         // media type, and this is the only thread using the writer.
-        let written = unsafe { !input.isReadyForMoreMediaData() || input.appendSampleBuffer(sample) };
+        let written =
+            unsafe { !input.isReadyForMoreMediaData() || input.appendSampleBuffer(sample) };
         if written { Ok(()) } else { Err(movie.error()) }
     }
 }
@@ -448,10 +453,7 @@ impl Session {
     /// Waits until the session is over, for `limit` at most.
     fn wait(&self, limit: Duration) {
         let over = self.over.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(
-            self.settled
-                .wait_timeout_while(over, limit, |over| !*over),
-        );
+        drop(self.settled.wait_timeout_while(over, limit, |over| !*over));
     }
 
     /// Queues an event and wakes whoever polls.
@@ -473,17 +475,19 @@ impl Session {
     /// Asks macOS for the displays, then starts capturing the one `start` names.
     fn find_display(self: &Arc<Self>, start: Start) {
         let session = Arc::clone(self);
-        let found = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-            // SAFETY: each is nil or valid for the block's call.
-            let (content, error) = unsafe { (content.as_ref(), error.as_ref()) };
-            match content {
-                Some(content) => session.begin(content, &start),
-                None => session.fail(error.map_or_else(
-                    || Failure::Other("macOS didn't list the displays".to_owned()),
-                    failure,
-                )),
-            }
-        });
+        let found = RcBlock::new(
+            move |content: *mut SCShareableContent, error: *mut NSError| {
+                // SAFETY: each is nil or valid for the block's call.
+                let (content, error) = unsafe { (content.as_ref(), error.as_ref()) };
+                match content {
+                    Some(content) => session.begin(content, &start),
+                    None => session.fail(error.map_or_else(
+                        || Failure::Other("macOS didn't list the displays".to_owned()),
+                        failure,
+                    )),
+                }
+            },
+        );
         // SAFETY: ScreenCaptureKit copies the block, which owns all it captures.
         unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&found) };
     }
@@ -493,7 +497,11 @@ impl Session {
         // SAFETY: `content` is live for the block's call, and so are its displays.
         let displays = unsafe { content.displays() }.to_vec();
         // SAFETY: `displayID` only reads the display.
-        let has = |id: u32| displays.iter().find(|display| unsafe { display.displayID() } == id);
+        let has = |id: u32| {
+            displays
+                .iter()
+                .find(|display| unsafe { display.displayID() } == id)
+        };
         let display = match start.display {
             Some(id) => has(id),
             // SAFETY: takes no arguments and only reads the display list.
@@ -613,7 +621,11 @@ impl Session {
                 return;
             };
             let watched = Arc::clone(&session);
-            if session.queue.after(when, move || watched.check_sound()).is_err() {
+            if session
+                .queue
+                .after(when, move || watched.check_sound())
+                .is_err()
+            {
                 log::warn!("couldn't schedule the check for sound");
             }
         });
@@ -731,7 +743,8 @@ impl Session {
                     .then(|| writer.error().map(|error| describe(&error)))
             };
             let error = error.clone().or_else(|| {
-                failed.map(|error| error.unwrap_or_else(|| "The movie couldn't be closed".to_owned()))
+                failed
+                    .map(|error| error.unwrap_or_else(|| "The movie couldn't be closed".to_owned()))
             });
             session.settle(outcome(recording, true, error));
         });
@@ -874,8 +887,7 @@ fn complete(sample: &CMSampleBuffer) -> bool {
 fn failure(error: &NSError) -> Failure {
     // SAFETY: ScreenCaptureKit's constant, which is only read.
     let domain = unsafe { SCStreamErrorDomain };
-    if error.code() == SCStreamErrorCode::UserDeclined.0 && error.domain().isEqualToString(domain)
-    {
+    if error.code() == SCStreamErrorCode::UserDeclined.0 && error.domain().isEqualToString(domain) {
         Failure::Screen
     } else {
         Failure::Other(describe(error))
@@ -894,7 +906,10 @@ fn frame_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
         return (width & !1, height & !1);
     }
     let scaled = u64::from(height) * u64::from(max_width) / u64::from(width);
-    (max_width & !1, u32::try_from(scaled).unwrap_or(u32::MAX) & !1)
+    (
+        max_width & !1,
+        u32::try_from(scaled).unwrap_or(u32::MAX) & !1,
+    )
 }
 
 /// Makes sure the folder the movie at `path` goes in is there, creating it if need be.
@@ -926,7 +941,11 @@ mod tests {
         assert_eq!(frame_size(3456, 2234, 2560), (2560, 1654));
         assert_eq!(frame_size(1920, 1080, 2560), (1920, 1080));
         assert_eq!(frame_size(5120, 2880, 2560), (2560, 1440));
-        assert_eq!(frame_size(1367, 769, 2560), (1366, 768), "odd sizes are cut");
+        assert_eq!(
+            frame_size(1367, 769, 2560),
+            (1366, 768),
+            "odd sizes are cut"
+        );
     }
 
     #[test]
@@ -934,7 +953,10 @@ mod tests {
         let scratch = scratch("missing");
         let folder = scratch.join("Movies").join("Exo Recordings");
 
-        assert_eq!(make_folder(&folder.join("2026-11-17 09.00 Recording.mov")), Ok(()));
+        assert_eq!(
+            make_folder(&folder.join("2026-11-17 09.00 Recording.mov")),
+            Ok(())
+        );
 
         assert!(folder.is_dir());
         let _ = std::fs::remove_dir_all(&scratch);
@@ -962,9 +984,18 @@ mod tests {
             outcome(false, false, why()),
             EngineEvent::Failed(Failure::Other("the display was unplugged".to_owned()))
         );
-        assert_eq!(outcome(false, false, None), EngineEvent::Ended { error: None });
-        assert_eq!(outcome(true, true, None), EngineEvent::Ended { error: None });
-        assert_eq!(outcome(true, true, why()), EngineEvent::Ended { error: why() });
+        assert_eq!(
+            outcome(false, false, None),
+            EngineEvent::Ended { error: None }
+        );
+        assert_eq!(
+            outcome(true, true, None),
+            EngineEvent::Ended { error: None }
+        );
+        assert_eq!(
+            outcome(true, true, why()),
+            EngineEvent::Ended { error: why() }
+        );
         assert_eq!(
             outcome(true, false, None),
             EngineEvent::Ended {

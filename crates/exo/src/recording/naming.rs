@@ -90,17 +90,25 @@ mod tests {
     /// Where `X.mov` is saved when the names in `taken` exist.
     fn saved(taken: &[&str]) -> PathBuf {
         let folder = Path::new("/recordings");
-        available(folder, "X.mov", |path| taken.iter().any(|name| path == folder.join(name)))
+        available(folder, "X.mov", |path| {
+            taken.iter().any(|name| path == folder.join(name))
+        })
     }
 
     #[test]
     fn a_recording_is_named_after_its_start_and_event() {
-        assert_eq!(file_name(&started(), Some("Eng Review")), "2026-11-17 09.00 Eng Review.mov");
+        assert_eq!(
+            file_name(&started(), Some("Eng Review")),
+            "2026-11-17 09.00 Eng Review.mov"
+        );
     }
 
     #[test]
     fn an_unlinked_recording_is_called_recording() {
-        assert_eq!(file_name(&started(), None), "2026-11-17 09.00 Recording.mov");
+        assert_eq!(
+            file_name(&started(), None),
+            "2026-11-17 09.00 Recording.mov"
+        );
     }
 
     #[test]
@@ -153,6 +161,9 @@ mod tests {
         assert_eq!(saved(&["X.mov", "X 2.mov"]), folder.join("X 3.mov"));
         // Only the last dot starts the extension.
         let taken = |path: &Path| path == folder.join("v1.2 plan.mov");
-        assert_eq!(available(folder, "v1.2 plan.mov", taken), folder.join("v1.2 plan 2.mov"));
+        assert_eq!(
+            available(folder, "v1.2 plan.mov", taken),
+            folder.join("v1.2 plan 2.mov")
+        );
     }
 }

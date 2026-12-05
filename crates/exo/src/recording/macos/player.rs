@@ -317,7 +317,10 @@ fn measure(file: &Path) -> Option<f32> {
     let size = unsafe {
         let video = AVMediaTypeVideo?;
         let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
-        #[expect(deprecated, reason = "the replacement answers later, and a local file is quick")]
+        #[expect(
+            deprecated,
+            reason = "the replacement answers later, and a local file is quick"
+        )]
         let tracks = asset.tracksWithMediaType(video);
         let track = tracks.firstObject()?;
         track.naturalSize()
@@ -365,7 +368,13 @@ mod tests {
         // A view that counts from its bottom: 600 - 380.
         assert_eq!(
             frames(film(), body(0.0, 600.0), 1.0, 600.0, false),
-            Some((Container { y: 220.0, ..flipped }, whole))
+            Some((
+                Container {
+                    y: 220.0,
+                    ..flipped
+                },
+                whole
+            ))
         );
 
         // Half scrolled off the top: the bottom half is in sight, and the player still sits on

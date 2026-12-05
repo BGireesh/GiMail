@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
     NSEventModifierFlags, NSFont, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuDelegate,
@@ -527,7 +529,10 @@ mod tests {
             displays: vec![built_in.clone()],
             ..Shown::default()
         };
-        assert_eq!(entries(&idle), [start.clone(), Entry::Separator, Entry::Finder]);
+        assert_eq!(
+            entries(&idle),
+            [start.clone(), Entry::Separator, Entry::Finder]
+        );
 
         // Recording, linked to a meeting.
         let linked = Shown {
@@ -599,7 +604,10 @@ mod tests {
             problem: Some(Problem::Other("no sound from the microphone".to_owned())),
             ..idle
         };
-        assert_eq!(entries(&failed)[1], Entry::Note("no sound from the microphone".to_owned()));
+        assert_eq!(
+            entries(&failed)[1],
+            Entry::Note("no sound from the microphone".to_owned())
+        );
 
         // Two displays: the main one is checked until another is chosen.
         let two = Shown {
@@ -612,7 +620,15 @@ mod tests {
                 ("LG UltraFine".to_owned(), Some(7), external),
             ])
         };
-        assert_eq!(entries(&two), [start, Entry::Separator, displays(true, false), Entry::Finder]);
+        assert_eq!(
+            entries(&two),
+            [
+                start,
+                Entry::Separator,
+                displays(true, false),
+                Entry::Finder
+            ]
+        );
         let chosen = Shown {
             display: Some(7),
             ..two.clone()

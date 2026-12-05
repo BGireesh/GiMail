@@ -829,9 +829,15 @@ mod tests {
             }]
         );
         let view = fixture.recorder.tick();
-        assert!(view.starting && view.recording.is_none(), "starting until the engine says");
+        assert!(
+            view.starting && view.recording.is_none(),
+            "starting until the engine says"
+        );
         assert!(!fixture.recorder.recording());
-        assert!(fixture.library.of(ACCOUNT, "event-1").is_empty(), "not listed before it starts");
+        assert!(
+            fixture.library.of(ACCOUNT, "event-1").is_empty(),
+            "not listed before it starts"
+        );
 
         fixture.engine.report(EngineEvent::Started);
         let view = fixture.recorder.tick();
@@ -872,8 +878,14 @@ mod tests {
         assert!(view.recording.is_some());
         let listed = fixture.listed().expect("listed");
         assert_eq!(listed["recordings"].as_array().map(Vec::len), Some(1));
-        assert_eq!(listed["recordings"][0]["path"], path.to_string_lossy().as_ref());
-        assert!(listed["recordings"][0]["event"].is_null(), "linked to nothing");
+        assert_eq!(
+            listed["recordings"][0]["path"],
+            path.to_string_lossy().as_ref()
+        );
+        assert!(
+            listed["recordings"][0]["event"].is_null(),
+            "linked to nothing"
+        );
         assert!(fixture.library.of(ACCOUNT, "event-1").is_empty());
         fixture.clean_up();
     }
@@ -907,7 +919,10 @@ mod tests {
         assert_eq!(fixture.engine.stops(), 1);
         assert!(!fixture.recorder.recording());
         let view = fixture.recorder.tick();
-        assert!(view.starting, "nothing can be pressed while the movie is closed");
+        assert!(
+            view.starting,
+            "nothing can be pressed while the movie is closed"
+        );
         assert_eq!(view.recording, None);
 
         fixture.engine.report(EngineEvent::Ended { error: None });
@@ -917,7 +932,11 @@ mod tests {
             "idle again, with nothing to say"
         );
         fixture.recorder.toggle();
-        assert_eq!(fixture.engine.starts().len(), 2, "and the next press records again");
+        assert_eq!(
+            fixture.engine.starts().len(),
+            2,
+            "and the next press records again"
+        );
         fixture.clean_up();
     }
 
@@ -940,7 +959,11 @@ mod tests {
 
         // The screen's refusal is named too, and anything else is told in words.
         fixture.recorder.toggle();
-        assert_eq!(fixture.recorder.tick().problem, None, "gone once the next one starts");
+        assert_eq!(
+            fixture.recorder.tick().problem,
+            None,
+            "gone once the next one starts"
+        );
         fixture.engine.report(EngineEvent::Failed(Failure::Screen));
         assert_eq!(fixture.recorder.tick().problem, Some(Problem::Screen));
         fixture.recorder.toggle();

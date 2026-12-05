@@ -160,16 +160,6 @@ pub(crate) fn choose(ctx: &Context, folder: PathBuf) -> Result<(), Error> {
     shared(ctx).choose(folder)
 }
 
-/// The display to record, or `None` for the main one.
-pub(crate) fn display(ctx: &Context) -> Option<u32> {
-    shared(ctx).display()
-}
-
-/// Makes `display` the one recorded (`None` is the main one), and saves it.
-pub(crate) fn choose_display(ctx: &Context, display: Option<u32>) {
-    shared(ctx).choose_display(display);
-}
-
 /// Whether `folder` is Exo's app bundle or inside it, since a recording must never be written
 /// into the app. The same check as the downloads folder's.
 fn inside_app(folder: &Path) -> bool {
@@ -214,8 +204,15 @@ mod tests {
         assert_eq!(folder(&ctx), movies);
         assert_eq!(shared(&ctx).folder(), movies, "the recorder's too");
         assert_eq!(display(&ctx), None, "the main display");
-        assert!(!dir.join(FILE_NAME).exists(), "nothing is written until something is chosen");
-        assert_eq!(folder(&Context::default()), movies, "and before the settings are read");
+        assert!(
+            !dir.join(FILE_NAME).exists(),
+            "nothing is written until something is chosen"
+        );
+        assert_eq!(
+            folder(&Context::default()),
+            movies,
+            "and before the settings are read"
+        );
         std::fs::remove_dir_all(dir).expect("cleans up");
     }
 
@@ -231,14 +228,22 @@ mod tests {
         assert_eq!(recorder.folder(), desktop, "the recorder sees it at once");
 
         recorder.choose_display(Some(7));
-        assert_eq!(display(&ctx), Some(7), "the recorder's choice reaches Settings");
+        assert_eq!(
+            display(&ctx),
+            Some(7),
+            "the recorder's choice reaches Settings"
+        );
         choose_display(&ctx, Some(9));
         assert_eq!(recorder.display(), Some(9), "and Settings' the recorder");
 
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join(FILE_NAME)).expect("written"))
                 .expect("JSON");
-        assert_eq!(json["folder"], desktop.to_string_lossy().as_ref(), "the folder's key");
+        assert_eq!(
+            json["folder"],
+            desktop.to_string_lossy().as_ref(),
+            "the folder's key"
+        );
         assert_eq!(json["display"], 9, "the display's key");
 
         let relaunched = Context::default();
@@ -262,7 +267,10 @@ mod tests {
         let default = folder(&ctx);
         let exe = std::env::current_exe().expect("the test binary");
         let inside = exe.parent().expect("its folder").join("recordings");
-        assert!(matches!(choose(&ctx, inside.clone()), Err(Error::InsideApp(_))));
+        assert!(matches!(
+            choose(&ctx, inside.clone()),
+            Err(Error::InsideApp(_))
+        ));
         assert_eq!(folder(&ctx), default, "nothing changed");
         assert!(!dir.join(FILE_NAME).exists(), "and nothing was saved");
 
@@ -274,7 +282,11 @@ mod tests {
         std::fs::write(dir.join(FILE_NAME), json).expect("a hand-edited file");
         let relaunched = Context::default();
         install(&relaunched, &dir);
-        assert_eq!(folder(&relaunched), default, "nor is one read from the file");
+        assert_eq!(
+            folder(&relaunched),
+            default,
+            "nor is one read from the file"
+        );
         assert_eq!(display(&relaunched), Some(3), "its display still counts");
         std::fs::remove_dir_all(dir).expect("cleans up");
     }

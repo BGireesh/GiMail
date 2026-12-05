@@ -309,9 +309,7 @@ impl crate::Mail {
         if let Err(error) = crate::recording::settings::choose(ctx, folder) {
             log::error!("changing the recordings folder: {error}");
             let text = match error {
-                crate::downloads::Error::InsideApp(_) => {
-                    "Recordings can't be kept inside the app."
-                }
+                crate::downloads::Error::InsideApp(_) => "Recordings can't be kept inside the app.",
                 crate::downloads::Error::Save(_) => "Could not change recordings folder.",
             };
             self.commands

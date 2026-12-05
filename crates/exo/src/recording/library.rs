@@ -216,7 +216,11 @@ mod tests {
             "2026-11-17T09:20:00Z",
             Some(("other@example.com", "event-1")),
         ));
-        library.add(entry("2026-11-17 09.40 Recording.mov", "2026-11-17T09:40:00Z", None));
+        library.add(entry(
+            "2026-11-17 09.40 Recording.mov",
+            "2026-11-17T09:40:00Z",
+            None,
+        ));
         assert_eq!(
             library.of("me@example.com", "event-1"),
             vec![earlier, later],
@@ -234,7 +238,11 @@ mod tests {
             "2026-11-17T09:00:00Z",
             Some(("me@example.com", "event-1")),
         );
-        let unlinked = entry("2026-11-17 11.00 Recording.mov", "2026-11-17T11:00:00Z", None);
+        let unlinked = entry(
+            "2026-11-17 11.00 Recording.mov",
+            "2026-11-17T11:00:00Z",
+            None,
+        );
         let library = Library::load(&dir);
         library.add(linked.clone());
         library.add(unlinked.clone());
@@ -248,7 +256,11 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join(FILE_NAME)).expect("written"))
                 .expect("JSON");
         let first = &json["recordings"][0];
-        assert_eq!(first["path"], linked.path.to_string_lossy().as_ref(), "the movie's key");
+        assert_eq!(
+            first["path"],
+            linked.path.to_string_lossy().as_ref(),
+            "the movie's key"
+        );
         assert_eq!(first["started"], "2026-11-17T09:00:00Z");
         assert_eq!(first["event"]["account"], "me@example.com");
         assert_eq!(first["event"]["key"], "event-1");
@@ -274,7 +286,11 @@ mod tests {
         let library = Library::load(&dir);
         assert!(library.of("me@example.com", "event-1").is_empty());
         library.relocate(Path::new("/nowhere.mov"), PathBuf::from("/somewhere.mov"));
-        assert_eq!(std::fs::read(&file).expect("still there"), broken, "left as it was");
+        assert_eq!(
+            std::fs::read(&file).expect("still there"),
+            broken,
+            "left as it was"
+        );
 
         let added = entry(
             "2026-11-17 09.00 Eng Review.mov",
