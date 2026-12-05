@@ -709,7 +709,8 @@ impl Session {
         Ok(())
     }
 
-    /// The stream is capturing: reports it, and checks in [`SILENCE`] that both sounds came.
+    /// The stream is capturing: reports it, and checks in [`SILENCE`] that the computer's sound
+    /// came.
     fn started(self: &Arc<Self>) {
         let session = Arc::clone(self);
         self.queue.exec_async(move || {
@@ -735,23 +736,23 @@ impl Session {
         });
     }
 
-    /// Ends the recording if the computer's audio or the microphone has delivered nothing. On
-    /// the session's queue.
+    /// Ends the recording if the computer's audio has delivered nothing. A microphone that has
+    /// delivered nothing yet is only logged: one on Bluetooth can take longer than this to wake,
+    /// and its track fills from when it does. On the session's queue.
     fn check_sound(self: &Arc<Self>) {
-        let silent = {
+        {
             let state = self.state();
             if state.closed {
                 return;
             }
-            if !state.heard_computer {
-                "no sound from the computer"
-            } else if !state.heard_microphone {
-                "no sound from the microphone"
-            } else {
+            if state.heard_computer {
+                if !state.heard_microphone {
+                    log::warn!("no sound from the microphone yet");
+                }
                 return;
             }
-        };
-        self.close(Some(silent.to_owned()));
+        }
+        self.close(Some("no sound from the computer".to_owned()));
     }
 
     /// Writes a buffer the stream delivered. On the session's queue.
