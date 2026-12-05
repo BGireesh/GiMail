@@ -741,6 +741,15 @@ async fn being_offline_never_fails_a_send() {
 #[tokio::test]
 async fn a_failed_draft_keeps_its_thread_on_top_of_the_inbox() {
     let harness = Harness::synced().await;
+    // The reply is written today: a failed draft holds its thread in the Inbox for three weeks
+    // from its date, by the system's clock, and the mock's clock starts at the fixture's time.
+    harness
+        .admin(
+            reqwest::Method::POST,
+            "/__mock/clock",
+            json!({ "now": Timestamp::now().to_string() }),
+        )
+        .await;
     let inbox = harness.all(&ListId::Inbox).await;
     // A reply to the oldest conversation in the Inbox.
     let oldest = inbox.last().expect("an inbox").id.clone();

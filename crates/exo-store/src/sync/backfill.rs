@@ -152,7 +152,7 @@ impl Inner {
         }
         if cursor
             .as_ref()
-            .is_some_and(|cursor| finished(cursor, limit))
+            .is_some_and(|cursor| finished(cursor, limit, self.backfill_now()))
         {
             return Ok(Page {
                 listed: 0,
@@ -212,12 +212,18 @@ impl Inner {
         Ok(Page {
             listed: ids.len(),
             seen: updated.seen,
-            more: !finished(&updated, limit),
+            more: !finished(&updated, limit, self.backfill_now()),
         })
     }
 }
 
 impl Inner {
+    /// The time the All Mail pass's window is measured from
+    /// ([`Options::backfill_now`](crate::Options::backfill_now)).
+    fn backfill_now(&self) -> Timestamp {
+        self.backfill_now.unwrap_or_else(Timestamp::now)
+    }
+
     /// Whether `list` has [`WARM`] threads stored without a gap, or everything Gmail has.
     async fn is_warm(&self, list: &ListId) -> Result<bool> {
         let mut db = self.db.clone();
@@ -358,13 +364,15 @@ fn passes(splits: &[&str], on_screen: Option<&ListId>) -> Vec<(ListId, Limit)> {
     passes
 }
 
-fn finished(cursor: &ListCursor, limit: Limit) -> bool {
+/// Whether `cursor`'s pass has gone as far as `limit` lets it, a window being measured back
+/// from `now`.
+fn finished(cursor: &ListCursor, limit: Limit, now: Timestamp) -> bool {
     cursor.complete
         || match limit {
             Limit::None => false,
             Limit::Window(window) => cursor
                 .min_sort
-                .is_some_and(|oldest| oldest < Timestamp::now().as_millisecond() - window),
+                .is_some_and(|oldest| oldest < now.as_millisecond() - window),
             Limit::Cap(cap) => cursor.seen >= cap,
         }
 }
@@ -372,6 +380,38 @@ fn finished(cursor: &ListCursor, limit: Limit) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_is_measured_back_from_the_time_given() {
+        let now: Timestamp = "2026-11-17T14:00:00Z".parse().unwrap();
+        let reached = |ago: jiff::SignedDuration| ListCursor {
+            id: ListId::All.key().to_owned(),
+            page_token: Some("next".into()),
+            min_sort: Some((now - ago).as_millisecond()),
+            complete: false,
+            seen: 10,
+            before: None,
+        };
+        let window = Limit::Window(WINDOW_MS);
+        let day = jiff::SignedDuration::from_hours(24);
+        assert!(!finished(&reached(day * 30), window, now));
+        assert!(finished(&reached(day * 32), window, now));
+        // The same pass has further to go for a store that takes it to be a month earlier, and
+        // none for one a month later, whatever the system's clock says.
+        assert!(!finished(&reached(day * 32), window, now - day * 30));
+        assert!(finished(&reached(day * 2), window, now + day * 30));
+        // A pass that has listed nothing yet isn't finished, and one Gmail has no more of is.
+        let unstarted = ListCursor {
+            min_sort: None,
+            ..reached(day)
+        };
+        assert!(!finished(&unstarted, window, now));
+        let complete = ListCursor {
+            complete: true,
+            ..reached(day)
+        };
+        assert!(finished(&complete, window, now));
+    }
 
     #[test]
     fn the_list_on_screen_goes_first() {

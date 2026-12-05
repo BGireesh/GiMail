@@ -1338,7 +1338,12 @@ async fn year(pad: (usize, usize)) {
         now: start.to_zoned(tz),
         ..mock_servers::Config::default()
     };
-    let harness = Harness::start_with(config, options()).await;
+    // This mock's days are real ones, so All Mail's pass goes by the system's clock.
+    let options = exo_store::Options {
+        backfill_now: None,
+        ..options()
+    };
+    let harness = Harness::start_with(config, options).await;
     harness.sync_all().await;
     let templates = Templates::of(&harness, pad).await;
     let size = |pool: &[(String, String)]| {
