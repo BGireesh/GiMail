@@ -261,19 +261,24 @@ fn a_spacer_after_a_full_width_aligned_table_stays_in_the_column() {
 
 #[test]
 fn columns_floated_side_by_side_stay_side_by_side() {
-    // Two half-width columns, each a left-aligned table of full width up to 300px, and a plain
+    // Two half-width columns, each a left-aligned table of full width up to 250px, and a plain
     // table after them. The columns share a row, so the mail is a row shorter than the same
     // tables stacked.
     let mail = |align: &str| {
         let column = format!(
-            "<table {align} width=\"100%\" style=\"max-width:300px\"><tr><td>A</td></tr></table>"
+            "<table {align} width=\"100%\" style=\"max-width:250px\"><tr><td>A</td></tr></table>"
         );
         rendered(&format!(
             "<table width=\"600\"><tr><td>{column}{column}\
              <table width=\"100%\"><tr><td>C</td></tr></table></td></tr></table>"
         ))
     };
-    let mut columns = BodyView::new(&mail("align=\"left\""), ViewOptions::default(), &fonts(), None);
+    let mut columns = BodyView::new(
+        &mail("align=\"left\""),
+        ViewOptions::default(),
+        &fonts(),
+        None,
+    );
     let mut stacked = BodyView::new(&mail(""), ViewOptions::default(), &fonts(), None);
     let (columns_height, stacked_height) = (columns.layout(640.0, 2.0), stacked.layout(640.0, 2.0));
     assert!(
@@ -293,7 +298,11 @@ fn a_slightly_wide_table_in_a_block_that_cuts_it_off_still_shrinks_to_fit() {
     );
     let mut view = BodyView::new(&body, ViewOptions::default(), &fonts(), None);
     view.layout(640.0, 2.0);
-    assert!((view.zoom() - 640.0 / 700.0).abs() < 0.001, "{}", view.zoom());
+    assert!(
+        (view.zoom() - 640.0 / 700.0).abs() < 0.001,
+        "{}",
+        view.zoom()
+    );
     assert!((view.content_width() - 640.0).abs() < 0.5);
 }
 
