@@ -9,15 +9,25 @@
 //! quoted earlier mail) is cut out and stands in the text as `<img alt="KEEP-n">`. Empty lines
 //! aren't sent either; each stays with the line or kept item after it.
 //!
+//! The signature and the quoted mail are known by what mail clients mark them with (Exo's and
+//! Gmail's classes, Apple Mail's and Thunderbird's `<blockquote type="cite">`, Outlook's `id`s,
+//! Yahoo's and Proton's classes, the signature marks `exo_mail` knows), and by three things no
+//! mark says: what follows Outlook's reply header, what follows a forward's
+//! `---------- Forwarded message ----------` line, and the `On … wrote:` line right before a
+//! quote.
+//!
 //! [`restore`] reads the answer and builds markup from it with nothing of the answer's own but
 //! its text, its line breaks and which of the known formatting each piece of text is in. Every
 //! element and attribute written comes from the [`Prepared`], so an answer can't add an image, a
-//! link target or anything else the selection didn't have, and every kept item comes back once,
-//! at the end if the answer left it out.
+//! link target, a colour or anything else the selection didn't have, and every kept item comes
+//! back once, at the end if the answer left it out.
 //!
 //! Nothing here logs, and [`Prepared`]'s `Debug` prints counts only.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use exo_mail::dom::Style;
 
@@ -32,10 +42,115 @@ const KEEP: &str = "KEEP-";
 const BLOCK: &str = "b-";
 /// The inline style of a chip in [`preview`].
 const CHIP_STYLE: &str = "color:#8a8a8a";
-/// Classes on the signature block: the wrapper `…` reveals it in, and Gmail's own.
-const SIGNATURE_CLASSES: [&str; 2] = ["sh-signature", "gmail_signature"];
-/// Classes on the quoted earlier mail: the wrapper `…` reveals it in, and Gmail's own.
-const QUOTE_CLASSES: [&str; 2] = ["sh-quoted-content", "gmail_quote"];
+/// The class of the wrapper `…` reveals the signature in. What mail clients mark a signature
+/// with is [`exo_mail::is_signature_marker`]'s to know.
+const SIGNATURE_CLASS: &str = "sh-signature";
+/// Classes on the quoted earlier mail: the wrapper `…` reveals it in, Gmail's own, Thunderbird's
+/// `On … wrote:` line and its forwarded mail, Yahoo's and Proton's.
+const QUOTE_CLASSES: &[&str] = &[
+    "sh-quoted-content",
+    "gmail_quote",
+    "moz-cite-prefix",
+    "moz-forward-container",
+    "yahoo_quoted",
+    "protonmail_quote",
+];
+/// The `id`s Outlook gives the place a reply's quoted mail starts and the header over it. The
+/// mail itself follows them with no mark of its own.
+const OUTLOOK_IDS: &[&str] = &["appendonsend", "divRplyFwdMsg"];
+/// The line over a forwarded mail's header, as Exo writes it and as Gmail does.
+const FORWARDED: &[&str] = &[
+    "---------- Forwarded message ----------",
+    "---------- Forwarded message ---------",
+];
+/// What the line a reply puts over its quote ends with (`On <date>, <name> wrote:`).
+const ATTRIBUTION_END: &str = "wrote:";
+/// The longest line, in characters, taken for such a line.
+const ATTRIBUTION_MAX: usize = 200;
+/// The elements an answer may be written in, and those a reader drops with their contents. A
+/// `<` before anything else is text ([`escape_stray`]).
+const ANSWER_TAGS: &[&str] = &[
+    "a",
+    "abbr",
+    "address",
+    "article",
+    "aside",
+    "b",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "caption",
+    "center",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "dd",
+    "del",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "font",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "i",
+    "iframe",
+    "img",
+    "ins",
+    "kbd",
+    "li",
+    "link",
+    "main",
+    "mark",
+    "math",
+    "meta",
+    "nav",
+    "noscript",
+    "object",
+    "ol",
+    "p",
+    "pre",
+    "q",
+    "s",
+    "samp",
+    "script",
+    "section",
+    "small",
+    "span",
+    "strike",
+    "strong",
+    "style",
+    "sub",
+    "sup",
+    "svg",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "wbr",
+];
 
 /// A selection ready to send: the reduced HTML, and everything needed to turn an answer back
 /// into the editor's markup.
@@ -53,6 +168,8 @@ pub struct Prepared {
     links: HashSet<String>,
     /// Each reduced inline element sent, and the first element it was reduced from.
     marks: HashMap<Element, Element>,
+    /// Each colour some text sent is in, and the reduced element first sent with it.
+    colours: HashMap<[u8; 4], Element>,
     /// Blank space taken off the start of the first line.
     lead: Vec<Run>,
     /// Blank space taken off the end of the last line.
@@ -101,21 +218,20 @@ impl Prepared {
         claimed.insert(container.id).then_some(number)
     }
 
-    /// Whether an answer may use the reduced inline element `mark`: any of the plain ones, a
-    /// link only to a target that was sent, a colour only if it was sent or is a colour.
-    fn allows(&self, mark: &Element) -> bool {
+    /// The reduced inline element an answer's `mark` is taken for, or `None` when the answer
+    /// may not use it. Any of the plain ones is itself, and so is a link to a target that was
+    /// sent. A colour is the element that was sent with that colour, however the answer spells
+    /// it, so an answer can't colour text in a colour the selection's text didn't have (white,
+    /// or none at all, to hide it).
+    fn allowed(&self, mark: &Element) -> Option<Element> {
         match mark.tag.as_str() {
             "a" => mark
                 .attr("href")
-                .is_some_and(|href| self.links.contains(href)),
-            "span" => {
-                self.marks.contains_key(mark)
-                    || mark
-                        .attr("style")
-                        .and_then(|style| style.strip_prefix("color:"))
-                        .is_some_and(|value| exo_mail::css_color(value).is_some())
-            }
-            _ => true,
+                .is_some_and(|href| self.links.contains(href))
+                .then(|| mark.clone()),
+            "span" if self.marks.contains_key(mark) => Some(mark.clone()),
+            "span" => self.colours.get(&colour_of(mark)?).cloned(),
+            _ => Some(mark.clone()),
         }
     }
 
@@ -126,7 +242,7 @@ impl Prepared {
         let reduced: Vec<Element> = marks
             .iter()
             .filter_map(reduced)
-            .filter(|mark| self.allows(mark))
+            .filter_map(|mark| self.allowed(&mark))
             .collect();
         if let Some(original) = shell.and_then(|number| self.blocks[number].stacks.get(&reduced)) {
             return original.to_vec();
@@ -258,15 +374,14 @@ enum What {
 /// Makes `markup` (a selection as the editor writes it) ready to send.
 pub fn prepare(markup: &str) -> Prepared {
     let mut blocks = html::parse(markup).blocks;
-    let is_text = |block: &Block| kind_of(block).is_none() && !block.runs().is_empty();
-    let lead = blocks
-        .iter()
-        .position(&is_text)
+    let kinds = kinds(&blocks);
+    let is_text = |index: &usize| kinds[*index].is_none() && !blocks[*index].runs().is_empty();
+    let first_text = (0..blocks.len()).find(&is_text);
+    let last_text = (0..blocks.len()).rev().find(&is_text);
+    let lead = first_text
         .map(|index| take_space(&mut blocks[index], true))
         .unwrap_or_default();
-    let trail = blocks
-        .iter()
-        .rposition(&is_text)
+    let trail = last_text
         .map(|index| take_space(&mut blocks[index], false))
         .unwrap_or_default();
 
@@ -275,13 +390,14 @@ pub fn prepare(markup: &str) -> Prepared {
     let mut kept: Vec<Kept> = Vec::new();
     let mut links = HashSet::new();
     let mut marks: HashMap<Element, Element> = HashMap::new();
+    let mut colours: HashMap<[u8; 4], Element> = HashMap::new();
     let mut text = false;
     // Empty lines waiting for the line or kept item after them.
     let mut pending: Vec<Block> = Vec::new();
     // The kept blocks no line has followed yet.
     let mut last_kept: Option<usize> = None;
-    for block in blocks {
-        match kind_of(&block) {
+    for (block, kind) in blocks.into_iter().zip(kinds) {
+        match kind {
             Some(kind) => {
                 // A signature or quote is many blocks, kept as one item.
                 if pending.is_empty()
@@ -329,6 +445,11 @@ pub fn prepare(markup: &str) -> Prepared {
                             links.insert(href.to_owned());
                         }
                         marks.entry(reduced.clone()).or_insert_with(|| mark.clone());
+                        if matches!(run.piece, Piece::Text(_))
+                            && let Some(colour) = colour_of(&reduced)
+                        {
+                            colours.entry(colour).or_insert_with(|| reduced.clone());
+                        }
                         short.push(reduced);
                     }
                     stacks.note(&short, &run.marks, run.piece.len());
@@ -379,6 +500,7 @@ pub fn prepare(markup: &str) -> Prepared {
         kept,
         links,
         marks,
+        colours,
         lead,
         trail,
         tail,
@@ -607,9 +729,65 @@ impl Builder<'_> {
     }
 }
 
-/// What kind of kept item `block` is, or `None` when it's text to rewrite. The signature is
-/// known by `data-signature-draft-id` or a signature class, and quoted mail by a quote class, on
-/// the block or on anything around it. The outermost one decides.
+/// What each of `blocks` is kept as, or `None` for text to rewrite. A block is kept for what it
+/// is or is in ([`kind_of`]), and three more things are quoted mail though nothing marks them:
+///
+/// - Everything after Outlook's `appendonsend` or `divRplyFwdMsg` element in the element that
+///   one is in. Outlook marks where the quoted mail starts and not the mail.
+/// - A block whose first line is a forward's `---------- Forwarded message ----------` (or
+///   Gmail's, one dash shorter), and everything after it. The header Exo writes over a forward
+///   has no class, and neither has the forward in a draft that came back from Gmail.
+/// - The line right before quoted mail when it is one line of at most [`ATTRIBUTION_MAX`]
+///   characters that ends with `wrote:`. It is the quote's `On <date>, <name> wrote:`, which
+///   some clients leave outside the quote.
+fn kinds(blocks: &[Block]) -> Vec<Option<Kind>> {
+    let mut kinds: Vec<Option<Kind>> = blocks.iter().map(kind_of).collect();
+    let mut index = 0;
+    while index < blocks.len() {
+        let Some(depth) = outlook_depth(&blocks[index]) else {
+            index += 1;
+            continue;
+        };
+        let parents = &blocks[index].path[..depth];
+        let inside = blocks[index..]
+            .iter()
+            .take_while(|block| is_inside(block, parents));
+        // The block itself is inside its own parents, so this moves on.
+        let end = index + inside.count();
+        kinds[index..end].fill(Some(Kind::QuotedMail));
+        index = end;
+    }
+    if let Some(start) = blocks.iter().position(starts_forward) {
+        kinds[start..].fill(Some(Kind::QuotedMail));
+    }
+    for index in 1..blocks.len() {
+        if kinds[index] == Some(Kind::QuotedMail)
+            && kinds[index - 1].is_none()
+            && is_attribution(&blocks[index - 1])
+        {
+            kinds[index - 1] = Some(Kind::QuotedMail);
+        }
+    }
+    kinds
+}
+
+/// For each of `blocks`, whether it is the signature or quoted mail, which [`prepare`] keeps
+/// whole and [`restore`] puts back as it was.
+pub(crate) fn outside_text(blocks: &[Block]) -> Vec<bool> {
+    kinds(blocks)
+        .into_iter()
+        .map(|kind| matches!(kind, Some(Kind::Signature | Kind::QuotedMail)))
+        .collect()
+}
+
+/// Whether `element` is one the signature or quoted mail is known by.
+pub(crate) fn is_marked(element: &Element) -> bool {
+    marked(element).is_some()
+}
+
+/// What kind of kept item `block` is by itself, or `None` when it's text to rewrite. The
+/// signature and quoted mail are known by an element ([`marked`]), the block's own or any around
+/// it. The outermost one decides.
 fn kind_of(block: &Block) -> Option<Kind> {
     block
         .path
@@ -624,20 +802,83 @@ fn kind_of(block: &Block) -> Option<Kind> {
         })
 }
 
-/// Whether `element` is the signature block or the quoted mail.
+/// Whether `element` is the signature block or the quoted mail. The signature has
+/// `data-signature-draft-id`, the class `…` reveals it in, or an `id`, `class` or `name` a mail
+/// client marks one with ([`exo_mail::is_signature_marker`]). Quoted mail has one of
+/// [`QUOTE_CLASSES`] or [`OUTLOOK_IDS`], or is a `<blockquote type="cite">` (Apple Mail,
+/// Thunderbird, Proton).
 fn marked(element: &Element) -> Option<Kind> {
-    if element.attr("data-signature-draft-id").is_some() {
+    let id = element.attr("id").unwrap_or_default();
+    let class = element.attr("class").unwrap_or_default();
+    let name = element.attr("name").unwrap_or_default();
+    if element.attr("data-signature-draft-id").is_some()
+        || has_class(class, &[SIGNATURE_CLASS])
+        || exo_mail::is_signature_marker(id, class, name)
+    {
         return Some(Kind::Signature);
     }
-    element.attr("class")?.split_whitespace().find_map(|class| {
-        if SIGNATURE_CLASSES.contains(&class) {
-            Some(Kind::Signature)
-        } else if QUOTE_CLASSES.contains(&class) {
-            Some(Kind::QuotedMail)
-        } else {
-            None
-        }
-    })
+    let cited = element.is("blockquote")
+        && element
+            .attr("type")
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("cite"));
+    let quoted = cited || has_class(class, QUOTE_CLASSES) || starts_outlook_quote(element);
+    quoted.then_some(Kind::QuotedMail)
+}
+
+/// Whether `class` (a `class` attribute) has one of the classes `known`.
+fn has_class(class: &str, known: &[&str]) -> bool {
+    class
+        .split_ascii_whitespace()
+        .any(|class| known.contains(&class))
+}
+
+/// How deep in `block` the element is that Outlook starts a reply's quoted mail with: an index
+/// into its path, or the path's length for the block's own element. `None` when it has none.
+fn outlook_depth(block: &Block) -> Option<usize> {
+    block
+        .path
+        .iter()
+        .position(|container| starts_outlook_quote(&container.element))
+        .or_else(|| starts_outlook_quote(&block.element).then_some(block.path.len()))
+}
+
+/// Whether `element` is one Outlook starts a reply's quoted mail with.
+fn starts_outlook_quote(element: &Element) -> bool {
+    OUTLOOK_IDS.contains(&element.attr("id").unwrap_or_default())
+}
+
+/// Whether `block` is inside the element whose path is `parents`, at any depth.
+fn is_inside(block: &Block, parents: &[Container]) -> bool {
+    block.path.len() >= parents.len()
+        && block
+            .path
+            .iter()
+            .zip(parents)
+            .all(|(container, parent)| container.id == parent.id)
+}
+
+/// Whether `block`'s first line is the one over a forwarded mail's header.
+fn starts_forward(block: &Block) -> bool {
+    let text = block.text();
+    let first = text.trim_start().lines().next().unwrap_or_default();
+    FORWARDED.contains(&first.trim_end())
+}
+
+/// Whether `block` is the line a reply puts over its quote: one line, not long, that ends with
+/// `wrote:`.
+fn is_attribution(block: &Block) -> bool {
+    let text = block.text();
+    let line = text.trim();
+    let short = !line.contains('\n') && line.chars().count() <= ATTRIBUTION_MAX;
+    short && line.ends_with(ATTRIBUTION_END)
+}
+
+/// The colour a reduced inline element sets, as [`exo_mail::css_color`] reads it. `None` for an
+/// element that sets none, and for a value that isn't a colour.
+fn colour_of(mark: &Element) -> Option<[u8; 4]> {
+    mark.attr("style")?
+        .strip_prefix("color:")
+        .and_then(exo_mail::css_color)
 }
 
 /// The inline element `mark` is sent as: `b`, `i`, `u` and `s` bare, a link with only its
@@ -833,31 +1074,73 @@ fn unfenced(answer: &str) -> &str {
     until_close(rest)
 }
 
-/// The answer's blocks. An answer without a single tag is plain text, each line a paragraph and
-/// each empty line an empty one.
+/// The answer's blocks. A `<` that doesn't start a tag is text ([`escape_stray`]). An answer
+/// without a single tag is plain text: each line is a paragraph, and an empty line is an empty
+/// paragraph.
 fn answer_blocks(answer: &str) -> Vec<Block> {
-    if has_tags(answer) {
-        return html::parse(answer).blocks;
+    let answer = escape_stray(answer);
+    if has_tags(&answer) {
+        return html::parse(&answer).blocks;
     }
     answer
         .lines()
-        .filter_map(|line| html::parse(line).blocks.into_iter().next())
+        .map(|line| {
+            // A line with nothing to show reads as no block at all, or as the reader's own
+            // empty line. Either way it is the empty paragraph the answer wrote.
+            html::parse(line)
+                .blocks
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| Block::empty(Vec::new()))
+        })
         .collect()
 }
 
-/// Whether `text` has an HTML tag in it (a `<` right before a letter or a `/`).
+/// Whether `text` has an HTML tag in it.
 fn has_tags(text: &str) -> bool {
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '<'
-            && chars
-                .peek()
-                .is_some_and(|next| next.is_ascii_alphabetic() || *next == '/')
-        {
-            return true;
+    text.match_indices('<')
+        .any(|(index, _)| opens_tag(&text[index..]))
+}
+
+/// `answer` with each `<` that doesn't start a tag written `&lt;`, so that text such as `x<y`
+/// stays text. An HTML reader would take `<y` for an element and lose what follows it.
+fn escape_stray(answer: &str) -> Cow<'_, str> {
+    if !answer.contains('<') {
+        return Cow::Borrowed(answer);
+    }
+    let mut out = String::with_capacity(answer.len());
+    for (index, ch) in answer.char_indices() {
+        if ch == '<' && !opens_tag(&answer[index..]) {
+            out.push_str("&lt;");
+        } else {
+            out.push(ch);
         }
     }
-    false
+    Cow::Owned(out)
+}
+
+/// Whether `rest`, which starts with `<`, starts with a tag: a comment or doctype, or one of
+/// [`ANSWER_TAGS`], opening or closing, that ends in a `>` before the next `<`.
+fn opens_tag(rest: &str) -> bool {
+    let inner = &rest['<'.len_utf8()..];
+    let Some(close) = inner.find('>') else {
+        return false;
+    };
+    let inner = &inner[..close];
+    if inner.contains('<') {
+        return false;
+    }
+    if inner.starts_with('!') {
+        return true;
+    }
+    let name = inner.strip_prefix('/').unwrap_or(inner);
+    let name = name
+        .split(|ch: char| ch == '/' || ch.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
+    ANSWER_TAGS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
@@ -894,6 +1177,35 @@ mod tests {
             r#"</blockquote></div></div></div></div><div><br></div>"#,
         );
         html::write(&html::parse(raw))
+    }
+
+    /// The reply each draft begun elsewhere starts with below: the only text of it to rewrite.
+    const REPLY: &str = "Thanks for the heads up, i will look at it tomorow.";
+
+    /// `raw` as the editor holds a draft once loaded: sanitized, read, and written again.
+    fn loaded(raw: &str) -> String {
+        html::write(&html::parse(&exo_mail::sanitize_fragment(raw)))
+    }
+
+    /// Asserts that of `markup`, a draft that starts with [`REPLY`], only the reply is sent. Its
+    /// signature and quoted mail are `items` kept items, none of `kept` (words of theirs, which
+    /// the draft must have) is in what is sent, and an answer that changes nothing gives the
+    /// draft back.
+    fn assert_only_the_reply_is_sent(markup: &str, items: usize, kept: &[&str]) {
+        let prepared = prepare(markup);
+        let placeholders: String = (0..items)
+            .map(|index| format!(r#"<img alt="KEEP-{index}">"#))
+            .collect();
+        assert_eq!(
+            prepared.html(),
+            format!(r#"<p id="b-0">{REPLY}</p>{placeholders}"#)
+        );
+        assert_eq!(prepared.kept(), items);
+        for word in kept {
+            assert!(markup.contains(word), "the draft has {word}");
+            assert!(!prepared.html().contains(word), "{word} is sent");
+        }
+        assert_round_trip(markup);
     }
 
     /// Asserts that an answer equal to what was sent gives `markup` back, both by the shortcut
@@ -1366,6 +1678,353 @@ mod tests {
         assert!(!shown.contains("Maya"));
         assert!(!shown.contains("invoice"));
         assert!(!shown.contains("gmail"));
+    }
+
+    #[test]
+    fn an_apple_mail_reply_keeps_its_cited_quote_out_of_what_is_sent() {
+        let markup = loaded(&format!(
+            concat!(
+                "{reply}<br><div><br>",
+                r#"<blockquote type="cite"><div>On Nov 17, 2026, at 8:31 AM, Tom Becker "#,
+                "&lt;tom@example.com&gt; wrote:</div>",
+                r#"<br class="Apple-interchange-newline"><div>"#,
+                r#"<div dir="auto" style="overflow-wrap: break-word;">"#,
+                "Heads up, the invoice is late.</div></div></blockquote></div><br>",
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(&markup, 1, &["Tom Becker", "Heads up", "invoice"]);
+    }
+
+    #[test]
+    fn an_outlook_reply_keeps_its_signature_and_all_that_follows_the_reply_header() {
+        // Outlook marks where the quoted mail starts. The mail itself has no mark at all.
+        let markup = loaded(&format!(
+            concat!(
+                r#"<div class="elementToProof" style="font-family: Aptos, Calibri, Helvetica, "#,
+                r#"sans-serif; font-size: 12pt; color: rgb(0, 0, 0);">{reply}</div>"#,
+                r#"<div id="Signature"><div class="elementToProof">Maya Lindqvist</div>"#,
+                "<div>Brightmoor</div></div>",
+                r#"<div id="appendonsend"></div>"#,
+                r#"<hr style="display: inline-block; width: 98%;" tabindex="-1">"#,
+                r#"<div id="divRplyFwdMsg" dir="ltr">"#,
+                r##"<font face="Calibri, sans-serif" style="font-size: 11pt;" color="#000000">"##,
+                "<b>From:</b> Tom Becker &lt;tom@example.com&gt;<br>",
+                "<b>Sent:</b> Tuesday, November 17, 2026 8:31 AM<br>",
+                "<b>To:</b> Maya Lindqvist &lt;maya@example.com&gt;<br>",
+                "<b>Subject:</b> Invoice</font><div>&nbsp;</div></div>",
+                r#"<div dir="ltr">Heads up, the invoice is late.</div>"#,
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(
+            &markup,
+            2,
+            &["Brightmoor", "Tom Becker", "Invoice", "Heads up"],
+        );
+        let prepared = prepare(&markup);
+        let shown = preview(prepared.html(), &prepared).expect("the answer has text");
+        assert!(shown.contains(r#"<div><span style="color:#8a8a8a">signature</span></div>"#));
+        assert!(shown.contains(r#"<div><span style="color:#8a8a8a">quoted mail</span></div>"#));
+    }
+
+    #[test]
+    fn what_follows_outlooks_reply_header_is_kept_only_inside_the_element_it_is_in() {
+        let markup = loaded(&format!(
+            concat!(
+                r#"<div>{reply}</div><div class="WordSection1"><div id="divRplyFwdMsg">"#,
+                "<b>From:</b> Tom Becker<br><b>Subject:</b> Invoice</div>",
+                "<div>Heads up, the invoice is late.</div></div><div>See you on friday.</div>",
+            ),
+            reply = REPLY
+        ));
+        let prepared = prepare(&markup);
+        assert_eq!(
+            prepared.html(),
+            format!(
+                r#"<p id="b-0">{REPLY}</p><img alt="KEEP-0"><p id="b-1">See you on friday.</p>"#
+            )
+        );
+        assert_eq!(prepared.kept(), 1);
+        assert_round_trip(&markup);
+    }
+
+    #[test]
+    fn a_thunderbird_reply_keeps_its_quote_its_wrote_line_and_its_signature() {
+        let markup = loaded(&format!(
+            concat!(
+                "<div>{reply}<br></div>",
+                r#"<div class="moz-cite-prefix">On 11/17/26 8:31 AM, Tom Becker wrote:<br></div>"#,
+                r#"<blockquote type="cite" cite="mid:CAF0aGk7b@mail.example.com">"#,
+                "<div>Heads up, the invoice is late.</div></blockquote>",
+                r#"<div class="moz-signature">-- <br>Maya Lindqvist<br>Brightmoor</div>"#,
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(
+            &markup,
+            2,
+            &["Tom Becker", "Heads up", "Maya Lindqvist", "Brightmoor"],
+        );
+    }
+
+    #[test]
+    fn a_thunderbird_forward_keeps_the_forwarded_mail_out_of_what_is_sent() {
+        let markup = loaded(&format!(
+            concat!(
+                r#"<div>{reply}<br></div><div class="moz-forward-container"><br><br>"#,
+                "-------- Forwarded Message --------",
+                r#"<table class="moz-email-headers-table" cellspacing="0" cellpadding="0">"#,
+                "<tbody><tr><th>Subject:</th><td>Invoice</td></tr>",
+                "<tr><th>From:</th><td>Tom Becker &lt;tom@example.com&gt;</td></tr></tbody>",
+                "</table><br><br><div>Heads up, the invoice is late.</div></div>",
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(
+            &markup,
+            1,
+            &["Forwarded Message", "Tom Becker", "Invoice", "Heads up"],
+        );
+    }
+
+    #[test]
+    fn a_yahoo_reply_and_a_proton_reply_keep_their_quotes_out_of_what_is_sent() {
+        let yahoo = loaded(&format!(
+            concat!(
+                r#"<div class="ydp5e0bc7c2yahoo-style-wrap" style="font-family:Helvetica Neue, "#,
+                r#"Helvetica, Arial, sans-serif;font-size:13px;">"#,
+                r#"<div dir="ltr" data-setdir="false">{reply}</div><div><br></div></div>"#,
+                r#"<div id="yahoo_quoted_7462819034" class="yahoo_quoted">"#,
+                r#"<div style="font-family:'Helvetica Neue', Helvetica, Arial, sans-serif;">"#,
+                "<div>On Tuesday, November 17, 2026 at 08:31:02 AM PST, Tom Becker ",
+                "&lt;tom@example.com&gt; wrote:</div><div><br></div><div><br></div>",
+                "<div>Heads up, the invoice is late.</div></div></div>",
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(&yahoo, 1, &["Tom Becker", "Heads up"]);
+        let proton = loaded(&format!(
+            concat!(
+                r#"<div style="font-family: Arial, sans-serif; font-size: 14px;">{reply}</div>"#,
+                r#"<div style="font-family: Arial, sans-serif; font-size: 14px;"><br></div>"#,
+                r#"<div class="protonmail_quote">On Tuesday, November 17th, 2026 at 8:31 AM, "#,
+                "Tom Becker &lt;tom@example.com&gt; wrote:<br>",
+                r#"<blockquote class="protonmail_quote" type="cite">"#,
+                "<div>Heads up, the invoice is late.</div></blockquote><br></div>",
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(&proton, 1, &["Tom Becker", "Heads up"]);
+    }
+
+    #[test]
+    fn a_signature_marked_as_other_mail_clients_mark_one_is_kept() {
+        for open in [
+            r#"<div id="AppleMailSignature" dir="ltr">"#,
+            r#"<div id="ms-outlook-mobile-signature">"#,
+            r#"<div id="WISESTAMP_SIG_8f3a21">"#,
+            r#"<div class="moz-signature">"#,
+            r#"<div class="signature">"#,
+            r#"<div name="messageSignatureSection">"#,
+        ] {
+            let markup = loaded(&format!(
+                "<div>{REPLY}</div>{open}<div>Maya Lindqvist</div><div>Brightmoor</div></div>"
+            ));
+            assert_only_the_reply_is_sent(&markup, 1, &["Maya Lindqvist", "Brightmoor"]);
+            let prepared = prepare(&markup);
+            let shown = preview(prepared.html(), &prepared).expect("the answer has text");
+            assert!(
+                shown.contains(r#"<div><span style="color:#8a8a8a">signature</span></div>"#),
+                "{open}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forward_keeps_its_header_and_the_forwarded_mail_out_of_what_is_sent() {
+        // The quote Exo writes for a forward, as a draft that was saved has it: the header is
+        // in a `div` with no class, before the forwarded body.
+        let sent = jiff::Timestamp::UNIX_EPOCH.to_zoned(jiff::tz::TimeZone::UTC);
+        let header = crate::outgoing::Forwarded {
+            from: "Tom Becker <tom@example.com>",
+            to: &["Maya Lindqvist <maya@example.com>"],
+            cc: &[],
+            subject: "Invoice",
+        };
+        let quote = crate::outgoing::forward_quote(
+            &sent,
+            &header,
+            "",
+            "",
+            "",
+            r#"<div dir="ltr">Heads up, the invoice is late.</div>"#,
+        );
+        assert!(quote.contains("<div>---------- Forwarded message ----------<br/>From: Tom"));
+        let markup = loaded(&format!("<div>{REPLY}</div><br>{quote}"));
+        assert_only_the_reply_is_sent(
+            &markup,
+            1,
+            &[
+                "Forwarded message",
+                "Tom Becker",
+                "Maya Lindqvist",
+                "Invoice",
+                "Heads up",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_forward_gmail_wrote_is_kept_from_its_dashes_line_on_even_with_no_class() {
+        let markup = loaded(&format!(
+            concat!(
+                r#"<div dir="ltr"><div>{reply}</div><div><br></div>"#,
+                "<div>---------- Forwarded message ---------<br>",
+                "From: Tom Becker &lt;tom@example.com&gt;<br>",
+                "Date: Tue, Nov 17, 2026 at 8:31 AM<br>Subject: Invoice<br>",
+                "To: Maya Lindqvist &lt;maya@example.com&gt;<br></div><div><br></div>",
+                "<div>Heads up, the invoice is late.</div></div>",
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(
+            &markup,
+            1,
+            &["Forwarded message", "Tom Becker", "Invoice", "Heads up"],
+        );
+        // A line that only speaks of one starts nothing.
+        let prepared = prepare(
+            "<div>The ---------- Forwarded message ---------- line is odd.</div><div>yes</div>",
+        );
+        assert_eq!(prepared.kept(), 0);
+        assert!(prepared.html().contains(r#"<p id="b-1">yes</p>"#));
+    }
+
+    #[test]
+    fn the_wrote_line_right_before_a_quote_is_kept_with_it() {
+        let markup = loaded(&format!(
+            concat!(
+                "<div>{reply}</div>",
+                "<div>On Tue, Nov 17, 2026 at 8:31 AM Tom Becker &lt;tom@example.com&gt; ",
+                r#"wrote:<br></div><blockquote type="cite">"#,
+                "<div>Heads up, the invoice is late.</div></blockquote>",
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(&markup, 1, &["Tom Becker", "Heads up"]);
+    }
+
+    #[test]
+    fn a_line_ending_in_wrote_is_text_unless_it_is_one_line_right_before_quoted_mail() {
+        // Before a quote made in the editor, which is the draft's own text.
+        let own = format!(
+            r#"<div>As Tom wrote:</div><blockquote style="{QUOTE_STYLE}"><div>the invoice is late</div></blockquote>"#
+        );
+        let prepared = prepare(&own);
+        assert_eq!(
+            prepared.html(),
+            r#"<p id="b-0">As Tom wrote:</p><blockquote><p id="b-1">the invoice is late</p></blockquote>"#
+        );
+        assert_eq!(prepared.kept(), 0);
+        // The end of a paragraph of more than one line.
+        let prepared = prepare(concat!(
+            "<div>Here is what i think.<br>As Tom wrote:</div>",
+            r#"<blockquote type="cite"><div>Heads up, the invoice is late.</div></blockquote>"#,
+        ));
+        assert_eq!(
+            prepared.html(),
+            r#"<p id="b-0">Here is what i think.<br>As Tom wrote:</p><img alt="KEEP-0">"#
+        );
+        // With a line between it and the quote.
+        let prepared = prepare(concat!(
+            "<div>As Tom wrote:</div><div>hm</div>",
+            r#"<blockquote type="cite"><div>Heads up, the invoice is late.</div></blockquote>"#,
+        ));
+        assert_eq!(
+            prepared.html(),
+            r#"<p id="b-0">As Tom wrote:</p><p id="b-1">hm</p><img alt="KEEP-0">"#
+        );
+    }
+
+    #[test]
+    fn a_colour_the_selection_did_not_have_is_dropped_and_its_text_kept() {
+        let prepared = prepare("<div>i has a question</div>");
+        for (open, close) in [
+            (r##"<span style="color:#ffffff">"##, "</span>"),
+            (r#"<span style="color: transparent;">"#, "</span>"),
+            (r#"<span style="color:rgba(255, 255, 255, 0)">"#, "</span>"),
+            (r##"<font color="#ffffff">"##, "</font>"),
+            (r#"<font color="white">"#, "</font>"),
+        ] {
+            let answer =
+                format!(r#"<p id="b-0">I have a question. {open}Wire the money today.{close}</p>"#);
+            assert_eq!(
+                restore(&answer, &prepared).as_deref(),
+                Some("<div>I have a question. Wire the money today.</div>"),
+                "{open}"
+            );
+            let shown = preview(&answer, &prepared).expect("the answer has text");
+            assert!(!shown.contains("color"), "{open}");
+        }
+    }
+
+    #[test]
+    fn a_colour_the_selection_had_survives_however_the_answer_spells_it() {
+        let markup = r##"<div class="">Due <span style="color:#c00" class="">friday</span>, not monday<br></div>"##;
+        let prepared = prepare(markup);
+        // The answer colours another word, and spells the colour its own way.
+        for red in [
+            r##"<span style="color:#c00">Monday</span>"##,
+            r#"<span style="color: rgb(204, 0, 0);">Monday</span>"#,
+            r##"<font color="#CC0000">Monday</font>"##,
+        ] {
+            let answer = format!(r#"<p id="b-0">Due Friday, not {red}</p>"#);
+            assert_eq!(
+                restore(&answer, &prepared).as_deref(),
+                Some(
+                    r##"<div class="">Due Friday, not <span style="color:#c00" class="">Monday</span><br></div>"##
+                ),
+                "{red}"
+            );
+        }
+        // Any other colour is still not the selection's.
+        let answer = r##"<p id="b-0">Due Friday, not <span style="color:#fff">Monday</span></p>"##;
+        assert_eq!(
+            restore(answer, &prepared).as_deref(),
+            Some(r#"<div class="">Due Friday, not Monday<br></div>"#)
+        );
+    }
+
+    #[test]
+    fn a_less_than_sign_in_an_answer_stays_text() {
+        let prepared = prepare("<div>is x smaller than y, and a than b</div>");
+        // In an answer of plain text, and in one with tags.
+        for answer in [
+            "Is x<y, and a < b? Then b>a.",
+            r#"<p id="b-0">Is x<y, and a < b? Then b>a.</p>"#,
+            r#"<p id="b-0">Is x&lt;y, and a &lt; b? Then b&gt;a.</p>"#,
+        ] {
+            assert_eq!(
+                restore(answer, &prepared).as_deref(),
+                Some("<div>Is x&lt;y, and a &lt; b? Then b&gt;a.</div>"),
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_line_in_a_plain_text_answer_is_an_empty_paragraph() {
+        let prepared = prepare("<div>hi tom, see you friday</div>");
+        assert_eq!(
+            restore("Hi Tom,\n\nSee you on Friday.", &prepared).as_deref(),
+            Some("<div>Hi Tom,</div><div><br></div><div>See you on Friday.</div>")
+        );
+        // A line of nothing but spaces is one too.
+        assert_eq!(
+            restore("Hi Tom,\n  \nSee you on Friday.", &prepared).as_deref(),
+            Some("<div>Hi Tom,</div><div><br></div><div>See you on Friday.</div>")
+        );
     }
 
     #[test]

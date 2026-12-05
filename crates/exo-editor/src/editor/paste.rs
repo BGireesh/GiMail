@@ -1,11 +1,12 @@
 //! Autolinking, HTML and plain-text pasting, fragment insertion, and signature/quote splicing.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use super::{Editor, plain};
 use crate::{
     html,
     model::{Block, Content, Document, Element, Piece, Pos, Run, Selection},
+    rewrite,
 };
 
 /// The links autolinking makes in one text node, by running [`exo_mail::match_link`] and then
@@ -169,6 +170,132 @@ fn is_without_target(known: &Element, sanitized: &Element) -> bool {
             .iter()
             .filter(|(name, _)| name != "target")
             .eq(sanitized.attrs.iter())
+}
+
+/// What is left to replace of `start..end` and of the `markup` that goes in its place, once the
+/// signature and quoted mail the two have alike at either end are left where they are.
+///
+/// A rewrite's markup says such blocks as the range has them. They were read into the draft
+/// without the sanitizer a replacement goes through (`…` reveals a quote as a message is shown,
+/// which keeps things the sanitizer for typed and pasted text takes out, such as a tiny image or
+/// a form's `target`), so putting them in again would change them. Leaving them out of the
+/// replacement keeps them exact, and brings in nothing: they are the draft's own blocks.
+///
+/// Only whole blocks that [`rewrite::outside_text`] says are signature or quoted mail are left
+/// out, with the empty lines beside them, and only when the containers around the text that is
+/// replaced come out as the whole markup has them. Otherwise everything is replaced, as before.
+fn without_held_ends<'a>(
+    doc: &Document,
+    start: Pos,
+    end: Pos,
+    markup: &'a str,
+) -> (Pos, Pos, Cow<'a, str>) {
+    let held = doc.fragment(start, end);
+    let new = html::parse(markup).blocks;
+    let (lead, trail) = held_ends(&held, &new);
+    let left_out = lead + trail;
+    if left_out == 0
+        || left_out >= held.len()
+        || left_out >= new.len()
+        || !ends_stay(&held, &new, lead, trail)
+    {
+        return (start, end, Cow::Borrowed(markup));
+    }
+    let mut rest = String::new();
+    html::write_blocks(&new[lead..new.len() - trail], &mut rest);
+    let start = if lead > 0 {
+        Pos::new(start.block + lead, 0)
+    } else {
+        start
+    };
+    let end = if trail > 0 {
+        let block = end.block - trail;
+        Pos::new(block, doc.blocks[block].len())
+    } else {
+        end
+    };
+    (start, end, Cow::Owned(rest))
+}
+
+/// How many blocks at the start of `new`, and how many at its end, are signature or quoted mail
+/// (or empty lines beside it) that `held` has in the same place, as they are.
+fn held_ends(held: &[Block], new: &[Block]) -> (usize, usize) {
+    let outside = rewrite::outside_text(new);
+    let stays = |held: &Block, at: usize| {
+        (outside[at] || new[at].is_empty()) && is_same(held, &new[at])
+    };
+    let most = held.len().min(new.len());
+    let mut trail = (0..most)
+        .take_while(|&back| stays(&held[held.len() - 1 - back], new.len() - 1 - back))
+        .count();
+    // Empty lines alone are text's to replace.
+    if !outside[new.len() - trail..].contains(&true) {
+        trail = 0;
+    }
+    let mut lead = (0..most - trail)
+        .take_while(|&at| stays(&held[at], at))
+        .count();
+    if !outside[..lead].contains(&true) {
+        lead = 0;
+    }
+    (lead, trail)
+}
+
+/// Whether two blocks read the same: the same elements around them, and the same content.
+fn is_same(a: &Block, b: &Block) -> bool {
+    a.element == b.element
+        && a.content == b.content
+        && a.trailing_break == b.trailing_break
+        && a.path.len() == b.path.len()
+        && alike(a, b) == a.path.len()
+}
+
+/// How many containers, outermost first, `a` and `b` are both in.
+fn shared(a: &Block, b: &Block) -> usize {
+    let both = a.path.iter().zip(&b.path);
+    both.take_while(|(a, b)| a.id == b.id).count()
+}
+
+/// How many containers of `a`, outermost first, are like the one `b` is in at the same depth,
+/// which is how deep [`Document::merge_edge`] joins the two.
+fn alike(a: &Block, b: &Block) -> usize {
+    let both = a.path.iter().zip(&b.path);
+    both.take_while(|(a, b)| a.element == b.element).count()
+}
+
+/// Whether replacing only the middle of `held` (all but its first `lead` and last `trail`
+/// blocks) with the middle of `new` leaves the blocks left out in the containers they share
+/// with the text in `new`.
+fn ends_stay(held: &[Block], new: &[Block], lead: usize, trail: usize) -> bool {
+    let old = &held[lead..held.len() - trail];
+    let rest = &new[lead..new.len() - trail];
+    let (Some(old_first), Some(old_last)) = (old.first(), old.last()) else {
+        return false;
+    };
+    let (Some(first), Some(last)) = (rest.first(), rest.last()) else {
+        return false;
+    };
+    // A lone line with no containers becomes text of the range's first line, in its containers.
+    if rest.len() == 1 && first.path.is_empty() && first.is_inline() {
+        return old_first.path.is_empty();
+    }
+    // The text's first line joins the containers like its own that the range's first line was
+    // in, and so shares with the block before it those the range's first line shared with it.
+    if lead > 0 {
+        let joined = alike(first, old_first).min(shared(&held[lead - 1], old_first));
+        if joined != shared(&new[lead - 1], first) {
+            return false;
+        }
+    }
+    // And its last line, those of the range's last line.
+    if trail > 0 {
+        let (was_next, next) = (&held[held.len() - trail], &new[new.len() - trail]);
+        let joined = alike(last, old_last).min(shared(old_last, was_next));
+        if joined != shared(last, next) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether the body ends in a plain line to type on, which [`Document::ensure_bottom_line`]
@@ -511,10 +638,16 @@ impl Editor {
     /// addresses stay text, and each of its blocks is in the lists and quotes the markup puts it
     /// in, joined to those the range was in and never nested in them. So `range` replaced with
     /// its own [`Self::selection_markup`] leaves the body's HTML as it was.
+    ///
+    /// The signature and quoted mail at either end of the markup that `range` holds there
+    /// already, block for block, aren't replaced at all, so they stay exactly as they are (a
+    /// revealed quote holds things the sanitizer would take out). The caret is then left after
+    /// the text that went in, before them.
     pub fn replace_with_html(&mut self, range: Selection, markup: &str) {
         let (start, end) = (self.snap(range.start()), self.snap(range.end()));
         let (start, end) = self.doc.trim_atoms(start, end);
-        let mut fragment = html::parse(&exo_mail::sanitize_fragment(markup));
+        let (start, end, markup) = without_held_ends(&self.doc, start, end, markup);
+        let mut fragment = html::parse(&exo_mail::sanitize_fragment(&markup));
         keep_known(&mut fragment, &self.doc.fragment(start, end));
         // A body that ended in a line to type on still does. One that didn't (a draft opened
         // with its quote at the end) isn't given one, or its HTML would change.
@@ -647,7 +780,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Editor, Pos, Selection, blocks::QUOTE_STYLE, outgoing};
+    use crate::{Editor, Pos, Selection, blocks::QUOTE_STYLE, outgoing, rewrite};
 
     /// An editor on `body` with `start..end` replaced by `markup`, and the body before.
     fn replaced(body: &str, start: Pos, end: Pos, markup: &str) -> (Editor, String) {
@@ -1006,6 +1139,124 @@ mod tests {
         round_trip(Editor::from_html(body), Pos::new(0, 1), Pos::new(3, 2));
         round_trip(Editor::from_html(body), Pos::new(0, 0), Pos::new(3, 3));
         round_trip(Editor::from_html(body), Pos::new(1, 0), Pos::new(2, 1));
+    }
+
+    /// A quoted mail as a message's pipeline leaves it, which is how `…` reveals it: links
+    /// with a `target`, and a sender's tiny image, which the sanitizer for typed and pasted
+    /// text takes out.
+    fn quote_with_a_pixel() -> String {
+        concat!(
+            r#"<div class="gmail_quote">On Tue, Nov 17, 2026 at 8:31 AM, Tom Becker "#,
+            r#"<span dir="ltr">&lt;<a href="mailto:tom@example.com" target="_blank" "#,
+            r#"rel="noopener noreferrer">tom@example.com</a>&gt;</span> wrote:<br/>"#,
+            r#"<blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px #ccc "#,
+            r#"solid;padding-left:1ex"><div>Heads up, see "#,
+            r#"<a href="https://example.com/crit" target="_blank" rel="noopener noreferrer">"#,
+            r#"the notes</a>.<img src="https://track.example.com/open.gif" width="1" "#,
+            r#"height="1"></div><table><tbody><tr><td>"#,
+            r#"<a href="https://example.com/room" target="_blank" rel="noopener noreferrer">"#,
+            "Room 4</a></td></tr></tbody></table><div>Tom</div></blockquote></div>",
+        )
+        .to_owned()
+    }
+
+    /// Accepts a rewrite of everything in `editor` that turns `old` into `new`, the way the
+    /// panel does: the selection's markup is prepared, the answer is restored, and the result
+    /// goes in place of the selection. Returns what was sent.
+    fn accept_rewrite_of_everything(editor: &mut Editor, old: &str, new: &str) -> String {
+        editor.select_all();
+        let range = editor.selection();
+        let prepared = rewrite::prepare(&editor.selection_markup());
+        let sent = prepared.html().to_owned();
+        assert!(sent.contains(old), "the text to rewrite is sent");
+        let markup = rewrite::restore(&sent.replace(old, new), &prepared)
+            .expect("the answer has text");
+        editor.replace_with_html(range, &markup);
+        sent
+    }
+
+    #[test]
+    fn accepting_a_rewrite_of_a_whole_draft_leaves_its_quoted_mail_exactly_as_it_was() {
+        let (old, new) = ("i will look at it tomorow", "I will look at it tomorrow.");
+        let mut editor = Editor::from_html(&format!("<div>hi tom</div><div>{old}</div>"));
+        editor.reveal_quoted(None, Some(&quote_with_a_pixel()));
+        let before = editor.html();
+        for held in ["open.gif", "<table>", r#"target="_blank""#, "Room 4"] {
+            assert!(before.contains(held), "the revealed quote has {held}");
+        }
+        let sent = accept_rewrite_of_everything(&mut editor, old, new);
+        for kept in ["Heads up", "open.gif", "Room 4", "Tom Becker"] {
+            assert!(!sent.contains(kept), "{kept} is sent");
+        }
+        assert_eq!(editor.html(), before.replace(old, new));
+        // One undo brings the draft back.
+        editor.undo();
+        assert_eq!(editor.html(), before);
+    }
+
+    #[test]
+    fn accepting_a_rewrite_leaves_a_revealed_signature_exactly_as_it_was() {
+        let (old, new) = ("see you friday", "See you on Friday.");
+        let id = "draft002d77693774c3f1";
+        let signature = outgoing::signature(
+            Some(
+                r#"Maya Okafor <a href="https://example.com/" target="_blank" rel="noopener noreferrer">Design</a><img src="https://track.example.com/sig.gif" width="1" height="1">"#,
+            ),
+            true,
+            Some(id),
+        );
+        let mut editor = Editor::from_html(&format!("<div>{old}</div>"));
+        editor.reveal_quoted(Some(&signature), None);
+        let before = editor.html();
+        assert!(before.contains("sig.gif"), "the revealed signature has it");
+        let sent = accept_rewrite_of_everything(&mut editor, old, new);
+        assert!(!sent.contains("Maya"), "the signature is sent");
+        assert_eq!(editor.html(), before.replace(old, new));
+    }
+
+    #[test]
+    fn quoted_mail_the_draft_did_not_hold_is_still_sanitized() {
+        let body = r#"<div>hi tom</div><div class="gmail_quote"><div>Heads up</div></div>"#;
+        let pixel = r#"<img src="https://track.example.com/open.gif" width="1" height="1">"#;
+        let link = r#"<a href="https://example.org/" target="_blank" onclick="x()">click</a>"#;
+        // A quote that isn't the draft's, and one whose last line only is.
+        for quote in [
+            format!("<div>Heads up{pixel}</div><div>{link}</div>"),
+            format!("<div>{pixel}{link}</div><div>Heads up<br></div>"),
+        ] {
+            let mut editor = Editor::from_html(body);
+            let range = Selection::new(Pos::new(0, 0), editor.document().end());
+            let markup = format!(r#"<div>hello tom</div><div class="gmail_quote">{quote}</div>"#);
+            editor.replace_with_html(range, &markup);
+            let html = editor.html();
+            assert!(html.contains("hello tom") && html.contains("click"), "{html}");
+            assert!(
+                !html.contains("open.gif") && !html.contains("target") && !html.contains("onclick"),
+                "{html}"
+            );
+            assert_eq!(html.matches("gmail_quote").count(), 1, "{html}");
+        }
+    }
+
+    #[test]
+    fn text_selected_inside_a_signature_line_says_so_and_comes_back_as_it_was() {
+        let body = r#"<div>see you friday</div><div class="gmail_signature">Maya Lindqvist</div>"#;
+        let mut editor = Editor::from_html(body);
+        editor.set_selection(Selection::new(Pos::new(1, 0), Pos::new(1, 4)));
+        let markup = editor.selection_markup();
+        assert!(markup.contains(r#"class="gmail_signature""#), "{markup}");
+        // So none of it is sent.
+        let prepared = rewrite::prepare(&markup);
+        assert!(prepared.is_empty());
+        assert!(!prepared.html().contains("Maya"), "{}", prepared.html());
+        // A copy still writes the text alone.
+        assert_eq!(editor.copied_markup(), "Maya");
+        round_trip(editor, Pos::new(1, 0), Pos::new(1, 4));
+        round_trip(Editor::from_html(body), Pos::new(1, 2), Pos::new(1, 9));
+        // Text in a line with no such mark is written bare, as before.
+        let mut editor = Editor::from_html(body);
+        editor.set_selection(Selection::new(Pos::new(0, 0), Pos::new(0, 3)));
+        assert_eq!(editor.selection_markup(), "see");
     }
 
     #[test]

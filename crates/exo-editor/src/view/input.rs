@@ -9,6 +9,7 @@ use crate::{
     html,
     image::{ImageSource, Look},
     model::{Piece, Pos, Selection},
+    rewrite,
 };
 
 /// How a drag extends the selection, by the click that started it.
@@ -350,7 +351,7 @@ impl Editor {
         if self.selection.is_collapsed() {
             return;
         }
-        let markup = self.selection_markup();
+        let markup = self.copied_markup();
         let text = self.selected_text();
         self.clipboard().write(&markup, &text);
         if cut {
@@ -360,12 +361,31 @@ impl Editor {
 
     /// The selection as a copy writes it in HTML, with bare list items in their lists. Text
     /// selected inside one plain line is written without the line's element.
+    pub(crate) fn copied_markup(&self) -> String {
+        self.markup(false)
+    }
+
+    /// The selection's markup, for [`crate::rewrite::prepare`] to read and
+    /// [`Self::replace_with_html`] to put back. It is what a copy writes, but for text selected
+    /// inside one line whose own element says it is the signature or quoted mail
+    /// (`<div class="gmail_signature">`): that line keeps its element, so that what reads the
+    /// markup can tell. Bare text would pass for the draft's own.
     pub fn selection_markup(&self) -> String {
+        self.markup(true)
+    }
+
+    /// The selection in HTML. Text selected inside one line with nothing around it is written
+    /// without the line's element, unless `marked` and the element is one the signature or
+    /// quoted mail is known by.
+    fn markup(&self, marked: bool) -> String {
         let blocks = self
             .doc
             .fragment(self.selection.start(), self.selection.end());
         let mut out = String::new();
-        if blocks.len() == 1 && blocks[0].path.is_empty() {
+        // One line with nothing around it, and whether its element has to be seen.
+        let lone = matches!(blocks.as_slice(), [only] if only.path.is_empty());
+        let telling = marked && rewrite::is_marked(&blocks[0].element);
+        if lone && !telling {
             html::write_runs(blocks[0].runs(), false, &mut out);
         } else {
             html::write_blocks(&blocks, &mut out);
