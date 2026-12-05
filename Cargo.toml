@@ -18,6 +18,7 @@ perf = { level = "deny", priority = -1 }
 [workspace.dependencies]
 gmail = { path = "crates/gmail" }
 exo-ui = { path = "crates/exo-ui" }
+exo-ai = { path = "crates/exo-ai" }
 outlook = { path = "crates/outlook" }
 exo-mail = { path = "crates/exo-mail" }
 exo-auth = { path = "crates/exo-auth" }

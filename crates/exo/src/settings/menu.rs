@@ -12,6 +12,7 @@
 //! | | Connectors, MCP | hidden: needs a server |
 //! | | Reminders | **built** |
 //! | | Split Inbox, Split Inbox Library | **built** |
+//! | | AI | **Exo's own**: the AI tools on this Mac (`exo_ai`), shown when the app has AI settings |
 //! | `Exo for Sales` | HubSpot, Pipedrive, Salesforce, Recent Opens | hidden: needs a server |
 //! | `Learn Exo` | Shortcuts, Quick Tips | **built** |
 //! | | Guides, Attend Live Webinar | hidden: no guides or webinars |
@@ -104,14 +105,19 @@ const SIGN_OUT: &str = "Sign Out";
 const ADVANCED: &str = "Advanced";
 const OPEN_AT_LOGIN: &str = "Open at Login";
 const WARN_BEFORE_QUITTING: &str = "Warn Before Quitting";
-/// Exo's own rows in the `Advanced` section, as each slider's state, or `None` to leave the row
-/// out.
+/// Exo's own `AI` row, the last of the `General` section.
+const GENERAL: &str = "General";
+const AI: &str = "AI";
+/// Exo's own rows: the toggles in the `Advanced` section, as each slider's state, or `None` to
+/// leave the row out, and whether `General` has its `AI` row.
 #[derive(Debug, Clone, Copy)]
 pub struct ExoRows {
     /// `Open at Login`, shown where Exo can be a login item.
     pub open_at_login: Option<bool>,
     /// `Warn Before Quitting`.
     pub warn_before_quitting: Option<bool>,
+    /// `AI`, shown when the app has AI settings.
+    pub ai: bool,
 }
 
 /// Where the menu is scrolled to.
@@ -146,7 +152,7 @@ type Row = (&'static str, Action, Option<bool>);
 /// The sections Exo shows, in order (see the module docs).
 const SECTIONS: &[Section] = &[
     Section {
-        header: "General",
+        header: GENERAL,
         rows: &[
             (
                 "Autocomplete",
@@ -303,6 +309,11 @@ pub fn show(
             )
         })
         .collect();
+    if exos.ai
+        && let Some((_, rows)) = sections.iter_mut().find(|section| section.0 == GENERAL)
+    {
+        rows.push((AI, Action::Open(Dialog::Ai), None));
+    }
     let toggle = |title, setting, on| {
         (
             title,
@@ -502,6 +513,11 @@ mod tests {
     use super::*;
 
     fn click_for(at: egui::Pos2, warn: Option<bool>, outlook: bool) -> Option<Action> {
+        click_in(at, warn, outlook, false)
+    }
+
+    /// [`click_for`], with the `AI` row or (`ai` false) without.
+    fn click_in(at: egui::Pos2, warn: Option<bool>, outlook: bool, ai: bool) -> Option<Action> {
         let ctx = egui::Context::default();
         exo_ui::install(&ctx).expect("the system fonts load");
         let pane = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1300.0));
@@ -529,6 +545,7 @@ mod tests {
                     ExoRows {
                         open_at_login: Some(false),
                         warn_before_quitting: warn,
+                        ai,
                     },
                     outlook,
                 ) {
@@ -588,6 +605,29 @@ mod tests {
             click(pos2(32.0 + 5.0, 544.0)),
             Some(Action::Open(Dialog::Notifications))
         );
+    }
+
+    #[test]
+    fn the_ai_row_is_in_general_and_gone_without_ai() {
+        // `General`'s rows run from 116, 24px apart, so a sixth is at 236.
+        let ai = pos2(32.0 + 5.0, 244.0);
+        assert_eq!(
+            click_in(ai, None, false, true),
+            Some(Action::Open(Dialog::Ai)),
+            "AI, after Split Inbox Library"
+        );
+        assert_eq!(
+            click_in(pos2(32.0 + 5.0, 220.0), None, false, true),
+            Some(Action::SplitLibrary { role: None })
+        );
+        assert_eq!(
+            click_in(pos2(32.0 + 5.0, 304.0), None, false, true),
+            Some(Action::Shortcuts),
+            "Learn Exo moved down a row"
+        );
+        // Without AI the row is gone, and what was under it is where it was.
+        assert_eq!(click(ai), None);
+        assert_eq!(click(pos2(32.0 + 5.0, 280.0)), Some(Action::Shortcuts));
     }
 
     #[test]

@@ -2253,6 +2253,7 @@ dependencies = [
  "egui",
  "egui_kittest",
  "env_logger",
+ "exo-ai",
  "exo-auth",
  "exo-commands",
  "exo-editor",
@@ -2312,6 +2313,23 @@ dependencies = [
  "url",
  "winit",
  "x509-parser",
+]
+
+[[package]]
+name = "exo-ai"
+version = "0.2.2"
+dependencies = [
+ "libc",
+ "log",
+ "mock-servers",
+ "reqwest",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
 ]
 
 [[package]]

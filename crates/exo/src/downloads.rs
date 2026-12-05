@@ -165,6 +165,38 @@ pub fn pick(current: Option<&Path>) -> Option<PathBuf> {
     panel.URLs().iter().find_map(|url| url.to_file_path())
 }
 
+/// The file the user picks in a file chooser, or `None` when they cancel. It's the chooser for
+/// pointing at a program by hand, which shows files only and has the button `Choose`. It shows
+/// hidden files, because tools are often installed in folders whose names start with a dot. Runs
+/// the panel modally.
+#[cfg(target_os = "macos")]
+pub fn pick_file() -> Option<PathBuf> {
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::NSString;
+
+    let Some(main_thread) = objc2::MainThreadMarker::new() else {
+        log::warn!("the file chooser opens on the main thread only");
+        return None;
+    };
+    let panel = NSOpenPanel::openPanel(main_thread);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setShowsHiddenFiles(true);
+    panel.setPrompt(Some(&NSString::from_str("Choose")));
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+    panel.URLs().iter().find_map(|url| url.to_file_path())
+}
+
+/// No file chooser off macOS yet.
+#[cfg(not(target_os = "macos"))]
+pub fn pick_file() -> Option<PathBuf> {
+    log::warn!("no file chooser on this platform");
+    None
+}
+
 /// No folder chooser off macOS yet.
 #[cfg(not(target_os = "macos"))]
 pub fn pick(_current: Option<&Path>) -> Option<PathBuf> {

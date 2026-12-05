@@ -2,6 +2,7 @@
 //! Google's paths and wire format from one origin, backed by in-memory state seeded from a
 //! deterministic fixture mailbox. The same origin serves that mailbox as Microsoft Graph v1.0
 //! (`/v1.0/`) with the Microsoft identity platform's sign-in (`/{tenant}/oauth2/v2.0/`).
+//! Under `/ai/` it also stands in for the two AI services Exo can ask with an API key.
 //!
 //! ```no_run
 //! # async fn demo() -> std::io::Result<()> {
@@ -14,6 +15,7 @@
 //! ```
 
 mod admin;
+mod ai;
 mod calendar;
 mod error;
 mod fixtures;
@@ -36,7 +38,7 @@ pub use world::{Config, parse_time};
 
 /// The mock as an axum router, for embedding in another server.
 pub fn router(config: &Config) -> axum::Router {
-    http::router(Arc::new(world::App::new(config)))
+    http::router(Arc::new(world::App::new(config))).merge(ai::router())
 }
 
 /// Serves the mock on `listener` until the task is dropped or fails.

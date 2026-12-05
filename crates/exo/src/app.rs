@@ -99,6 +99,8 @@ pub struct App {
     frames: Frames,
     /// `Warn Before Quitting`, for the settings menu ([`App::set_quit_warning`]).
     quit_warning: Option<QuitWarning>,
+    /// The AI settings, for the settings menu ([`App::set_ai`]).
+    ai: Option<exo_ai::Ai>,
     /// The accounts' profile photos, for the switchers.
     pictures: ProfilePictures,
     /// The app's zoom ([`App::set_zoom`]).
@@ -163,6 +165,10 @@ impl Away {
 
 impl Drop for App {
     fn drop(&mut self) {
+        // First, and it doesn't wait: an AI tool still running is killed and none starts after.
+        if let Some(ai) = &self.ai {
+            ai.stop();
+        }
         // A recording under way is closed into a film that plays, before anything else can hold
         // the quit up.
         crate::recording::shut_down();
@@ -250,6 +256,7 @@ impl App {
             notifier: None,
             frames: Frames::default(),
             quit_warning: None,
+            ai: None,
             pictures: ProfilePictures::with_runtime(ctx, runtime),
             zoom: Zoom::default(),
             tabs: Tabs::default(),
@@ -284,6 +291,15 @@ impl App {
             mail.set_quit_warning(Some(warning.clone()));
         }
         self.quit_warning = Some(warning);
+    }
+
+    /// Shows `ai`, the one handle on the AI settings, in the settings menu (`AI`). Without it, the
+    /// menu has no such row.
+    pub fn set_ai(&mut self, ai: exo_ai::Ai) {
+        if let Screen::Mail(mail) = &mut self.screen {
+            mail.set_ai(Some(ai.clone()));
+        }
+        self.ai = Some(ai);
     }
 
     /// Checks for updates with `updates`, which backs ⌘K's `Check for Updates` and its alerts in
@@ -1078,6 +1094,7 @@ impl App {
             mail.account_mut().catch_up();
             mail.account().set_on_screen(true);
             mail.set_quit_warning(self.quit_warning.clone());
+            mail.set_ai(self.ai.clone());
             mail.set_updates(self.updates.clone());
             if let Some(day) = self.kept_week.take() {
                 mail.calendar_keep_week(day);
@@ -1760,6 +1777,7 @@ mod tests {
             notifier: None,
             frames: Frames::default(),
             quit_warning: None,
+            ai: None,
             pictures: ProfilePictures::new(&ctx),
             zoom: Zoom::default(),
             tabs: Tabs::default(),
