@@ -287,7 +287,11 @@ mod tests {
             default,
             "nor is one read from the file"
         );
-        assert_eq!(shared(&relaunched).display(), Some(3), "its display still counts");
+        assert_eq!(
+            shared(&relaunched).display(),
+            Some(3),
+            "its display still counts"
+        );
         std::fs::remove_dir_all(dir).expect("cleans up");
     }
 }

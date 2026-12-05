@@ -1844,7 +1844,8 @@ fn a_recording_whose_file_is_gone_says_so_and_offers_to_locate_it() {
     );
     // Back where it was, it shows again.
     std::fs::write(&path, b"").expect("the film is back");
-    app.harness.run_steps(1);
+    // Two frames: a widget's last frame is still read for one frame after it goes.
+    app.harness.run_steps(2);
     assert!(drawn(&app, RECORDING_REVEAL));
     assert!(!drawn(&app, RECORDING_LOCATE));
 }
