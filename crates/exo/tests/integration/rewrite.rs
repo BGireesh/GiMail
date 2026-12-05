@@ -713,12 +713,17 @@ fn a_popped_out_message_at_inbox_zero_gets_the_panel_in_the_right_pane() {
         app.mail().compose_popped_out(),
         "⇧C writes a new message popped out"
     );
+    assert!(app.mail().inbox().at_inbox_zero(), "zero: popped");
     app.type_text("priya@brightmoor.co");
+    assert!(app.mail().inbox().at_inbox_zero(), "zero: to");
     app.key(Key::Enter);
+    assert!(app.mail().inbox().at_inbox_zero(), "zero: enter");
     app.key(Key::Tab);
     app.type_text("Lunch plans");
+    assert!(app.mail().inbox().at_inbox_zero(), "zero: subject");
     app.key(Key::Tab);
     app.type_text(WRITTEN);
+    assert!(app.mail().inbox().at_inbox_zero(), "zero: body");
     app.press(Key::A, COMMAND);
     let before = body(&app);
     assert!(
@@ -749,10 +754,7 @@ fn a_popped_out_message_at_inbox_zero_gets_the_panel_in_the_right_pane() {
     let accept = panel(&app, "accept");
     app.click(accept);
     assert_eq!(app.mail().rewrite_state(), None);
-    assert!(
-        app.mail().compose_popped_out(),
-        "the message is still open"
-    );
+    assert!(app.mail().compose_popped_out(), "the message is still open");
     let after = body(&app);
     assert!(
         after.contains(BETTER_TEXT) && !after.contains(WRITTEN),
