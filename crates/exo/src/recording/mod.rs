@@ -6,6 +6,9 @@
 //! macOS is in [`macos`]. One app-wide recorder on the main thread ties them together. It's
 //! driven by AppKit (the menu bar item, the hot key, a timer) and never by egui's frames, since
 //! Exo's window is usually hidden while a meeting is recorded.
+//!
+//! [`telemetry`] is the file of notes kept beside each movie, for finding out later what went
+//! wrong with one. Recording doesn't depend on it.
 
 pub(crate) mod library;
 #[cfg(target_os = "macos")]
@@ -14,6 +17,7 @@ pub(crate) mod naming;
 pub(crate) mod pick;
 pub(crate) mod settings;
 pub(crate) mod sources;
+pub(crate) mod telemetry;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
