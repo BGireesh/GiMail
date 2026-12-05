@@ -1356,17 +1356,9 @@ mod tests {
             events: Vec<egui::Event>,
             time: Option<f64>,
         ) -> (Option<Event>, Vec<egui::epaint::ClippedShape>) {
-            let modifiers = events
-                .iter()
-                .find_map(|event| match event {
-                    egui::Event::Key { modifiers, .. } => Some(*modifiers),
-                    _ => None,
-                })
-                .unwrap_or_default();
             let input = egui::RawInput {
                 screen_rect: Some(self.area),
                 events,
-                modifiers,
                 time,
                 ..Default::default()
             };
