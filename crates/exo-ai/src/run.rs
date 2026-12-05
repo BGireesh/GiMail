@@ -3,11 +3,17 @@
 //! A tool is shut in: it runs in a new empty folder, gets three environment variables and none of
 //! Exo's own, and is in its own process group, so it and anything it started can be killed
 //! together. Nothing here knows which tool it runs; [`crate::tools`] builds the commands.
+//!
+//! Every group that is running is also on one list for the whole process, so [`kill_all`] can
+//! stop them when the app quits without its futures being dropped.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -27,6 +33,35 @@ pub const GRACE: Duration = Duration::from_secs(2);
 
 /// How much is read from a pipe at a time.
 const CHUNK: usize = 16 * 1024;
+
+/// The process group of every program running now, with the folder it runs in. A group is put
+/// here as its program starts and taken off as its [`Group`] kills it.
+static LIVE: Mutex<BTreeMap<libc::pid_t, PathBuf>> = Mutex::new(BTreeMap::new());
+
+/// What [`run`] gives [`run_unless`]: nothing is ever being stopped.
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+fn live() -> MutexGuard<'static, BTreeMap<libc::pid_t, PathBuf>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Kills every program [`run`] has running in this process, from any `Ai` and any thread, and
+/// removes the folders they ran in as far as that can be done. It returns once the signals are
+/// sent. Calling it twice, or with nothing running, does nothing more.
+///
+/// This is for quitting: the app's futures aren't dropped then, so nothing else would kill the
+/// tools. A [`run`] whose program is killed here ends as it does when a signal ends its program.
+pub fn kill_all() {
+    // The list stays locked, so no program starts and no group's number is given up meanwhile.
+    let mut live = live();
+    for (leader, dir) in std::mem::take(&mut *live) {
+        // SAFETY: `killpg` only sends a signal. `leader` leads a group this process started and
+        // hasn't finished with, so the signal can't reach Exo or a stranger.
+        unsafe { libc::killpg(leader, libc::SIGKILL) };
+        // Only this user could write there, and a run that still wants it is being stopped.
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 
 /// The whole environment a program is started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +138,9 @@ pub enum RunError {
     /// The program started, and how it ended couldn't be learned.
     #[error("the program couldn't be waited for: {0}")]
     Wait(#[source] std::io::Error),
+    /// The program wasn't started, because the caller is stopping for good ([`run_unless`]).
+    #[error("the program wasn't started, because everything is being stopped")]
+    Stopped,
 }
 
 /// Runs `program` in a new empty folder only this user can open, with only `env`'s three
@@ -114,6 +152,21 @@ pub enum RunError {
 /// group of its own can keep the output open, and that must not turn a finished answer into a
 /// timeout.
 pub async fn run(program: Program, env: &Env, limit: Duration) -> Result<Output, RunError> {
+    run_unless(program, env, limit, &NEVER).await
+}
+
+/// [`run`], unless `stopped` is set by the time the program would start: then nothing is started
+/// and the run is [`RunError::Stopped`].
+///
+/// The flag is read with the list of running programs locked, as [`kill_all`] locks it. So a
+/// caller that sets the flag and then calls [`kill_all`] leaves nothing running: a program either
+/// started before and was killed, or isn't started.
+pub async fn run_unless(
+    program: Program,
+    env: &Env,
+    limit: Duration,
+    stopped: &AtomicBool,
+) -> Result<Output, RunError> {
     let dir = tempfile::Builder::new()
         .prefix("exo-ai-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -137,8 +190,7 @@ pub async fn run(program: Program, env: &Env, limit: Duration) -> Result<Output,
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    let mut child = command.spawn().map_err(RunError::Start)?;
-    let mut group = Group::of(&child);
+    let (mut child, mut group) = Group::start(&mut command, dir.path(), stopped)?;
 
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -272,20 +324,41 @@ fn keep_end(kept: &mut Vec<u8>) {
 
 /// A running program's process group. Dropping it kills every process in the group, which covers
 /// a timeout, too much output and a dropped [`run`]. A process that left the group, by starting a
-/// session of its own, is out of its reach.
+/// session of its own, is out of its reach. While it lives, the group is on the list [`kill_all`]
+/// kills.
 struct Group(Option<libc::pid_t>);
 
 impl Group {
-    /// The group `child` leads: [`run`] starts every program as the leader of a new one.
-    fn of(child: &Child) -> Group {
+    /// Starts `command`, which [`run`] has made the leader of a new group, unless `stopped` is
+    /// set, and lists its group with `dir`, the folder it runs in.
+    fn start(
+        command: &mut Command,
+        dir: &Path,
+        stopped: &AtomicBool,
+    ) -> Result<(Child, Group), RunError> {
+        // Locked from the flag's reading to the listing, so `kill_all` sees the program or the
+        // program sees the flag.
+        let mut live = live();
+        if stopped.load(Ordering::SeqCst) {
+            return Err(RunError::Stopped);
+        }
+        let child = command.spawn().map_err(RunError::Start)?;
         let leader = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
         // 0 and 1 would mean Exo's own group and every process.
-        Group(leader.filter(|leader| *leader > 1))
+        let leader = leader.filter(|leader| *leader > 1);
+        if let Some(leader) = leader {
+            live.insert(leader, dir.to_path_buf());
+        }
+        Ok((child, Group(leader)))
     }
 
-    /// Kills the group, once.
+    /// Kills the group, once, unless [`kill_all`] already has.
     fn kill(&mut self) {
-        if let Some(leader) = self.0.take() {
+        let Some(leader) = self.0.take() else {
+            return;
+        };
+        let mut live = live();
+        if live.remove(&leader).is_some() {
             // SAFETY: `killpg` only sends a signal. `leader` is a child this process started as
             // the leader of its own group, so the signal can't reach Exo.
             unsafe { libc::killpg(leader, libc::SIGKILL) };

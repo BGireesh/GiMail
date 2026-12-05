@@ -17,7 +17,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::api::{self, Endpoints};
 use crate::find::{find, is_tool, tool_path};
 use crate::key::{KeyError, KeyStore, checked, ending};
-use crate::run::{Env, RunError, run};
+use crate::run::{self, Env, RunError, run_unless};
 use crate::tools::{NO_ANSWER, SignIn, ask_program, read_answer, read_status, status_program};
 use crate::{AiError, Choice, MAX_TEXT, Provider, Request, Saved, Tool};
 
@@ -57,8 +57,13 @@ pub struct Config {
     pub runtime: tokio::runtime::Handle,
     /// How long a sign-in check may take. The app uses [`crate::tools::STATUS_LIMIT`].
     pub status_limit: Duration,
-    /// How long a request may take. The app uses [`crate::tools::ASK_LIMIT`].
+    /// How long a request may take, from when it is asked: its wait for one of the two places,
+    /// the Keychain read and the tool or service. The app uses [`crate::tools::ASK_LIMIT`].
     pub ask_limit: Duration,
+    /// Called each time [`Ai::version`] goes up, from whichever thread changed something and
+    /// with nothing locked. The app wakes its window here, since the tools answer in the
+    /// background.
+    pub changed: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// Leaves the key store out.
@@ -84,7 +89,8 @@ pub enum State {
     NotSignedIn,
     /// The tool isn't in the search folders or where the user pointed.
     NotFound,
-    /// The tool is there and its sign-in hasn't been checked, or is being checked.
+    /// The tool is there and its sign-in has never been checked. A row that has been checked
+    /// keeps what it said while it is checked again.
     Unchecked,
     /// The check crashed, took too long, or said nothing Exo could read.
     CouldNotCheck,
@@ -117,6 +123,10 @@ pub struct Row {
     pub state: State,
     /// Where the tool was found. `None` for a tool that wasn't, and for a key.
     pub path: Option<PathBuf>,
+    /// Whether the user pointed at this tool's program by hand ([`Ai::set_path`]), which
+    /// [`Ai::clear_path`] undoes. It stays so when that program has gone and `path` is one the
+    /// search found.
+    pub by_hand: bool,
     /// Whether this row is the default.
     pub chosen: bool,
 }
@@ -148,11 +158,16 @@ struct Inner {
     config: Config,
     client: reqwest::Client,
     shared: Mutex<Shared>,
-    /// Counts the times the switch was turned off. Every request and sign-in check listens.
+    /// Counts the times the switch was turned off, and [`Ai::stop`]. Every request and sign-in
+    /// check listens.
     off: watch::Sender<u64>,
+    /// The number of the newest look. An older look listens, and ends when it isn't the newest.
+    newest: watch::Sender<u64>,
     permits: Semaphore,
     version: AtomicU64,
     save_failed: AtomicBool,
+    /// Set for good by [`Ai::stop`].
+    stopped: AtomicBool,
 }
 
 /// What every clone sees. Never held over an `await`.
@@ -164,10 +179,23 @@ struct Shared {
     /// Goes up when a key is saved or removed here, so an older read of the store is dropped.
     key_edits: u64,
     tested: Tested,
+    /// Goes up when a test starts and when `tested` is reset, so a test that ends after a reset
+    /// doesn't show.
+    test_run: u64,
     /// The number of the newest look. An older look's findings are dropped.
     look: u64,
+    /// Whether the newest look is still running.
+    looking: bool,
     /// Set by turning on: the look that finishes next picks a default if there is none.
     pick_first: bool,
+}
+
+impl Shared {
+    /// Forgets how the last test went. One still running ends unseen.
+    fn forget_test(&mut self) {
+        self.tested = Tested::Never;
+        self.test_run += 1;
+    }
 }
 
 /// What is known about one tool.
@@ -219,6 +247,7 @@ impl Ai {
             })
             .collect();
         let (off, _) = watch::channel(0);
+        let (newest, _) = watch::channel(0);
         Ai(Arc::new(Inner {
             config,
             client: api::client(),
@@ -228,13 +257,17 @@ impl Ai {
                 keys: BTreeMap::new(),
                 key_edits: 0,
                 tested: Tested::Never,
+                test_run: 0,
                 look: 0,
+                looking: false,
                 pick_first: false,
             }),
             off,
+            newest,
             permits: Semaphore::new(AT_ONCE),
             version: AtomicU64::new(0),
             save_failed: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         }))
     }
 
@@ -245,7 +278,7 @@ impl Ai {
 
     /// Turns the switch on or off. Off stops every request and sign-in check in progress. On
     /// looks for the tools, and when that is done picks the first signed-in row as the default
-    /// if there is no default.
+    /// if there is no default. Either way, how the last test went is forgotten.
     pub fn set_on(&self, on: bool) {
         {
             let mut shared = self.shared();
@@ -253,12 +286,9 @@ impl Ai {
                 return;
             }
             shared.saved.on = on;
+            shared.forget_test();
             if !on {
-                shared.look += 1;
-                shared.pick_first = false;
-                self.0
-                    .off
-                    .send_modify(|times| *times = times.wrapping_add(1));
+                self.cancel(&mut shared);
             }
             self.save(&shared);
         }
@@ -268,12 +298,46 @@ impl Ai {
         }
     }
 
+    /// Stops this handle and every clone of it for good, for when the app quits: every request
+    /// and sign-in check in progress is cancelled as turning the switch off cancels it, every
+    /// later [`Ai::ask`] is [`AiError::Off`], and [`Ai::test`] and [`Ai::look_again`] do
+    /// nothing. The switch itself is left as it is, in memory and in `ai.json`.
+    ///
+    /// Then every tool still running is killed with [`run::kill_all`], before this returns. That
+    /// doesn't wait for a future to be dropped, which quitting never does. It kills the tools of
+    /// every `Ai` in the process, and the app has one. Calling this again does the same and
+    /// harms nothing.
+    pub fn stop(&self) {
+        self.0.stopped.store(true, Ordering::SeqCst);
+        {
+            let mut shared = self.shared();
+            self.cancel(&mut shared);
+        }
+        run::kill_all();
+    }
+
+    /// Whether [`Ai::stop`] was called.
+    fn is_stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Ends every request and look in progress. Called with the lock held.
+    fn cancel(&self, shared: &mut Shared) {
+        shared.look += 1;
+        shared.looking = false;
+        shared.pick_first = false;
+        self.0
+            .off
+            .send_modify(|times| *times = times.wrapping_add(1));
+    }
+
     /// The tool or key every request goes to.
     pub fn default(&self) -> Option<Choice> {
         self.shared().saved.default
     }
 
-    /// Makes `choice` the default. Ignored unless its row can be picked.
+    /// Makes `choice` the default. Ignored unless its row can be picked. How the last test went
+    /// is forgotten: it was another row's.
     pub fn set_default(&self, choice: Choice) {
         {
             let mut shared = self.shared();
@@ -284,6 +348,7 @@ impl Ai {
                 return;
             }
             shared.saved.default = Some(choice);
+            shared.forget_test();
             self.save(&shared);
         }
         self.bump();
@@ -296,9 +361,15 @@ impl Ai {
     }
 
     /// Looks for the tools again and checks their sign-in and the saved keys, in the background.
-    /// Does nothing while the switch is off.
+    /// A look still running is ended, with the programs it started. Does nothing while the
+    /// switch is off.
     pub fn look_again(&self) {
         self.look(false);
+    }
+
+    /// Whether a look is running: the tools' sign-in or the saved keys are being checked.
+    pub fn is_looking(&self) -> bool {
+        self.shared().looking
     }
 
     /// Points `tool` at a program the user chose by hand.
@@ -323,6 +394,22 @@ impl Ai {
         Ok(())
     }
 
+    /// Forgets the program the user pointed `tool` at by hand, so the tool is the one the search
+    /// finds, and looks again. Does nothing for a tool with no such path.
+    pub fn clear_path(&self, tool: Tool) {
+        let found = find(tool, None, &self.0.config.folders);
+        {
+            let mut shared = self.shared();
+            if shared.saved.paths.remove(&tool).is_none() {
+                return;
+            }
+            shared.tools.insert(tool, Seen::at(found));
+            self.save(&shared);
+        }
+        self.bump();
+        self.look_again();
+    }
+
     /// Saves what was typed as `provider`'s key, replacing any earlier one. This writes the
     /// Keychain on the caller's thread, and may block as signing in does. The default is left as
     /// it is.
@@ -341,27 +428,34 @@ impl Ai {
         Ok(())
     }
 
-    /// Removes `provider`'s key, on the caller's thread. If it was the default, nothing is
-    /// chosen afterwards. A key the Keychain wouldn't remove stays as it was.
-    pub fn remove_key(&self, provider: Provider) {
-        if let Err(error) = self.0.config.keys.delete(provider) {
-            log::warn!("the {} key wasn't removed: {error}", provider.name());
-            return;
-        }
+    /// Removes `provider`'s key, on the caller's thread, which may block as signing in does. If
+    /// it was the default, nothing is chosen afterwards and how the last test went is forgotten.
+    ///
+    /// # Errors
+    /// [`KeyError::Store`] when the Keychain wouldn't remove it. The key then stays as it was,
+    /// and so do its row and the default.
+    pub fn remove_key(&self, provider: Provider) -> Result<(), KeyError> {
+        self.0.config.keys.delete(provider)?;
         {
             let mut shared = self.shared();
             shared.keys.remove(&provider);
             shared.key_edits += 1;
             if shared.saved.default == Some(Choice::Key(provider)) {
                 shared.saved.default = None;
+                shared.forget_test();
                 self.save(&shared);
             }
         }
         self.bump();
+        Ok(())
     }
 
     /// Asks the default and returns its whole answer. Text that is empty or all white space is
     /// answered with an empty answer, and nothing is asked.
+    ///
+    /// Two requests run at a time and one more waits. The default is read when the request
+    /// starts, not when it is asked, so one that waited goes to what is the default by then. The
+    /// time a request gets ([`Config::ask_limit`]) counts from when it is asked.
     ///
     /// Dropping the future cancels the request and kills the tool. So does turning the switch
     /// off, and the future then returns [`AiError::Off`].
@@ -376,13 +470,18 @@ impl Ai {
     /// Asks the default to reply with one word, in the background, for [`Ai::tested`] to show.
     /// Does nothing while a test is running.
     pub fn test(&self) {
-        {
+        if self.is_stopped() {
+            return;
+        }
+        let test_run = {
             let mut shared = self.shared();
             if shared.tested == Tested::Running {
                 return;
             }
             shared.tested = Tested::Running;
-        }
+            shared.test_run += 1;
+            shared.test_run
+        };
         self.bump();
         let ai = self.clone();
         self.0.config.runtime.spawn(async move {
@@ -398,8 +497,18 @@ impl Ai {
                 },
                 Err(error) => Tested::Failed(error),
             };
-            ai.shared().tested = tested;
-            ai.bump();
+            // A test the switch or a new default has made stale ends unseen.
+            let shown = {
+                let mut shared = ai.shared();
+                let newest = shared.test_run == test_run;
+                if newest {
+                    shared.tested = tested;
+                }
+                newest
+            };
+            if shown {
+                ai.bump();
+            }
         });
     }
 
@@ -417,8 +526,13 @@ impl Ai {
         self.0.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Counts a change and tells the app of it. Never called with the lock held.
     fn bump(&self) {
         self.0.version.fetch_add(1, Ordering::Relaxed);
+        // Once stopped, the app is quitting and has no window to wake.
+        if !self.is_stopped() {
+            (self.0.config.changed)();
+        }
     }
 
     /// Writes `ai.json`. Called with the lock held, so the save that ends last is the newest.
@@ -454,30 +568,44 @@ impl Ai {
     }
 
     /// Starts a look in the background, if the switch is on. `pick` asks it to pick a default.
+    /// A row keeps what it says until the look has its answer, so a row that isn't signed in
+    /// can't be picked meanwhile.
     fn look(&self, pick: bool) {
+        if self.is_stopped() {
+            return;
+        }
         let look = {
             let mut shared = self.shared();
             if !shared.saved.on {
                 return;
             }
             shared.look += 1;
+            shared.looking = true;
             shared.pick_first |= pick;
-            for seen in shared.tools.values_mut() {
-                if seen.path.is_some() {
-                    seen.state = State::Unchecked;
-                }
-            }
+            // Sent with the lock held, so the numbers go out in order. An older look ends here.
+            self.0.newest.send_replace(shared.look);
             shared.look
         };
         self.bump();
         self.0.config.runtime.spawn(self.clone().looking(look));
     }
 
-    /// Look number `look`: finds each tool, asks each one found whether it is signed in, and
-    /// reads which keys are saved. Turning the switch off stops it and kills the checks.
+    /// Look number `look`, from start to end, whichever way it ends.
     async fn looking(self, look: u64) {
+        self.looked(look).await;
+        let ended = self.during(look, |shared| shared.looking = false);
+        if ended.is_some() {
+            self.bump();
+        }
+    }
+
+    /// Look number `look`: finds each tool, asks each one found whether it is signed in, and
+    /// reads which keys are saved. Turning the switch off, or a newer look, stops it and kills
+    /// the checks.
+    async fn looked(&self, look: u64) {
         // Listening comes before the switch is read, so turning off can't slip between the two.
         let mut off = self.0.off.subscribe();
+        let mut newest = self.0.newest.subscribe();
         let Some(by_hand) = self.during(look, |shared| shared.saved.paths.clone()) else {
             return;
         };
@@ -487,7 +615,11 @@ impl Ai {
         });
         let placed = self.during(look, |shared| {
             for (tool, path) in &found {
-                shared.tools.insert(*tool, Seen::at(path.clone()));
+                // A tool that is where it was keeps what it said until its check ends.
+                let moved = shared.tools.get(tool).is_none_or(|seen| seen.path != *path);
+                if moved {
+                    shared.tools.insert(*tool, Seen::at(path.clone()));
+                }
             }
         });
         if placed.is_none() {
@@ -503,9 +635,11 @@ impl Ai {
                 self.check(look, codex),
             );
         };
+        // Leaving here drops the checks, and a dropped check kills its program.
         tokio::select! {
             biased;
             _ = off.changed() => return,
+            () = newer_than(&mut newest, look) => return,
             () = checks => {}
         }
 
@@ -520,6 +654,7 @@ impl Ai {
                 return false;
             };
             shared.saved.default = Some(first.choice);
+            shared.forget_test();
             self.save(shared);
             true
         });
@@ -534,7 +669,8 @@ impl Ai {
             return;
         };
         let program = status_program(*tool, path);
-        let state = match run(program, &self.env(path), self.0.config.status_limit).await {
+        let limit = self.0.config.status_limit;
+        let state = match run_unless(program, &self.env(path), limit, &self.0.stopped).await {
             Ok(output) => match read_status(*tool, &output) {
                 SignIn::SignedIn => State::SignedIn,
                 SignIn::NotSignedIn => State::NotSignedIn,
@@ -600,24 +736,20 @@ impl Ai {
     async fn asked(&self, request: Request) -> Result<(Choice, String), AiError> {
         // Listening comes before the switch is read, so turning off can't slip between the two.
         let mut off = self.0.off.subscribe();
-        let (choice, model) = {
-            let shared = self.shared();
-            if !shared.saved.on {
-                return Err(AiError::Off);
-            }
-            let choice = shared.saved.default.ok_or(AiError::NothingChosen)?;
-            (choice, shared.saved.models.get(&choice).cloned())
-        };
+        if self.is_stopped() || !self.is_on() {
+            return Err(AiError::Off);
+        }
         let text_chars = request.text.chars().count();
         if text_chars > MAX_TEXT {
             return Err(AiError::TooLong);
         }
         if request.text.trim().is_empty() {
+            let choice = self.default().ok_or(AiError::NothingChosen)?;
             return Ok((choice, String::new()));
         }
 
         let logged = Logged {
-            choice,
+            chosen: Mutex::new(None),
             started: Instant::now(),
             text_chars,
             done: false,
@@ -625,25 +757,70 @@ impl Ai {
         let outcome = tokio::select! {
             biased;
             _ = off.changed() => Err(AiError::Off),
-            answer = self.answer(choice, model.as_deref(), &request) => answer,
+            answer = self.answer(&request, &logged.chosen) => answer,
         };
+        let choice = logged.choice();
         logged.end(&outcome);
-        outcome.map(|answer| (choice, answer))
+        match (outcome, choice) {
+            (Ok(answer), Some(choice)) => Ok((choice, answer)),
+            // An answer always has the choice that gave it.
+            (Ok(_), None) => Err(AiError::NothingChosen),
+            (Err(error), _) => Err(error),
+        }
     }
 
-    /// Waits for one of the two places, then asks `choice` and nothing else.
+    /// Waits for one of the two places, reads the default, and asks it and nothing else, all
+    /// within the one time a request gets. `chosen` is told the default once it is read.
     async fn answer(
+        &self,
+        request: &Request,
+        chosen: &Mutex<Option<Choice>>,
+    ) -> Result<String, AiError> {
+        let deadline = tokio::time::Instant::now() + self.0.config.ask_limit;
+        let work = async {
+            let _permit = self
+                .0
+                .permits
+                .acquire()
+                .await
+                .map_err(|_| AiError::Cancelled)?;
+            // Read now and not when asked: a request that waited goes to today's default.
+            let (choice, model) = self.chosen_now()?;
+            *chosen.lock().unwrap_or_else(PoisonError::into_inner) = Some(choice);
+            self.ask_choice(choice, model.as_deref(), request, deadline)
+                .await
+        };
+        match tokio::time::timeout_at(deadline, work).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Still waiting for a place: it would have gone to what is the default now.
+                let known = *chosen.lock().unwrap_or_else(PoisonError::into_inner);
+                match known.or_else(|| self.default()) {
+                    Some(choice) => Err(AiError::TimedOut(choice)),
+                    None => Err(AiError::NothingChosen),
+                }
+            }
+        }
+    }
+
+    /// The default and the model saved for it, as they are now.
+    fn chosen_now(&self) -> Result<(Choice, Option<String>), AiError> {
+        let shared = self.shared();
+        if !shared.saved.on {
+            return Err(AiError::Off);
+        }
+        let choice = shared.saved.default.ok_or(AiError::NothingChosen)?;
+        Ok((choice, shared.saved.models.get(&choice).cloned()))
+    }
+
+    /// Asks `choice` and nothing else, until `deadline`.
+    async fn ask_choice(
         &self,
         choice: Choice,
         model: Option<&str>,
         request: &Request,
+        deadline: tokio::time::Instant,
     ) -> Result<String, AiError> {
-        let _permit = self
-            .0
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| AiError::Cancelled)?;
         match choice {
             Choice::Tool(tool) => {
                 // Found afresh: the tool may have gone since it was chosen.
@@ -651,9 +828,11 @@ impl Ai {
                 let path = find(tool, by_hand.as_deref(), &self.0.config.folders)
                     .ok_or(AiError::NotFound(choice))?;
                 let program = ask_program(tool, &path, request, model)?;
-                match run(program, &self.env(&path), self.0.config.ask_limit).await {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match run_unless(program, &self.env(&path), left, &self.0.stopped).await {
                     Ok(output) => read_answer(tool, &output),
                     Err(RunError::TimedOut) => Err(AiError::TimedOut(choice)),
+                    Err(RunError::Stopped) => Err(AiError::Off),
                     // It started. Whatever went wrong after that, it isn't that it wasn't found.
                     Err(RunError::TooMuch | RunError::Wait(_)) => {
                         Err(AiError::Failed(choice, NO_ANSWER.to_owned()))
@@ -678,18 +857,31 @@ impl Ai {
                         return Err(AiError::Failed(choice, KEY_UNREAD.to_owned()));
                     }
                 };
-                let asking = api::ask(
+                // The caller's limit covers this, with the Keychain read above.
+                api::ask(
                     &self.0.client,
                     &self.0.config.endpoints,
                     provider,
                     &key,
                     model,
                     request,
-                );
-                tokio::time::timeout(self.0.config.ask_limit, asking)
-                    .await
-                    .unwrap_or(Err(AiError::TimedOut(choice)))
+                )
+                .await
             }
+        }
+    }
+}
+
+/// Ends once a look newer than `look` has started.
+async fn newer_than(newest: &mut watch::Receiver<u64>, look: u64) {
+    loop {
+        let seen = *newest.borrow_and_update();
+        if seen > look {
+            return;
+        }
+        if newest.changed().await.is_err() {
+            // The handle is gone, and its looks with it.
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -706,6 +898,7 @@ fn rows_of(shared: &Shared) -> Vec<Row> {
                 choice,
                 state: seen.map_or(State::NotFound, |seen| seen.state.clone()),
                 path: seen.and_then(|seen| seen.path.clone()),
+                by_hand: shared.saved.paths.contains_key(&tool),
                 chosen: chosen(choice),
             }
         })
@@ -715,6 +908,7 @@ fn rows_of(shared: &Shared) -> Vec<Row> {
             choice: Choice::Key(Provider::Anthropic),
             state: State::NoKey,
             path: None,
+            by_hand: false,
             chosen: false,
         });
     }
@@ -727,6 +921,7 @@ fn rows_of(shared: &Shared) -> Vec<Row> {
                     ending: ending.clone(),
                 },
                 path: None,
+                by_hand: false,
                 chosen: chosen(choice),
             });
         }
@@ -750,12 +945,24 @@ pub fn log_line(
     took: Duration,
     text_chars: usize,
 ) -> String {
+    line(Some(choice), outcome, took, text_chars)
+}
+
+/// [`log_line`], also for a request that ended before it had a place and so before the default
+/// was read: that one is logged as `Unchosen`.
+fn line(
+    choice: Option<Choice>,
+    outcome: &Result<String, AiError>,
+    took: Duration,
+    text_chars: usize,
+) -> String {
+    let asked = choice.map_or_else(|| "Unchosen".to_owned(), |choice| format!("{choice:?}"));
     let (ended, answer_chars) = match outcome {
         Ok(answer) => ("ok", answer.chars().count()),
         Err(error) => (variant(error), 0),
     };
     format!(
-        "ai: {choice:?} {ended} in {} ms, {text_chars} in, {answer_chars} out",
+        "ai: {asked} {ended} in {} ms, {text_chars} in, {answer_chars} out",
         took.as_millis()
     )
 }
@@ -776,7 +983,8 @@ fn variant(error: &AiError) -> &'static str {
 
 /// Logs a request's one line when it ends, or as `Cancelled` when its future is dropped first.
 struct Logged {
-    choice: Choice,
+    /// What was asked, once the request has its place and has read the default.
+    chosen: Mutex<Option<Choice>>,
     started: Instant,
     text_chars: usize,
     done: bool,
@@ -788,9 +996,13 @@ impl Logged {
         self.log(outcome);
     }
 
+    fn choice(&self) -> Option<Choice> {
+        *self.chosen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn log(&self, outcome: &Result<String, AiError>) {
-        let line = log_line(
-            self.choice,
+        let line = line(
+            self.choice(),
             outcome,
             self.started.elapsed(),
             self.text_chars,
@@ -852,5 +1064,11 @@ mod tests {
                 format!("ai: Tool(Claude) {name} in 7 ms, 9 in, 0 out")
             );
         }
+    }
+
+    #[test]
+    fn a_request_that_ended_before_it_had_a_place_is_logged_without_a_tool() {
+        let ended = line(None, &Err(AiError::Off), Duration::from_millis(7), 9);
+        assert_eq!(ended, "ai: Unchosen Off in 7 ms, 9 in, 0 out");
     }
 }

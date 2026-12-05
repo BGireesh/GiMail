@@ -38,6 +38,9 @@ const WHY_LENGTH: usize = 200;
 /// What Codex starts a line of standard error with to say why it failed.
 const CODEX_ERROR: &str = "ERROR: ";
 
+/// What `codex login status` prints, in lower case, when Codex isn't signed in.
+const CODEX_SIGNED_OUT: &str = "not logged in";
+
 /// The status a service answers a request that isn't signed in with.
 const NOT_SIGNED_IN_STATUS: u64 = 401;
 
@@ -206,12 +209,23 @@ pub fn read_status(tool: Tool, output: &Output) -> SignIn {
                 None => SignIn::Unknown,
             }
         }
+        // It exits 0 when signed in. Any other exit says so only with its words: a Codex that
+        // couldn't run at all, for want of its `node` say, also exits with something else.
         Tool::Codex => match output.code {
             Some(0) => SignIn::SignedIn,
-            Some(_) => SignIn::NotSignedIn,
-            None => SignIn::Unknown,
+            Some(_) if says_not_logged_in(output) => SignIn::NotSignedIn,
+            _ => SignIn::Unknown,
         },
     }
+}
+
+/// Whether what Codex printed about its sign-in, on either stream, says it has none.
+fn says_not_logged_in(output: &Output) -> bool {
+    [&output.stdout, &output.stderr].into_iter().any(|printed| {
+        String::from_utf8_lossy(printed)
+            .to_lowercase()
+            .contains(CODEX_SIGNED_OUT)
+    })
 }
 
 /// The one message for a tool with no separate system prompt: the instructions, then the text
@@ -1197,9 +1211,24 @@ mod tests {
         assert_eq!(claude(0, "{\"loggedIn\":\"yes\"}\n"), SignIn::Unknown);
         assert_eq!(claude(1, ""), SignIn::Unknown);
 
-        let codex = |code| read_status(Tool::Codex, &output(code, b"", b"whatever it says\n"));
-        assert_eq!(codex(0), SignIn::SignedIn);
-        assert_eq!(codex(1), SignIn::NotSignedIn);
+        let codex =
+            |code, said: &str| read_status(Tool::Codex, &output(code, b"", said.as_bytes()));
+        assert_eq!(codex(0, "whatever it says\n"), SignIn::SignedIn);
+        assert_eq!(codex(1, "Not logged in\n"), SignIn::NotSignedIn);
+        // On standard output too, and in any case.
+        let printed = read_status(Tool::Codex, &output(1, b"NOT LOGGED IN\n", b""));
+        assert_eq!(printed, SignIn::NotSignedIn);
+        // Exiting with something other than 0 isn't enough: it must say so.
+        assert_eq!(codex(1, "whatever it says\n"), SignIn::Unknown);
+        assert_eq!(codex(1, ""), SignIn::Unknown);
+        assert_eq!(
+            codex(127, "env: node: No such file or directory\n"),
+            SignIn::Unknown
+        );
+        assert_eq!(
+            codex(2, "error: unrecognized subcommand 'status'\n"),
+            SignIn::Unknown
+        );
         let killed = Output {
             code: None,
             ..output(0, b"", b"")

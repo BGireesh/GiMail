@@ -58,23 +58,48 @@ pub fn find(tool: Tool, by_hand: Option<&Path>, folders: &[PathBuf]) -> Option<P
         .find(|path| is_tool(path))
 }
 
-/// The `PATH` the program at `tool` is started with: the folder `tool` is in, the folder the file
-/// it leads to through symlinks is in, then `folders`, then `/usr/bin:/bin`.
+/// The most links followed from a tool to the file it leads to.
+const MAX_HOPS: usize = 16;
+
+/// The `PATH` the program at `tool` is started with: the folder `tool` is in, the folder of each
+/// file it leads to through symlinks, one link at a time, then `folders`, then `/usr/bin:/bin`.
 ///
 /// The tool's own folders come first because a tool installed by nvm, volta or asdf is a script
-/// run by a `node` that sits beside it, in a folder Exo doesn't search. Either is left out when
-/// it isn't absolute or has a `:` in its name, which a `PATH` can't hold.
+/// run by a `node` that sits beside it, in a folder Exo doesn't search, and the link in a search
+/// folder may reach it through another link. A folder is left out when it isn't absolute or has
+/// a `:` in its name, which a `PATH` can't hold.
 pub fn tool_path(tool: &Path, folders: &[PathBuf]) -> OsString {
-    let beside = tool.parent().map(Path::to_path_buf);
-    let beside_target = std::fs::canonicalize(tool)
-        .ok()
-        .and_then(|target| target.parent().map(Path::to_path_buf));
     let mut own: Vec<PathBuf> = Vec::new();
-    for folder in [beside, beside_target].into_iter().flatten() {
+    let mut add = |folder: PathBuf| {
         let fits = folder.is_absolute() && !folder.as_os_str().as_bytes().contains(&b':');
         if fits && !own.contains(&folder) {
             own.push(folder);
         }
+    };
+    if let Some(beside) = tool.parent() {
+        add(beside.to_path_buf());
+    }
+    // Each link on the way, in order. A folder a link names is added as the system resolves it.
+    let mut at = tool.to_path_buf();
+    for _ in 0..MAX_HOPS {
+        let Ok(target) = std::fs::read_link(&at) else {
+            break;
+        };
+        // A link's target is read from the folder the link is in.
+        at = match at.parent() {
+            Some(folder) => folder.join(&target),
+            None => target,
+        };
+        if let Some(folder) = at.parent() {
+            add(folder
+                .canonicalize()
+                .unwrap_or_else(|_| folder.to_path_buf()));
+        }
+    }
+    // Where it all leads, however many links that took.
+    let target = std::fs::canonicalize(tool).ok();
+    if let Some(folder) = target.as_deref().and_then(Path::parent) {
+        add(folder.to_path_buf());
     }
 
     let mut path = OsString::new();
@@ -309,6 +334,54 @@ mod tests {
         let path = tool_path(&direct, &[]);
         let path = path.to_str().unwrap();
         assert_eq!(path.matches("v22/bin").count(), 1, "{path}");
+    }
+
+    #[test]
+    fn a_tool_reached_through_two_links_has_every_folder_on_the_way() {
+        // The search folder links to a link in a second folder, which links to the script: the
+        // `node` that runs it may sit in either.
+        let root = tempfile::tempdir().unwrap();
+        let real = script(
+            &root.path().join("lib/node_modules/claude/bin"),
+            "cli",
+            0o755,
+        );
+        let shims = root.path().join("volta/shims");
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(&real, shims.join("claude")).unwrap();
+        // A link whose target is written from its own folder.
+        std::os::unix::fs::symlink("../volta/shims/claude", bin.join("claude")).unwrap();
+
+        let mut expected = OsString::new();
+        for folder in [
+            bin.clone(),
+            shims.canonicalize().unwrap(),
+            real.parent().unwrap().canonicalize().unwrap(),
+        ] {
+            expected.push(folder);
+            expected.push(":");
+        }
+        expected.push("/usr/bin:/bin");
+        assert_eq!(tool_path(&bin.join("claude"), &[]), expected);
+    }
+
+    #[test]
+    fn a_link_that_leads_to_itself_ends() {
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("claude");
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+
+        let mut expected = OsString::from(root.path());
+        // The link names its own folder, which the system resolves.
+        let resolved = root.path().canonicalize().unwrap();
+        if resolved != root.path() {
+            expected.push(":");
+            expected.push(resolved);
+        }
+        expected.push(":/usr/bin:/bin");
+        assert_eq!(tool_path(&link, &[]), expected);
     }
 
     #[test]

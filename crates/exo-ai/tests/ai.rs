@@ -5,7 +5,7 @@ mod fakes;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
@@ -55,17 +55,27 @@ fn body(word: &str, status: &str, ask: &str) -> String {
     format!("if [ \"$1\" = {word} ]; then\n{status}\nexit 0\nfi\n{ask}")
 }
 
-/// A key store that counts how often it is read.
+/// A key store that counts how often it is read, and can be made slow to read or unable to
+/// remove a key.
 #[derive(Default)]
 struct Keys {
     kept: MemoryKeys,
     reads: AtomicUsize,
+    /// While set, a read has what it found and doesn't return it yet, as a Keychain that is
+    /// asking the user does.
+    hold_reads: AtomicBool,
+    /// While set, no key can be removed.
+    refuse_delete: AtomicBool,
 }
 
 impl KeyStore for Keys {
     fn get(&self, provider: Provider) -> Result<Option<String>, KeyError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        self.kept.get(provider)
+        let read = self.kept.get(provider);
+        while self.hold_reads.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        read
     }
 
     fn set(&self, provider: Provider, key: &str) -> Result<(), KeyError> {
@@ -73,6 +83,9 @@ impl KeyStore for Keys {
     }
 
     fn delete(&self, provider: Provider) -> Result<(), KeyError> {
+        if self.refuse_delete.load(Ordering::Relaxed) {
+            return Err(KeyError::Store("the keychain is locked".into()));
+        }
         self.kept.delete(provider)
     }
 }
@@ -136,6 +149,7 @@ impl Mac {
             runtime: tokio::runtime::Handle::current(),
             status_limit: LONG,
             ask_limit: LONG,
+            changed: Arc::new(|| {}),
         }
     }
 
@@ -300,6 +314,7 @@ async fn turning_on_picks_the_first_signed_in_tool() {
             choice: CODEX,
             state: State::SignedIn,
             path: Some(codex),
+            by_hand: false,
             chosen: true,
         })
     );
@@ -667,10 +682,10 @@ async fn removing_the_default_s_key_leaves_nothing_chosen() {
     assert_eq!(ai.default(), Some(anthropic));
 
     // Another provider's key going leaves the default alone.
-    ai.remove_key(Provider::Openai);
+    ai.remove_key(Provider::Openai).unwrap();
     assert_eq!(ai.default(), Some(anthropic));
 
-    ai.remove_key(Provider::Anthropic);
+    ai.remove_key(Provider::Anthropic).unwrap();
     assert_eq!(ai.default(), None);
     assert_eq!(mac.keys.kept.get(Provider::Anthropic).unwrap(), None);
     assert_eq!(ai.rows()[2].state, State::NoKey);
@@ -718,6 +733,7 @@ async fn a_saved_key_shows_its_ending_and_can_be_chosen() {
                 ending: "cd34".to_owned()
             },
             path: None,
+            by_hand: false,
             chosen: false,
         }
     );
@@ -742,6 +758,7 @@ async fn a_key_in_the_store_shows_even_when_ai_json_was_never_written() {
             ending: ending.to_owned(),
         },
         path: None,
+        by_hand: false,
         chosen: false,
     };
 
@@ -974,6 +991,7 @@ async fn a_hand_chosen_path_must_be_a_program() {
             choice: CLAUDE,
             state: State::Unchecked,
             path: Some(nightly.clone()),
+            by_hand: true,
             chosen: false,
         })
     );
@@ -1095,8 +1113,8 @@ async fn a_status_that_hangs_shows_as_couldn_t_check() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_log_line_has_lengths_not_words() {
+#[test]
+fn the_log_line_has_lengths_not_words() {
     let answered = Ok("He and I go.".to_owned());
     assert_eq!(
         log_line(CLAUDE, &answered, Duration::from_millis(2345), 9),
@@ -1104,19 +1122,20 @@ async fn the_log_line_has_lengths_not_words() {
     );
     let failed = Err(AiError::Failed(
         Choice::Key(Provider::Openai),
-        "the service answered 500".to_owned(),
+        "the service answered 500 for dear maya".to_owned(),
     ));
-    assert_eq!(
-        log_line(
-            Choice::Key(Provider::Openai),
-            &failed,
-            Duration::from_millis(10),
-            9
-        ),
-        "ai: Key(Openai) Failed in 10 ms, 9 in, 0 out"
+    let line = log_line(
+        Choice::Key(Provider::Openai),
+        &failed,
+        Duration::from_millis(10),
+        9,
     );
+    assert_eq!(line, "ai: Key(Openai) Failed in 10 ms, 9 in, 0 out");
+    assert!(!line.contains("maya") && !line.contains("500"), "{line}");
+}
 
-    // What a real request logs: one line, with none of its words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_logs_one_line_with_none_of_its_words() {
     keep_the_log();
     let mac = Mac::new();
     mac.claude(SIGNED_IN, ANSWERS);
@@ -1143,7 +1162,12 @@ async fn the_log_line_has_lengths_not_words() {
         Err(AiError::Failed(CODEX, "quagga limit reached".to_owned()))
     );
 
-    let logged = logged();
+    // Only the requests' own lines: every test in this program logs to the same place, and
+    // what another test logs about something else is not this test's to judge.
+    let logged: Vec<String> = logged()
+        .into_iter()
+        .filter(|line| line.starts_with("INFO ai: "))
+        .collect();
     let lines = |ended: &str, lengths: &str| {
         let start = format!("INFO ai: {ended} in ");
         logged
@@ -1170,4 +1194,487 @@ async fn the_log_line_has_lengths_not_words() {
             "{word} was logged"
         );
     }
+}
+
+/// A fake Claude Code's sign-in check that is quick and signed out until `$HOME/slow` is there,
+/// and from then on writes its process number to `$HOME/pids` and never ends.
+const SLOW_ONCE_TOLD: &str = r#"if [ -e "$HOME/slow" ]; then
+echo $$ >> "$HOME/pids"
+exec sleep 300
+fi
+echo '{"loggedIn":false}'"#;
+
+/// The process numbers the fakes wrote to `file`, one a line, as far as whole lines go.
+fn pids(file: &Path) -> Vec<i32> {
+    let written = std::fs::read_to_string(file).unwrap_or_default();
+    let whole = written.rfind('\n').map_or("", |end| &written[..end]);
+    whole
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_waited_goes_to_the_default_of_when_it_starts() {
+    let mac = Mac::new();
+    mac.claude(SIGNED_IN, HOLDS);
+    mac.codex(":", &fakes::codex_answers());
+    mac.saved(&on_with(CLAUDE));
+    let ai = mac.load();
+    let log = mac.file("log");
+
+    let asking: Vec<_> = (0..3)
+        .map(|_| tokio::spawn(ai.ask(request("dear maya"))))
+        .collect();
+    // Both places are taken, so the third request is waiting and hasn't read the default.
+    fakes::wait_for("two tools to start", || (starts(&log) >= 2).then_some(())).await;
+    ai.set_default(CODEX);
+    assert_eq!(ai.default(), Some(CODEX));
+
+    std::fs::write(mac.file("go"), "").unwrap();
+    for asked in asking {
+        assert_eq!(soon(asked).await.unwrap().as_deref(), Ok("He and I go."));
+    }
+    assert_eq!(starts(&log), 2, "the third went to the old default");
+    let stdin = std::fs::read_to_string(mac.file("stdin")).expect("Codex was asked");
+    assert_eq!(fakes::framed(&stdin, "Fix the grammar.").1, "dear maya");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_requests_give_their_places_back() {
+    let mac = Mac::new();
+    mac.claude(SIGNED_IN, HOLDS);
+    mac.saved(&on_with(CLAUDE));
+    let ai = mac.load();
+    let log = mac.file("log");
+
+    // Two running and one waiting, all three cancelled.
+    let asking: Vec<_> = (0..3)
+        .map(|_| tokio::spawn(ai.ask(request("dear maya"))))
+        .collect();
+    fakes::wait_for("two tools to start", || (starts(&log) >= 2).then_some(())).await;
+    for asked in &asking {
+        asked.abort();
+    }
+    for asked in asking {
+        assert!(soon(asked).await.unwrap_err().is_cancelled());
+    }
+
+    // Both places are free again: two more run side by side.
+    let again: Vec<_> = (0..2)
+        .map(|_| tokio::spawn(ai.ask(request("dear maya"))))
+        .collect();
+    fakes::wait_for("two more tools to start", || {
+        (starts(&log) >= 4).then_some(())
+    })
+    .await;
+    std::fs::write(mac.file("go"), "").unwrap();
+    for asked in again {
+        assert_eq!(soon(asked).await.unwrap().as_deref(), Ok("He and I go."));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_off_ends_a_request_that_is_waiting_for_a_place() {
+    let mac = Mac::new();
+    mac.claude(SIGNED_IN, HOLDS);
+    mac.saved(&on_with(CLAUDE));
+    let ai = mac.load();
+    let log = mac.file("log");
+
+    let asking: Vec<_> = (0..3)
+        .map(|_| tokio::spawn(ai.ask(request("dear maya"))))
+        .collect();
+    fakes::wait_for("two tools to start", || (starts(&log) >= 2).then_some(())).await;
+
+    ai.set_on(false);
+    for asked in asking {
+        assert_eq!(soon(asked).await.unwrap(), Err(AiError::Off));
+    }
+    std::fs::write(mac.file("go"), "").unwrap();
+    tokio::time::sleep(A_WHILE).await;
+    assert_eq!(starts(&log), 2, "the waiting request started a tool");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_for_a_place_is_inside_the_one_time_limit() {
+    let mac = Mac::new();
+    mac.claude(SIGNED_IN, HOLDS);
+    mac.saved(&on_with(CLAUDE));
+    let limit = Duration::from_secs(4);
+    let mut config = mac.config();
+    config.ask_limit = limit;
+    let ai = Ai::load(config);
+
+    // Two run until their time is up, and the third waits for a place all that while.
+    let asking: Vec<_> = (0..3)
+        .map(|_| {
+            let asking = ai.ask(request("dear maya"));
+            tokio::spawn(async move { (asking.await, std::time::Instant::now()) })
+        })
+        .collect();
+    let mut ended = Vec::new();
+    for asked in asking {
+        let (outcome, at) = soon(asked).await.unwrap();
+        assert_eq!(outcome, Err(AiError::TimedOut(CLAUDE)));
+        ended.push(at);
+    }
+    // Its time ran out with theirs. Were the wait outside the limit, it would have taken a
+    // place then and run for the whole limit again.
+    let first = *ended.iter().min().unwrap();
+    let last = *ended.iter().max().unwrap();
+    assert!(
+        last - first < limit / 2,
+        "the last ended {:?} after the first",
+        last - first
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_waited_while_the_default_went_has_nothing_chosen() {
+    let mac = Mac::new();
+    mac.claude(SIGNED_IN, HOLDS);
+    mac.saved(&on_with(CLAUDE));
+    let ai = mac.load();
+    let log = mac.file("log");
+    let openai = Choice::Key(Provider::Openai);
+
+    let running: Vec<_> = (0..2)
+        .map(|_| tokio::spawn(ai.ask(request("dear maya"))))
+        .collect();
+    fakes::wait_for("two tools to start", || (starts(&log) >= 2).then_some(())).await;
+    let waiting = tokio::spawn(ai.ask(request("dear maya")));
+    // The default becomes a key, and then the key goes: nothing is chosen.
+    ai.save_key(Provider::Openai, "sk-openai-0123456789cd34")
+        .unwrap();
+    ai.set_default(openai);
+    ai.remove_key(Provider::Openai).unwrap();
+    assert_eq!(ai.default(), None);
+
+    std::fs::write(mac.file("go"), "").unwrap();
+    for asked in running {
+        assert_eq!(soon(asked).await.unwrap().as_deref(), Ok("He and I go."));
+    }
+    assert_eq!(soon(waiting).await.unwrap(), Err(AiError::NothingChosen));
+    assert_eq!(starts(&log), 2, "the request that waited started a tool");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_off_or_on_forgets_the_last_test() {
+    let mac = Mac::new();
+    mac.claude(SIGNED_IN, ANSWERS);
+    mac.codex(":", &fakes::codex_answers());
+    mac.saved(&on_with(CLAUDE));
+    let ai = mac.load();
+
+    // A test that ended.
+    ai.test();
+    assert!(matches!(tested(&ai).await, Tested::Answered { .. }));
+    ai.set_on(false);
+    assert_eq!(ai.tested(), Tested::Never);
+    ai.set_on(true);
+    assert_eq!(ai.tested(), Tested::Never);
+
+    // So does choosing another default, and only that.
+    ai.test();
+    assert!(matches!(tested(&ai).await, Tested::Answered { .. }));
+    ai.set_default(CLAUDE);
+    assert!(
+        matches!(ai.tested(), Tested::Answered { .. }),
+        "the default didn't change"
+    );
+    ai.set_default(CODEX);
+    assert_eq!(ai.tested(), Tested::Never);
+
+    // And removing the default's key, and only the default's.
+    let openai = Choice::Key(Provider::Openai);
+    ai.save_key(Provider::Anthropic, "sk-ant-0123456789ab12")
+        .unwrap();
+    ai.save_key(Provider::Openai, "sk-openai-0123456789cd34")
+        .unwrap();
+    ai.set_default(openai);
+    ai.test();
+    // Nothing answers at the made-up Mac's providers.
+    assert!(matches!(tested(&ai).await, Tested::Failed(_)));
+    ai.remove_key(Provider::Anthropic).unwrap();
+    assert!(matches!(ai.tested(), Tested::Failed(_)));
+    ai.remove_key(Provider::Openai).unwrap();
+    assert_eq!(ai.tested(), Tested::Never);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_test_cut_short_by_the_switch_shows_nothing_afterwards() {
+    let mac = Mac::new();
+    mac.claude(SIGNED_IN, &format!("cat > /dev/null\n{}", fakes::HANGS));
+    mac.saved(&on_with(CLAUDE));
+    let ai = mac.load();
+    let file = mac.file("child");
+
+    ai.test();
+    let child = fakes::wait_for("the fake to start its child", || fakes::pid_in(&file)).await;
+    assert_eq!(ai.tested(), Tested::Running);
+
+    ai.set_on(false);
+    assert_eq!(ai.tested(), Tested::Never);
+    fakes::gone(child).await;
+    ai.set_on(true);
+    // The test that was cut short ends as `Off` about now. It must not show.
+    tokio::time::sleep(A_WHILE).await;
+    assert_eq!(ai.tested(), Tested::Never, "not `Failed(Off)`");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_the_keychain_won_t_remove_stays() {
+    let mac = Mac::new();
+    let openai = Choice::Key(Provider::Openai);
+    mac.saved(&on_with(openai));
+    let ai = mac.load();
+    ai.save_key(Provider::Openai, "sk-openai-0123456789cd34")
+        .unwrap();
+
+    mac.keys.refuse_delete.store(true, Ordering::Relaxed);
+    let before = ai.version();
+    assert!(matches!(
+        ai.remove_key(Provider::Openai),
+        Err(KeyError::Store(_))
+    ));
+    assert_eq!(ai.version(), before, "nothing changed");
+    assert_eq!(ai.default(), Some(openai));
+    assert_eq!(
+        state(&ai, openai),
+        Some(State::Key {
+            ending: "cd34".to_owned()
+        })
+    );
+    assert!(mac.keys.kept.get(Provider::Openai).unwrap().is_some());
+
+    mac.keys.refuse_delete.store(false, Ordering::Relaxed);
+    assert!(ai.remove_key(Provider::Openai).is_ok());
+    assert_eq!(state(&ai, openai), None);
+    assert_eq!(ai.default(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_s_sign_in_is_its_exit_and_then_its_words() {
+    // It couldn't run at all: the `node` it is written for isn't there.
+    let mac = Mac::new();
+    mac.codex(
+        "echo 'env: node: No such file or directory' >&2\nexit 127",
+        &fakes::codex_answers(),
+    );
+    let ai = mac.load();
+    ai.set_on(true);
+    assert_eq!(checked(&ai, CODEX).await, State::CouldNotCheck);
+    // It can be picked, since asking it gives the real answer.
+    ai.set_default(CODEX);
+    assert_eq!(ai.default(), Some(CODEX));
+
+    // It ran, and says it isn't signed in.
+    let mac = Mac::new();
+    mac.codex("echo 'Not logged in' >&2\nexit 1", &fakes::codex_answers());
+    let ai = mac.load();
+    ai.set_on(true);
+    assert_eq!(checked(&ai, CODEX).await, State::NotSignedIn);
+    ai.set_default(CODEX);
+    assert_eq!(ai.default(), None);
+
+    // It ran, and is.
+    let mac = Mac::new();
+    mac.codex(
+        "echo 'Logged in using ChatGPT' >&2",
+        &fakes::codex_answers(),
+    );
+    let ai = mac.load();
+    ai.set_on(true);
+    assert_eq!(checked(&ai, CODEX).await, State::SignedIn);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_change_tells_the_app() {
+    let mac = Mac::new();
+    mac.claude(SIGNED_IN, ANSWERS);
+    let told = Arc::new(AtomicU64::new(0));
+    let mut config = mac.config();
+    let counted = told.clone();
+    config.changed = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let ai = Ai::load(config);
+    assert_eq!(told.load(Ordering::SeqCst), 0);
+
+    // On this thread, before the call returns.
+    ai.set_on(true);
+    let at_once = told.load(Ordering::SeqCst);
+    assert!(at_once >= 1);
+
+    // And from the background, where the sign-in check ends with nobody watching.
+    assert_eq!(checked(&ai, CLAUDE).await, State::SignedIn);
+    fakes::wait_for("the look to end", || (!ai.is_looking()).then_some(())).await;
+    fakes::wait_for("the app to hear of every change", || {
+        (told.load(Ordering::SeqCst) == ai.version()).then_some(())
+    })
+    .await;
+    assert!(told.load(Ordering::SeqCst) > at_once);
+
+    ai.test();
+    assert!(matches!(tested(&ai).await, Tested::Answered { .. }));
+    fakes::wait_for("the app to hear the test ended", || {
+        (told.load(Ordering::SeqCst) == ai.version()).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_look_ends_the_older_one_and_rows_keep_what_they_said() {
+    let mac = Mac::new();
+    mac.claude(SLOW_ONCE_TOLD, ANSWERS);
+    let ai = mac.load();
+    let file = mac.file("pids");
+    ai.set_on(true);
+    assert_eq!(checked(&ai, CLAUDE).await, State::NotSignedIn);
+    fakes::wait_for("the first look to end", || (!ai.is_looking()).then_some(())).await;
+
+    // From here on a check never ends by itself.
+    std::fs::write(mac.file("slow"), "").unwrap();
+    // While it is checked again, the row says what it said, and so can't be picked.
+    let still_signed_out = |ai: &Ai| {
+        assert_eq!(state(ai, CLAUDE), Some(State::NotSignedIn));
+        ai.set_default(CLAUDE);
+        assert_eq!(ai.default(), None, "it was picked while being checked");
+    };
+
+    ai.look_again();
+    still_signed_out(&ai);
+    let first = fakes::wait_for("the look's check to start", || {
+        still_signed_out(&ai);
+        pids(&file).first().copied()
+    })
+    .await;
+    assert!(ai.is_looking());
+
+    ai.look_again();
+    ai.look_again();
+    ai.look_again();
+    still_signed_out(&ai);
+    // The newest look's check is running, and it is the only one.
+    fakes::wait_for("only the newest look's check to be left", || {
+        still_signed_out(&ai);
+        let started = pids(&file);
+        let (newest, older) = started.split_last()?;
+        let only_the_newest =
+            fakes::is_running(*newest) && older.iter().all(|pid| !fakes::is_running(*pid));
+        (older.contains(&first) && only_the_newest).then_some(())
+    })
+    .await;
+
+    ai.set_on(false);
+    for pid in pids(&file) {
+        fakes::gone(pid).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_chosen_path_can_be_removed() {
+    let mac = Mac::new();
+    let found = mac.claude(SIGNED_IN, ANSWERS);
+    let nightly = fakes::tool(
+        &mac.home().join("My Tools"),
+        "claude nightly",
+        &body("auth", SIGNED_OUT, ANSWERS),
+    );
+    let ai = mac.load();
+    assert_eq!(row(&ai, CLAUDE).map(|row| row.by_hand), Some(false));
+    // With no path chosen by hand there is nothing to remove.
+    let before = ai.version();
+    ai.clear_path(Tool::Claude);
+    assert_eq!(ai.version(), before);
+
+    ai.set_path(Tool::Claude, &nightly).unwrap();
+    ai.set_on(true);
+    assert_eq!(checked(&ai, CLAUDE).await, State::NotSignedIn);
+    assert_eq!(
+        row(&ai, CLAUDE).map(|row| (row.path, row.by_hand)),
+        Some((Some(nightly.clone()), true))
+    );
+    assert!(!ai.rows()[1].by_hand, "only the tool it was chosen for");
+
+    // It can be changed for another.
+    let other = fakes::tool(
+        &mac.home().join("Other Tools"),
+        "claude",
+        &body("auth", SIGNED_OUT, ANSWERS),
+    );
+    ai.set_path(Tool::Claude, &other).unwrap();
+    assert_eq!(
+        row(&ai, CLAUDE).map(|row| (row.path, row.by_hand)),
+        Some((Some(other), true))
+    );
+
+    // And removed: the tool is the one the search finds, checked afresh.
+    ai.clear_path(Tool::Claude);
+    assert_eq!(
+        row(&ai, CLAUDE).map(|row| (row.path, row.by_hand)),
+        Some((Some(found), false))
+    );
+    assert_eq!(checked(&ai, CLAUDE).await, State::SignedIn);
+    assert_eq!(Saved::load(&mac.state()).paths.get(&Tool::Claude), None);
+    ai.set_default(CLAUDE);
+    assert_eq!(
+        soon(ai.ask(request("dear maya"))).await.as_deref(),
+        Ok("He and I go.")
+    );
+
+    // A hand-chosen program that has gone still counts as chosen by hand, so it can be removed.
+    ai.set_path(Tool::Claude, &nightly).unwrap();
+    std::fs::remove_file(&nightly).unwrap();
+    ai.look_again();
+    fakes::wait_for("the look to end", || (!ai.is_looking()).then_some(())).await;
+    assert_eq!(
+        row(&ai, CLAUDE).map(|row| (row.path.is_some(), row.by_hand)),
+        Some((true, true))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_on_and_looking_again_at_once_still_picks_a_default() {
+    let mac = Mac::new();
+    mac.claude(SIGNED_IN, ANSWERS);
+    let ai = mac.load();
+
+    // As the page does: the switch, and the dialog's own look right behind it.
+    ai.set_on(true);
+    ai.look_again();
+    let picked = fakes::wait_for("a default to be picked", || ai.default()).await;
+    assert_eq!(picked, CLAUDE);
+    assert_eq!(Saved::load(&mac.state()), on_with(CLAUDE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_saved_during_a_look_stays_shown() {
+    let mac = Mac::new();
+    let ai = mac.load();
+    let anthropic = Choice::Key(Provider::Anthropic);
+
+    // The look reads the Keychain, finds no key, and is kept waiting with that.
+    mac.keys.hold_reads.store(true, Ordering::Relaxed);
+    ai.set_on(true);
+    fakes::wait_for("the look to read the keys", || {
+        (mac.keys.reads.load(Ordering::Relaxed) >= 1).then_some(())
+    })
+    .await;
+    // Anthropic's is the key read first, so it is the one already read as missing.
+    ai.save_key(Provider::Anthropic, "sk-ant-0123456789ab12")
+        .unwrap();
+    assert!(ai.is_looking());
+
+    mac.keys.hold_reads.store(false, Ordering::Relaxed);
+    fakes::wait_for("the look to end", || (!ai.is_looking()).then_some(())).await;
+    assert_eq!(
+        state(&ai, anthropic),
+        Some(State::Key {
+            ending: "ab12".to_owned()
+        }),
+        "what the look read before the key was saved hid the key"
+    );
+    assert_eq!(ai.rows().len(), 3);
 }
