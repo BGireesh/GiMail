@@ -55,8 +55,6 @@ pub(crate) use split_inbox::{
 /// The announcement the gear's dot is for. The dot shows until Settings is opened on this device.
 const NEW_SETTING: &str = "2023-06-13-salespackUI";
 const DIALOG: &[Region] = &[Region::Dialog];
-/// How often the AI dialog looks again while a sign-in check or a test is running.
-const AI_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a settings command, row or button does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -726,22 +724,31 @@ impl Settings {
                 // A cancelled chooser leaves the row as it was.
                 if let Some(path) = crate::downloads::pick_file() {
                     match ai.set_path(tool, &path) {
-                        Ok(()) => page.path_errors.remove(&tool),
-                        Err(error) => page.path_errors.insert(tool, error),
+                        Ok(()) => page.errors.paths.remove(&tool),
+                        Err(error) => page.errors.paths.insert(tool, error),
                     };
                 }
             }
+            AiEvent::ClearPath(tool) => {
+                page.errors.paths.remove(&tool);
+                ai.clear_path(tool);
+            }
             AiEvent::Test => ai.test(),
             AiEvent::LookAgain => {
-                page.path_errors.clear();
+                page.errors = ai::RowErrors::default();
                 ai.look_again();
             }
-            AiEvent::AddKey => page.form.open(exo_ai::Provider::Anthropic),
+            AiEvent::AddKey => page.form.open(ai::provider_to_add(&ai.rows())),
             AiEvent::ReplaceKey(provider) => page.form.open(provider),
             AiEvent::KeyProvider(provider) => page.form.set_provider(provider),
             // Saving a key leaves the default alone: the user picks the key's row.
+            // The Keychain is written, and for `Remove` cleared, on the click's thread, as it is
+            // when an account signs in.
             AiEvent::SaveKey => match ai.save_key(page.form.provider(), page.form.typed()) {
-                Ok(()) => page.form.close(),
+                Ok(()) => {
+                    page.errors.keys.remove(&page.form.provider());
+                    page.form.close();
+                }
                 Err(error) => {
                     if let exo_ai::KeyError::Store(error) = &error {
                         log::warn!("the AI key wasn't saved: {error}");
@@ -750,7 +757,7 @@ impl Settings {
                 }
             },
             AiEvent::CancelKey => page.form.close(),
-            AiEvent::RemoveKey(provider) => ai.remove_key(provider),
+            AiEvent::RemoveKey(provider) => page.remove_key(ai, provider),
         }
     }
 
@@ -1020,18 +1027,10 @@ impl Settings {
                 if !self.dialog_open {
                     self.ai_page.form.close();
                 }
+                // The tools answer off this thread. Each change there asks for a frame
+                // (`exo_ai::Config::changed`), so the dialog has nothing to poll.
                 let (rows, tested) = (ai.rows(), ai.tested());
-                // The tools answer off this thread, so the dialog looks again while it waits.
-                let version = ai.version();
-                if self.ai_page.seen.replace(version) != Some(version) {
-                    ctx.request_repaint();
-                }
                 let on = ai.is_on();
-                let checking = rows.iter().any(|row| row.state == exo_ai::State::Unchecked);
-                let waiting = tested == exo_ai::Tested::Running || (on && checking);
-                if waiting {
-                    ctx.request_repaint_after(AI_POLL);
-                }
                 let response = ai::dialog(
                     ctx,
                     area,
@@ -1039,9 +1038,10 @@ impl Settings {
                     ai::View {
                         on,
                         rows: &rows,
+                        looking: ai.is_looking(),
                         tested: &tested,
                         form: &mut self.ai_page.form,
-                        path_errors: &self.ai_page.path_errors,
+                        errors: &self.ai_page.errors,
                     },
                 );
                 self.finish_dialog(response, Action::Ai)

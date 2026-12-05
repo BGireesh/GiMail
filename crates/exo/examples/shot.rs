@@ -174,7 +174,10 @@ fn ai_for_shot(
         let status = match fake {
             FakeTool::Missing => continue,
             FakeTool::SignedIn => "echo '{\"loggedIn\": true}'",
-            FakeTool::NotSignedIn => "echo '{\"loggedIn\": false}'; exit 1",
+            // What Claude Code prints, then what Codex does.
+            FakeTool::NotSignedIn => {
+                "echo '{\"loggedIn\": false}'; echo 'Not logged in' >&2; exit 1"
+            }
             FakeTool::Hangs => "exec sleep 30",
         };
         let script = format!(
@@ -209,6 +212,8 @@ fn ai_for_shot(
         runtime,
         status_limit: Duration::from_millis(500),
         ask_limit: Duration::from_secs(5),
+        // The harness draws its frames itself.
+        changed: Arc::new(|| {}),
     }))
 }
 
@@ -217,12 +222,7 @@ fn ai_settle(harness: &mut egui_kittest::Harness<'_, exo::App>, ai: &exo_ai::Ai)
     let started = Instant::now();
     loop {
         harness.run_steps(1);
-        let checking = ai.is_on()
-            && ai
-                .rows()
-                .iter()
-                .any(|row| row.state == exo_ai::State::Unchecked);
-        let waiting = checking || ai.tested() == exo_ai::Tested::Running;
+        let waiting = ai.is_looking() || ai.tested() == exo_ai::Tested::Running;
         if !waiting || started.elapsed() > Duration::from_secs(5) {
             break;
         }

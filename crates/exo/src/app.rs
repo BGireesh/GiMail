@@ -165,6 +165,10 @@ impl Away {
 
 impl Drop for App {
     fn drop(&mut self) {
+        // First, and it doesn't wait: an AI tool still running is killed and none starts after.
+        if let Some(ai) = &self.ai {
+            ai.stop();
+        }
         self.flush_open_accounts_for_quit();
     }
 }

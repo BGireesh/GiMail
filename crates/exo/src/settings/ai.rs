@@ -3,9 +3,14 @@
 //! Under the rows, `Test` asks that row for one word and `Look again` checks the rows afresh.
 //! `Add key` opens a small form for an API key, which is drawn as dots. Every choice applies at
 //! once, and there's no Save but the key's. It's Exo's own.
+//!
+//! A row's links never run into what the row says: a row that says a whole sentence (how to sign
+//! in, or what went wrong) has them on a line of their own under it, and on any other row the
+//! path the tool was found at is what gives way.
 
 use std::collections::BTreeMap;
 
+use egui::text_edit::TextEditState;
 use egui::{Color32, Context, CursorIcon, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
 use exo_ai::{Choice, Provider, Row, State as RowState, Tested, Tool};
 use exo_ui::{
@@ -52,6 +57,8 @@ const LABEL_INK: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 217);
 const FOOTER_INK: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 153);
 /// The ring of a radio that can't be picked, half a radio's.
 const RING_OFF: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 51);
+/// The dot of the chosen row's radio, as `exo_ui::paint_radio`'s.
+const CHOSEN_DOT: Color32 = Color32::from_rgb(0x6f, 0xbe, 0xea);
 /// The links, in the dialogs' link blue.
 const LINK_INK: Color32 = Color32::from_rgb(0x54, 0xac, 0xdc);
 /// What went wrong, in the dialogs' critical red.
@@ -66,6 +73,10 @@ const SWITCH: &str = "Use AI";
 const INTRO: &str = "Email sends the text you ask it to work on to the tool you choose below.";
 const API_KEY: &str = "API key";
 const CHOOSE: &str = "Choose\u{2026}";
+const USE_FOUND: &str = "Use the one Email finds";
+const CHECKING: &str = "Checking\u{2026}";
+/// What a key's row says when `Remove` failed.
+pub const KEY_NOT_REMOVED: &str = "Email couldn't remove the key from the Keychain.";
 const ADD_KEY: &str = "Add key";
 const REPLACE: &str = "Replace";
 const REMOVE: &str = "Remove";
@@ -80,13 +91,16 @@ pub enum Event {
     SetOn(bool),
     /// A row's radio: every request goes to it from now on.
     Choose(Choice),
-    /// `Choose…` on a tool that wasn't found: point at its program in a file chooser.
+    /// `Choose…` on a tool that isn't signed in or wasn't found: point at its program in a file
+    /// chooser.
     ChoosePath(Tool),
+    /// `Use the one Email finds` on a tool pointed at by hand: forget that program.
+    ClearPath(Tool),
     /// `Test`.
     Test,
     /// `Look again`.
     LookAgain,
-    /// `Add key`, which opens the key form.
+    /// `Add key`, which opens the key form on a provider with no key ([`provider_to_add`]).
     AddKey,
     /// `Replace` on a saved key, which opens the key form on its provider.
     ReplaceKey(Provider),
@@ -101,6 +115,10 @@ pub enum Event {
 }
 
 /// The key form: whose key is typed, and what's typed so far.
+///
+/// egui keeps a field's cursor and undo history under the field's id, apart from the text. The
+/// form forgets those too when it closes, opens or is dropped, so a key that was typed can't be
+/// brought back with Undo, and nothing of it stays in egui's memory.
 pub struct KeyForm {
     open: bool,
     provider: Provider,
@@ -108,6 +126,8 @@ pub struct KeyForm {
     error: Option<String>,
     /// The field takes the keyboard on the form's first frame.
     focus_pending: bool,
+    /// The field as egui knows it, once it has been drawn: where its state is to forget.
+    field: Option<(Context, Id)>,
 }
 
 impl Default for KeyForm {
@@ -119,7 +139,15 @@ impl Default for KeyForm {
             typed: String::new(),
             error: None,
             focus_pending: false,
+            field: None,
         }
+    }
+}
+
+/// A form that goes away while open leaves nothing of its field in egui.
+impl Drop for KeyForm {
+    fn drop(&mut self) {
+        self.forget_field();
     }
 }
 
@@ -147,13 +175,23 @@ impl KeyForm {
         self.focus_pending = true;
     }
 
-    /// Closes the form and forgets what was typed.
+    /// Closes the form and forgets what was typed, here and in egui.
     pub fn close(&mut self) {
         self.open = false;
         // A new `String`, so the old one's buffer goes too.
         self.typed = String::new();
         self.error = None;
         self.focus_pending = false;
+        self.forget_field();
+    }
+
+    /// Removes what egui keeps for the field: its cursor and its undo history, which holds what
+    /// was typed. The form has the field's `Context` from when it drew it, so this works from
+    /// wherever the form is closed, and whether or not the dialog is ever drawn again.
+    fn forget_field(&mut self) {
+        if let Some((ctx, id)) = self.field.take() {
+            ctx.data_mut(|data| data.remove::<TextEditState>(id));
+        }
     }
 
     /// Whether the form shows.
@@ -184,15 +222,51 @@ impl KeyForm {
     }
 }
 
+/// What went wrong on a row, shown there in place of what the row says.
+#[derive(Debug, Default)]
+pub struct RowErrors {
+    /// Why a path chosen by hand was refused, by tool.
+    pub paths: BTreeMap<Tool, String>,
+    /// Why a key wasn't removed, by provider.
+    pub keys: BTreeMap<Provider, String>,
+}
+
+impl RowErrors {
+    /// What went wrong on `row`, if anything did.
+    fn of(&self, row: &Row) -> Option<&str> {
+        let error = match (&row.state, row.choice) {
+            (_, Choice::Tool(tool)) => self.paths.get(&tool),
+            (RowState::Key { .. }, Choice::Key(provider)) => self.keys.get(&provider),
+            (_, Choice::Key(_)) => None,
+        };
+        error.map(String::as_str)
+    }
+}
+
 /// What the dialog keeps between frames.
 #[derive(Debug, Default)]
 pub struct State {
     /// The key form.
     pub form: KeyForm,
-    /// Why a path chosen by hand was refused, on that tool's row.
-    pub path_errors: BTreeMap<Tool, String>,
-    /// The handle's version when the dialog was last drawn.
-    pub seen: Option<u64>,
+    /// What went wrong on the rows.
+    pub errors: RowErrors,
+}
+
+impl State {
+    /// `Remove` on `provider`'s key: removes it, or says on its row that it couldn't be.
+    pub fn remove_key(&mut self, ai: &exo_ai::Ai, provider: Provider) {
+        match ai.remove_key(provider) {
+            Ok(()) => {
+                self.errors.keys.remove(&provider);
+            }
+            Err(error) => {
+                log::warn!("the AI key wasn't removed: {error}");
+                self.errors
+                    .keys
+                    .insert(provider, KEY_NOT_REMOVED.to_owned());
+            }
+        }
+    }
 }
 
 /// What the dialog draws, as the handle has it this frame.
@@ -201,12 +275,14 @@ pub struct View<'a> {
     pub on: bool,
     /// The rows, as [`exo_ai::Ai::rows`] gives them.
     pub rows: &'a [Row],
+    /// Whether the rows are being checked ([`exo_ai::Ai::is_looking`]).
+    pub looking: bool,
     /// How the last test went.
     pub tested: &'a Tested,
     /// The key form.
     pub form: &'a mut KeyForm,
-    /// Why a path chosen by hand was refused, by tool.
-    pub path_errors: &'a BTreeMap<Tool, String>,
+    /// What went wrong on the rows.
+    pub errors: &'a RowErrors,
 }
 
 /// A line of the dialog's body, top to bottom.
@@ -218,6 +294,8 @@ pub(super) enum Line {
     Intro,
     /// Row `0` of the view's rows.
     Row(usize),
+    /// Row `0`'s links, when they are on a line of their own ([`links_below`]).
+    Links(usize),
     /// The key form, with an error under its field or not.
     Form { error: bool },
     /// `Test` and how the last test went.
@@ -233,7 +311,7 @@ impl Line {
             Line::Switch => SWITCH_ABOVE,
             Line::Intro => INTRO_ABOVE,
             Line::Row(0) | Line::Form { .. } | Line::Test => SECTION_ABOVE,
-            Line::Row(_) => 0.0,
+            Line::Row(_) | Line::Links(_) => 0.0,
             Line::LookAgain => LOOK_ABOVE,
         }
     }
@@ -242,7 +320,7 @@ impl Line {
     fn height(self) -> f32 {
         match self {
             Line::Switch => DIALOG_SWITCH_ROW_HEIGHT,
-            Line::Intro | Line::Row(_) | Line::LookAgain => LINE.line_height,
+            Line::Intro | Line::Row(_) | Line::Links(_) | Line::LookAgain => LINE.line_height,
             Line::Form { error } => {
                 let error = if error {
                     ERROR_ABOVE + LINE.line_height
@@ -263,12 +341,17 @@ impl Line {
 }
 
 /// The lines the dialog shows: the switch and its sentence alone while AI is off.
-pub(super) fn lines(on: bool, rows: usize, form: &KeyForm) -> Vec<Line> {
+pub(super) fn lines(on: bool, rows: &[Row], errors: &RowErrors, form: &KeyForm) -> Vec<Line> {
     let mut lines = vec![Line::Switch, Line::Intro];
     if !on {
         return lines;
     }
-    lines.extend((0..rows).map(Line::Row));
+    for (index, row) in rows.iter().enumerate() {
+        lines.push(Line::Row(index));
+        if links_below(row, rows, errors.of(row).is_some()) {
+            lines.push(Line::Links(index));
+        }
+    }
     if form.open {
         lines.push(Line::Form {
             error: form.error.is_some(),
@@ -296,7 +379,7 @@ pub fn state_text(row: &Row) -> String {
         }
         (RowState::NotSignedIn, Choice::Key(_)) => "Not signed in".to_owned(),
         (RowState::NotFound, _) => "Not found".to_owned(),
-        (RowState::Unchecked, _) => "Checking\u{2026}".to_owned(),
+        (RowState::Unchecked, _) => CHECKING.to_owned(),
         (RowState::CouldNotCheck, _) => "Couldn't check".to_owned(),
         (RowState::NoKey, _) => "No key saved".to_owned(),
         (RowState::Key { ending }, _) if ending.is_empty() => "Key saved".to_owned(),
@@ -335,6 +418,117 @@ fn pick(row: &Row) -> Option<Event> {
     (row.state.can_be_picked() && !row.chosen).then_some(Event::Choose(row.choice))
 }
 
+/// How a row's radio and name are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mark {
+    /// The dot of the row every request goes to. A default that can't be picked, such as a tool
+    /// that has signed out since, has it too: requests still go there.
+    dot: bool,
+    /// In the footer's ink with half a ring, as a row that can't be picked.
+    dimmed: bool,
+}
+
+fn mark(row: &Row) -> Mark {
+    Mark {
+        dot: row.chosen,
+        dimmed: !row.state.can_be_picked(),
+    }
+}
+
+/// The links on `row`, in order, and what each does.
+///
+/// A tool that isn't signed in, wasn't found or couldn't be checked can be pointed at by hand,
+/// and one that was can be pointed back at what Email finds. A key can be replaced or removed,
+/// and while only one provider has a key, the other's can be added.
+fn row_links(row: &Row, rows: &[Row]) -> Vec<(&'static str, Event)> {
+    let mut links = Vec::new();
+    match (&row.state, row.choice) {
+        (state, Choice::Tool(tool)) => {
+            let choose = matches!(
+                state,
+                RowState::NotFound | RowState::NotSignedIn | RowState::CouldNotCheck
+            );
+            if choose {
+                links.push((CHOOSE, Event::ChoosePath(tool)));
+            }
+            if row.by_hand {
+                links.push((USE_FOUND, Event::ClearPath(tool)));
+            }
+        }
+        (RowState::NoKey, Choice::Key(_)) => links.push((ADD_KEY, Event::AddKey)),
+        (RowState::Key { .. }, Choice::Key(provider)) => {
+            links.push((REPLACE, Event::ReplaceKey(provider)));
+            links.push((REMOVE, Event::RemoveKey(provider)));
+            if saved_keys(rows).count() == 1 {
+                links.push((ADD_KEY, Event::AddKey));
+            }
+        }
+        (_, Choice::Key(_)) => {}
+    }
+    links
+}
+
+/// The providers with a key saved.
+fn saved_keys(rows: &[Row]) -> impl Iterator<Item = Provider> {
+    rows.iter()
+        .filter_map(|row| match (&row.state, row.choice) {
+            (RowState::Key { .. }, Choice::Key(provider)) => Some(provider),
+            _ => None,
+        })
+}
+
+/// The provider `Add key` opens the form on: the first with no key saved.
+pub fn provider_to_add(rows: &[Row]) -> Provider {
+    Provider::ALL
+        .into_iter()
+        .find(|provider| saved_keys(rows).all(|saved| saved != *provider))
+        .unwrap_or(Provider::Anthropic)
+}
+
+/// Whether `row`'s links are on a line of their own under it. That is so when the row says a
+/// whole sentence, how to sign in or what was `refused`, which the links would cut short.
+fn links_below(row: &Row, rows: &[Row], refused: bool) -> bool {
+    let signs_in = matches!(
+        (&row.state, row.choice),
+        (RowState::NotSignedIn, Choice::Tool(_))
+    );
+    (refused || signs_in) && !row_links(row, rows).is_empty()
+}
+
+/// Where a row's line puts what follows the name.
+#[derive(Debug, Clone, PartialEq)]
+struct Spread {
+    /// The most room what the row says gets. More than that is cut.
+    state_room: f32,
+    /// Each link's left edge.
+    links: Vec<f32>,
+    /// The path's left edge and the room it has, when it has any.
+    path: Option<(f32, f32)>,
+}
+
+/// Lays out a row between `left` and `right`: what the row says, `state` wide, then links of
+/// the widths in `links`, then the path. The links are kept whole. What the row says is cut to
+/// leave them room, and the path gets what is left, or isn't there.
+fn spread(left: f32, right: f32, state: f32, links: &[f32]) -> Spread {
+    let kept: f32 = links.iter().map(|link| LINK_GAP + link).sum();
+    let state_room = (right - left - kept).max(0.0);
+    let mut x = left + state.min(state_room) + LINK_GAP;
+    let links = links
+        .iter()
+        .map(|link| {
+            let at = x;
+            x += link + LINK_GAP;
+            at
+        })
+        .collect();
+    let room = right - x;
+    Spread {
+        state_room,
+        links,
+        path: (room > 0.0).then_some((x, room)),
+    }
+}
+
 /// Draws the dialog over `area` and returns what was done in it.
 pub fn dialog(
     ctx: &Context,
@@ -342,7 +536,7 @@ pub fn dialog(
     open: bool,
     view: View<'_>,
 ) -> DialogResponse<Option<Event>> {
-    let lines = lines(view.on, view.rows.len(), view.form);
+    let lines = lines(view.on, view.rows, view.errors, view.form);
     Dialog::new("ai", TITLE, body_height(&lines))
         .show(ctx, area, open, |ui, body| show(ui, body, &lines, view))
 }
@@ -351,9 +545,10 @@ fn show(ui: &mut Ui, body: Rect, lines: &[Line], view: View<'_>) -> Option<Event
     let View {
         on,
         rows,
+        looking,
         tested,
         form,
-        path_errors,
+        errors,
     } = view;
     let mut event = None;
     let mut y = body.top();
@@ -366,12 +561,11 @@ fn show(ui: &mut Ui, body: Rect, lines: &[Line], view: View<'_>) -> Option<Event
                 LINE.paint_line(ui.painter(), at, INTRO, FOOTER_INK, Some(body.width()));
                 None
             }
-            Line::Row(index) => tool_row(ui, at, body.width(), index, rows, path_errors),
+            Line::Row(index) => tool_row(ui, at, body.width(), index, rows, errors),
+            Line::Links(index) => links_line(ui, at, index, rows),
             Line::Form { .. } => key_form(ui, at, body.width(), form),
             Line::Test => test_line(ui, at, body.width(), tested),
-            Line::LookAgain => link(ui, ui.id().with("ai-look-again"), at, LOOK_AGAIN)
-                .0
-                .then_some(Event::LookAgain),
+            Line::LookAgain => look_again(ui, at, looking),
         };
         event = done.or(event);
         y += line.height();
@@ -388,32 +582,37 @@ fn switch(ui: &Ui, at: Pos2, width: f32, on: bool) -> Option<Event> {
         .then_some(Event::SetOn(!on))
 }
 
-/// One row: its radio and name, its state, then its links or the path the tool was found at.
+/// One row: its radio and name, what it says, then its links and the path the tool was found
+/// at.
 fn tool_row(
     ui: &Ui,
     at: Pos2,
     width: f32,
     index: usize,
     rows: &[Row],
-    path_errors: &BTreeMap<Tool, String>,
+    errors: &RowErrors,
 ) -> Option<Event> {
     let row = rows.get(index)?;
     let painter = ui.painter().clone();
-    let can_be_picked = row.state.can_be_picked();
+    let mark = mark(row);
     let mut event = None;
 
     // A row that can't be picked is in the footer's ink and takes no click.
     let name = row_name(row, rows);
     let name_left = at.x + RADIO + RADIO_GAP;
-    if can_be_picked {
-        paint_radio(&painter, pos2(at.x, at.y + RADIO_TOP), row.chosen);
-    } else {
-        let center = pos2(at.x, at.y + RADIO_TOP) + vec2(RADIO / 2.0, RADIO / 2.0);
+    let radio = pos2(at.x, at.y + RADIO_TOP);
+    if mark.dimmed {
+        let center = radio + vec2(RADIO / 2.0, RADIO / 2.0);
         painter.circle_stroke(center, 5.5, egui::Stroke::new(1.0, RING_OFF));
+        if mark.dot {
+            painter.circle_filled(center, 3.0, CHOSEN_DOT);
+        }
+    } else {
+        paint_radio(&painter, radio, mark.dot);
     }
-    let ink = if can_be_picked { LABEL_INK } else { FOOTER_INK };
+    let ink = if mark.dimmed { FOOTER_INK } else { LABEL_INK };
     let name_width = LINE.paint_line(&painter, pos2(name_left, at.y), &name, ink, None);
-    if can_be_picked {
+    if !mark.dimmed {
         let hit = Rect::from_min_size(at, vec2(RADIO + RADIO_GAP + name_width, LINE.line_height));
         let response = ui
             .interact(hit, ui.id().with(("ai-row", index)), Sense::click())
@@ -423,56 +622,79 @@ fn tool_row(
         }
     }
 
-    // The state, or why the path chosen by hand was refused.
-    let refused = match row.choice {
-        Choice::Tool(tool) => path_errors.get(&tool),
-        Choice::Key(_) => None,
-    };
+    // What the row says, or what went wrong on it.
+    let refused = errors.of(row);
     let (state, state_ink) = match refused {
-        Some(error) => (error.clone(), ERROR_INK),
+        Some(error) => (error.to_owned(), ERROR_INK),
         None => (state_text(row), FOOTER_INK),
     };
-    let right = at.x + width;
-    let mut x = at.x + STATE_LEFT;
-    x += LINE.paint_line(&painter, pos2(x, at.y), &state, state_ink, Some(right - x)) + LINK_GAP;
-
-    let links = match (&row.state, row.choice) {
-        (RowState::NotFound, Choice::Tool(tool)) => {
-            [(CHOOSE, Some(Event::ChoosePath(tool))), ("", None)]
-        }
-        (RowState::NoKey, _) => [(ADD_KEY, Some(Event::AddKey)), ("", None)],
-        (RowState::Key { .. }, Choice::Key(provider)) => [
-            (REPLACE, Some(Event::ReplaceKey(provider))),
-            (REMOVE, Some(Event::RemoveKey(provider))),
-        ],
-        _ => [("", None), ("", None)],
+    // The links are here unless they have the line under this one.
+    let links = if links_below(row, rows, refused.is_some()) {
+        Vec::new()
+    } else {
+        row_links(row, rows)
     };
-    for (text, done) in links {
-        let Some(done) = done else {
-            continue;
-        };
-        let id = ui.id().with(("ai-link", index, text));
-        let (clicked, link_width) = link(ui, id, pos2(x, at.y), text);
-        if clicked {
+    let widths: Vec<f32> = links
+        .iter()
+        .map(|(text, _)| LINE.width(ui.ctx(), text))
+        .collect();
+    let left = at.x + STATE_LEFT;
+    let right = at.x + width;
+    let spread = spread(left, right, LINE.width(ui.ctx(), &state), &widths);
+    LINE.paint_line(
+        &painter,
+        pos2(left, at.y),
+        &state,
+        state_ink,
+        Some(spread.state_room),
+    );
+    for ((text, done), x) in links.into_iter().zip(&spread.links) {
+        if link(ui, link_id(ui, index, text), pos2(*x, at.y), text).0 {
             event = Some(done);
         }
-        x += link_width + LINK_GAP;
     }
 
-    // Where the tool was found, its start elided to fit. A row that says what to run has no
-    // room for it.
-    if let Some(path) = &row.path
+    // Where the tool was found, its start elided to fit. A row that says what to run, or what
+    // went wrong, has no room for it.
+    if let (Some(path), Some((x, room))) = (&row.path, spread.path)
         && row.state != RowState::NotSignedIn
         && refused.is_none()
     {
-        let room = right - x;
         let path = shown_path(&path.display().to_string());
         let path = elide_start(&path, |text| LINE.width(ui.ctx(), text) <= room);
-        if room > 0.0 {
-            LINE.paint_line(&painter, pos2(x, at.y), &path, FOOTER_INK, None);
-        }
+        LINE.paint_line(&painter, pos2(x, at.y), &path, FOOTER_INK, None);
     }
     event
+}
+
+/// A row's links on the line under it, from where the row's state starts.
+fn links_line(ui: &Ui, at: Pos2, index: usize, rows: &[Row]) -> Option<Event> {
+    let row = rows.get(index)?;
+    let mut event = None;
+    let mut x = at.x + STATE_LEFT;
+    for (text, done) in row_links(row, rows) {
+        let (clicked, width) = link(ui, link_id(ui, index, text), pos2(x, at.y), text);
+        if clicked {
+            event = Some(done);
+        }
+        x += width + LINK_GAP;
+    }
+    event
+}
+
+/// The id of row `index`'s link reading `text`.
+fn link_id(ui: &Ui, index: usize, text: &str) -> Id {
+    ui.id().with(("ai-link", index, text))
+}
+
+/// `Look again`, and beside it that the rows are being checked while they are.
+fn look_again(ui: &Ui, at: Pos2, looking: bool) -> Option<Event> {
+    let (clicked, width) = link(ui, ui.id().with("ai-look-again"), at, LOOK_AGAIN);
+    if looking {
+        let left = at.x + width + LINK_GAP;
+        LINE.paint_line(ui.painter(), pos2(left, at.y), CHECKING, FOOTER_INK, None);
+    }
+    clicked.then_some(Event::LookAgain)
 }
 
 /// The key form, under the rows' names: the providers, the field, an error, then the buttons.
@@ -529,6 +751,13 @@ fn key_form(ui: &mut Ui, at: Pos2, width: f32, form: &mut KeyForm) -> Option<Eve
         let end = egui::text::CCursor::new(form.typed.chars().count());
         exo_ui::focus_field(&ctx, id, egui::text::CCursorRange::one(end));
     }
+    // The field keeps no undo history, so Undo never brings back a key that was typed. What
+    // egui keeps for it besides is forgotten when the form closes.
+    if let Some(mut kept) = egui::TextEdit::load_state(&ctx, id) {
+        kept.clear_undoer();
+        egui::TextEdit::store_state(&ctx, id, kept);
+    }
+    form.field = Some((ctx.clone(), id));
     if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
         event = Some(Event::SaveKey);
     }
@@ -652,6 +881,8 @@ fn link(ui: &Ui, id: Id, at: Pos2, text: &str) -> (bool, f32) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use exo_ai::AiError;
 
     use super::*;
@@ -661,6 +892,7 @@ mod tests {
             choice,
             state,
             path: None,
+            by_hand: false,
             chosen: false,
         }
     }
@@ -673,6 +905,16 @@ mod tests {
             .collect();
         rows.push(row_in(Choice::Key(Provider::Anthropic), RowState::NoKey));
         rows
+    }
+
+    /// The row of `provider`'s saved key.
+    fn key_row(provider: Provider) -> Row {
+        row_in(
+            Choice::Key(provider),
+            RowState::Key {
+                ending: "ab12".into(),
+            },
+        )
     }
 
     #[test]
@@ -776,17 +1018,9 @@ mod tests {
 
     #[test]
     fn the_key_s_row_names_its_provider_only_when_both_have_keys() {
-        let key = |provider| {
-            row_in(
-                Choice::Key(provider),
-                RowState::Key {
-                    ending: "ab12".into(),
-                },
-            )
-        };
-        let one = [key(Provider::Openai)];
+        let one = [key_row(Provider::Openai)];
         assert_eq!(row_name(&one[0], &one), "API key");
-        let both = [key(Provider::Anthropic), key(Provider::Openai)];
+        let both = [key_row(Provider::Anthropic), key_row(Provider::Openai)];
         assert_eq!(row_name(&both[0], &both), "Anthropic API key");
         assert_eq!(row_name(&both[1], &both), "OpenAI API key");
         let none = rows_in(&RowState::SignedIn);
@@ -797,20 +1031,222 @@ mod tests {
     #[test]
     fn the_body_is_as_tall_as_what_it_shows() {
         let form = KeyForm::default();
-        let off = lines(false, 4, &form);
+        let errors = RowErrors::default();
+        let rows = [
+            row_in(Choice::Tool(Tool::Claude), RowState::SignedIn),
+            row_in(Choice::Tool(Tool::Codex), RowState::SignedIn),
+            key_row(Provider::Anthropic),
+            key_row(Provider::Openai),
+        ];
+        let off = lines(false, &rows, &errors, &form);
         assert_eq!(off, [Line::Switch, Line::Intro]);
-        let three = body_height(&lines(true, 3, &form));
-        let four = body_height(&lines(true, 4, &form));
+        let three = body_height(&lines(true, &rows[..3], &errors, &form));
+        let four = body_height(&lines(true, &rows, &errors, &form));
         assert!(body_height(&off) < three);
         assert_eq!(four - three, LINE.line_height, "a row more is a line more");
         let mut open = KeyForm::default();
         open.open(Provider::Anthropic);
-        let with_form = body_height(&lines(true, 3, &open));
+        let with_form = body_height(&lines(true, &rows[..3], &errors, &open));
         assert!(with_form > three);
         open.set_error("Enter a key.".into());
         assert_eq!(
-            body_height(&lines(true, 3, &open)) - with_form,
+            body_height(&lines(true, &rows[..3], &errors, &open)) - with_form,
             ERROR_ABOVE + LINE.line_height
+        );
+    }
+
+    #[test]
+    fn a_row_that_says_a_sentence_has_its_links_on_the_line_under_it() {
+        let form = KeyForm::default();
+        let mut errors = RowErrors::default();
+        let mut rows = rows_in(&RowState::SignedIn);
+        let plain = lines(true, &rows, &errors, &form);
+        assert_eq!(
+            plain,
+            [
+                Line::Switch,
+                Line::Intro,
+                Line::Row(0),
+                Line::Row(1),
+                Line::Row(2),
+                Line::Test,
+                Line::LookAgain
+            ]
+        );
+
+        // How to sign in is a sentence, and `Choose…` goes under it.
+        rows[1].state = RowState::NotSignedIn;
+        let signed_out = lines(true, &rows, &errors, &form);
+        assert_eq!(signed_out[3..5], [Line::Row(1), Line::Links(1)]);
+        assert_eq!(
+            body_height(&signed_out) - body_height(&plain),
+            LINE.line_height
+        );
+
+        // So is what went wrong, when the row has links at all.
+        rows[1].state = RowState::NotFound;
+        assert_eq!(lines(true, &rows, &errors, &form), plain);
+        errors
+            .paths
+            .insert(Tool::Codex, "That isn't a program Email can run.".into());
+        assert_eq!(
+            lines(true, &rows, &errors, &form)[3..5],
+            [Line::Row(1), Line::Links(1)]
+        );
+        errors
+            .paths
+            .insert(Tool::Claude, "That isn't a program Email can run.".into());
+        assert!(
+            !lines(true, &rows, &errors, &form).contains(&Line::Links(0)),
+            "a signed-in row found by the search has no link to move"
+        );
+    }
+
+    #[test]
+    fn a_row_s_links_follow_from_what_it_says() {
+        let named = |row: &Row, rows: &[Row]| -> Vec<&'static str> {
+            row_links(row, rows)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect()
+        };
+        let claude = Choice::Tool(Tool::Claude);
+        // Every tool row that isn't signed in can be pointed at by hand.
+        for state in [
+            RowState::NotFound,
+            RowState::NotSignedIn,
+            RowState::CouldNotCheck,
+        ] {
+            let mut row = row_in(claude, state.clone());
+            assert_eq!(
+                row_links(&row, &[]),
+                [(CHOOSE, Event::ChoosePath(Tool::Claude))],
+                "{state:?}"
+            );
+            // And one that already was can be changed, or go back to what Email finds.
+            row.by_hand = true;
+            assert_eq!(
+                row_links(&row, &[]),
+                [
+                    (CHOOSE, Event::ChoosePath(Tool::Claude)),
+                    (USE_FOUND, Event::ClearPath(Tool::Claude))
+                ],
+                "{state:?}"
+            );
+        }
+        let mut signed_in = row_in(claude, RowState::SignedIn);
+        assert!(row_links(&signed_in, &[]).is_empty());
+        signed_in.by_hand = true;
+        assert_eq!(
+            row_links(&signed_in, &[]),
+            [(USE_FOUND, Event::ClearPath(Tool::Claude))]
+        );
+        assert!(row_links(&row_in(claude, RowState::Unchecked), &[]).is_empty());
+
+        // The keys.
+        let none = rows_in(&RowState::SignedIn);
+        assert_eq!(named(&none[2], &none), [ADD_KEY]);
+        let one = [key_row(Provider::Openai)];
+        assert_eq!(
+            row_links(&one[0], &one),
+            [
+                (REPLACE, Event::ReplaceKey(Provider::Openai)),
+                (REMOVE, Event::RemoveKey(Provider::Openai)),
+                (ADD_KEY, Event::AddKey)
+            ]
+        );
+        let both = [key_row(Provider::Anthropic), key_row(Provider::Openai)];
+        assert_eq!(named(&both[0], &both), [REPLACE, REMOVE]);
+        assert_eq!(named(&both[1], &both), [REPLACE, REMOVE]);
+    }
+
+    #[test]
+    fn add_key_opens_on_the_provider_with_no_key() {
+        let none = rows_in(&RowState::SignedIn);
+        assert_eq!(provider_to_add(&none), Provider::Anthropic);
+        assert_eq!(
+            provider_to_add(&[key_row(Provider::Anthropic)]),
+            Provider::Openai
+        );
+        assert_eq!(
+            provider_to_add(&[key_row(Provider::Openai)]),
+            Provider::Anthropic
+        );
+        // With both saved there is no `Add key` to ask.
+        let both = [key_row(Provider::Anthropic), key_row(Provider::Openai)];
+        assert_eq!(provider_to_add(&both), Provider::Anthropic);
+    }
+
+    #[test]
+    fn links_are_kept_whole_and_the_path_gives_way() {
+        // Room for everything: each part a gap after the one before.
+        let roomy = spread(170.0, 486.0, 52.0, &[130.0]);
+        assert_eq!(
+            roomy,
+            Spread {
+                state_room: 316.0 - 138.0,
+                links: vec![230.0],
+                path: Some((368.0, 118.0)),
+            }
+        );
+        // No links: the path follows what the row says.
+        assert_eq!(
+            spread(170.0, 486.0, 52.0, &[]).path,
+            Some((230.0, 486.0 - 230.0))
+        );
+
+        // Whatever the widths, nothing runs into anything else or past the right edge.
+        for state in [0.0, 52.0, 110.0, 300.0, 900.0] {
+            for links in [&[][..], &[50.0], &[50.0, 130.0], &[48.0, 48.0, 46.0]] {
+                let placed = spread(170.0, 486.0, state, links);
+                let mut edge = 170.0 + state.min(placed.state_room);
+                assert!(placed.state_room >= 0.0);
+                for (left, width) in placed.links.iter().zip(links) {
+                    assert!(*left >= edge + LINK_GAP, "{state} {links:?}");
+                    edge = left + width;
+                    assert!(edge <= 486.0, "{state} {links:?}");
+                }
+                if let Some((left, room)) = placed.path {
+                    assert!(left >= edge + LINK_GAP, "{state} {links:?}");
+                    assert!(room > 0.0 && left + room <= 486.0, "{state} {links:?}");
+                }
+            }
+        }
+        // What the row says is what is cut for the links, and then the path isn't there.
+        let tight = spread(170.0, 486.0, 300.0, &[50.0, 130.0]);
+        assert_eq!(tight.state_room, 316.0 - 58.0 - 138.0);
+        assert_eq!(tight.path, None);
+    }
+
+    #[test]
+    fn a_default_that_can_t_be_picked_is_still_marked_as_the_default() {
+        let claude = Choice::Tool(Tool::Claude);
+        let mut signed_out = row_in(claude, RowState::NotSignedIn);
+        assert_eq!(
+            mark(&signed_out),
+            Mark {
+                dot: false,
+                dimmed: true
+            }
+        );
+        signed_out.chosen = true;
+        assert_eq!(
+            mark(&signed_out),
+            Mark {
+                dot: true,
+                dimmed: true
+            },
+            "requests still go to it"
+        );
+        assert_eq!(pick(&signed_out), None, "and it still can't be picked");
+        let mut signed_in = row_in(claude, RowState::SignedIn);
+        signed_in.chosen = true;
+        assert_eq!(
+            mark(&signed_in),
+            Mark {
+                dot: true,
+                dimmed: false
+            }
         );
     }
 
@@ -834,6 +1270,28 @@ mod tests {
         texts
     }
 
+    /// The centre of every chosen row's dot a frame painted.
+    fn chosen_dots(shapes: &[egui::epaint::ClippedShape]) -> Vec<Pos2> {
+        fn collect(shape: &egui::Shape, dots: &mut Vec<Pos2>) {
+            match shape {
+                egui::Shape::Circle(circle) if circle.fill == CHOSEN_DOT => {
+                    dots.push(circle.center);
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, dots);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut dots = Vec::new();
+        for clipped in shapes {
+            collect(&clipped.shape, &mut dots);
+        }
+        dots
+    }
+
     /// The window the dialog is drawn in for `lines`: its card's top is at 100, so its body's
     /// top left is at 257, 140.
     fn window(lines: &[Line]) -> Rect {
@@ -842,67 +1300,219 @@ mod tests {
     }
 
     const BODY: Pos2 = pos2(257.0, 140.0);
+    /// The body is in the middle of the window.
+    const BODY_WIDTH: f32 = 1000.0 - 2.0 * BODY.x;
 
-    /// Draws the dialog for a frame per event in `events` and returns what was done in it and
-    /// every text the last frame painted.
-    fn frames(on: bool, rows: &[Row], events: Vec<egui::Event>) -> (Option<Event>, Vec<String>) {
-        let ctx = Context::default();
-        exo_ui::install(&ctx).expect("the system fonts load");
-        let mut form = KeyForm::default();
-        let area = window(&lines(on, rows.len(), &form));
-        let path_errors = BTreeMap::new();
-        let mut done = None;
-        let mut painted = Vec::new();
-        // The dialog's first frame only measures it, so two still frames come first.
-        let still = vec![egui::Event::PointerMoved(Pos2::ZERO); 2];
-        for event in still.into_iter().chain(events) {
+    /// The dialog and what it shows, drawn a frame at a time.
+    struct Page {
+        ctx: Context,
+        on: bool,
+        rows: Vec<Row>,
+        tested: Tested,
+        form: KeyForm,
+        errors: RowErrors,
+        area: Rect,
+    }
+
+    impl Page {
+        /// The dialog with AI `on` and `rows`, before its first frame.
+        fn new(on: bool, rows: &[Row]) -> Page {
+            let ctx = Context::default();
+            exo_ui::install(&ctx).expect("the system fonts load");
+            let mut page = Page {
+                ctx,
+                on,
+                rows: rows.to_vec(),
+                tested: Tested::Never,
+                form: KeyForm::default(),
+                errors: RowErrors::default(),
+                area: Rect::ZERO,
+            };
+            page.fit();
+            page
+        }
+
+        /// The dialog with AI on and `rows`, drawn and still.
+        fn shown(rows: &[Row]) -> Page {
+            let mut page = Page::new(true, rows);
+            page.settle();
+            page
+        }
+
+        fn lines(&self) -> Vec<Line> {
+            lines(self.on, &self.rows, &self.errors, &self.form)
+        }
+
+        /// Sizes the window for what the dialog shows now, which keeps the body where
+        /// [`BODY`] says.
+        fn fit(&mut self) {
+            self.area = window(&self.lines());
+        }
+
+        /// Draws a frame with `events`, at `time` when the test says what time it is. Returns
+        /// what was done in the dialog and what the frame painted.
+        fn frame_at(
+            &mut self,
+            events: Vec<egui::Event>,
+            time: Option<f64>,
+        ) -> (Option<Event>, Vec<egui::epaint::ClippedShape>) {
+            let modifiers = events
+                .iter()
+                .find_map(|event| match event {
+                    egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
             let input = egui::RawInput {
-                screen_rect: Some(area),
-                events: vec![event],
+                screen_rect: Some(self.area),
+                events,
+                modifiers,
+                time,
                 ..Default::default()
             };
+            let (ctx, area) = (self.ctx.clone(), self.area);
+            let mut done = None;
             let mut output = ctx.run_ui(input, |ui| {
                 let view = View {
-                    on,
-                    rows,
-                    tested: &Tested::Never,
-                    form: &mut form,
-                    path_errors: &path_errors,
+                    on: self.on,
+                    rows: &self.rows,
+                    looking: false,
+                    tested: &self.tested,
+                    form: &mut self.form,
+                    errors: &self.errors,
                 };
                 if let Some(event) = dialog(ui.ctx(), area, true, view).inner.flatten() {
                     done = Some(event);
                 }
             });
-            painted = texts(&std::mem::take(&mut output.shapes));
+            let shapes = std::mem::take(&mut output.shapes);
             output.drop_without_applying_deltas();
+            (done, shapes)
+        }
+
+        fn frame(
+            &mut self,
+            events: Vec<egui::Event>,
+        ) -> (Option<Event>, Vec<egui::epaint::ClippedShape>) {
+            self.frame_at(events, None)
+        }
+
+        /// The dialog's first frame only measures it, and a field takes the keyboard the frame
+        /// after it asks, so a few still frames come before anything is done.
+        fn settle(&mut self) {
+            for _ in 0..3 {
+                self.frame(vec![egui::Event::PointerMoved(Pos2::ZERO)]);
+            }
+        }
+
+        /// Clicks at `at` and returns what that did.
+        fn click(&mut self, at: Pos2) -> Option<Event> {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut done = None;
+            for event in [egui::Event::PointerMoved(at), button(true), button(false)] {
+                done = self.frame(vec![event]).0.or(done);
+            }
+            done
+        }
+
+        /// Every text the dialog paints, still.
+        fn painted(&mut self) -> Vec<String> {
+            texts(&self.frame(vec![egui::Event::PointerMoved(Pos2::ZERO)]).1)
+        }
+
+        /// The top of `line`.
+        fn top(&self, line: Line) -> f32 {
+            let mut y = BODY.y;
+            for each in self.lines() {
+                y += each.above();
+                if each == line {
+                    return y;
+                }
+                y += each.height();
+            }
+            panic!("the dialog has no {line:?}");
+        }
+
+        /// The middle of row `index`'s radio.
+        fn radio(&self, index: usize) -> Pos2 {
+            let top = self.top(Line::Row(index));
+            pos2(BODY.x + RADIO / 2.0, top + RADIO_TOP + RADIO / 2.0)
+        }
+
+        /// The middle of row `index`'s link reading `text`. Call once the dialog has been
+        /// drawn, when the fonts are there to measure with.
+        fn link(&self, index: usize, text: &str) -> Pos2 {
+            let row = &self.rows[index];
+            let links = row_links(row, &self.rows);
+            let nth = links
+                .iter()
+                .position(|(link, _)| *link == text)
+                .unwrap_or_else(|| panic!("row {index} has no {text}"));
+            let widths: Vec<f32> = links
+                .iter()
+                .map(|(link, _)| LINE.width(&self.ctx, link))
+                .collect();
+            let refused = self.errors.of(row);
+            let left = BODY.x + STATE_LEFT;
+            if links_below(row, &self.rows, refused.is_some()) {
+                let before: f32 = widths[..nth].iter().map(|width| width + LINK_GAP).sum();
+                let top = self.top(Line::Links(index));
+                return pos2(left + before + widths[nth] / 2.0, top + 10.0);
+            }
+            let state = refused.map_or_else(|| state_text(row), str::to_owned);
+            let state = LINE.width(&self.ctx, &state);
+            let placed = spread(left, BODY.x + BODY_WIDTH, state, &widths);
+            let top = self.top(Line::Row(index));
+            pos2(placed.links[nth] + widths[nth] / 2.0, top + 10.0)
+        }
+
+        /// The middle of the key form's `Cancel`.
+        fn cancel(&self) -> Pos2 {
+            let error = self.form.error.is_some();
+            let save = DialogAction::new("Save", ActionKind::Primary).width(&self.ctx);
+            let cancel = DialogAction::new("Cancel", ActionKind::Plain).width(&self.ctx);
+            let error_height = if error {
+                ERROR_ABOVE + LINE.line_height
+            } else {
+                0.0
+            };
+            let top = self.top(Line::Form { error })
+                + LINE.line_height
+                + FIELD_ABOVE
+                + LINE.line_height
+                + 1.0
+                + error_height
+                + ACTIONS_ABOVE;
+            pos2(
+                BODY.x + BODY_WIDTH - save - ACTIONS_GAP - cancel / 2.0,
+                top + DIALOG_ACTION_HEIGHT / 2.0,
+            )
+        }
+
+        /// The key field's id, as the form draws it.
+        fn field(&self) -> Id {
+            exo_ui::id(&self.ctx, "ai-key-input")
+        }
+    }
+
+    /// Draws the dialog for a frame per event in `events` and returns what was done in it and
+    /// every text the last frame painted.
+    fn frames(on: bool, rows: &[Row], events: Vec<egui::Event>) -> (Option<Event>, Vec<String>) {
+        let mut page = Page::new(on, rows);
+        page.settle();
+        let mut done = None;
+        let mut painted = Vec::new();
+        for event in events {
+            let (event, shapes) = page.frame(vec![event]);
+            done = event.or(done);
+            painted = texts(&shapes);
         }
         (done, painted)
-    }
-
-    /// Clicks at `at` on the dialog with AI on and `rows`.
-    fn click(rows: &[Row], at: Pos2) -> Option<Event> {
-        let button = |pressed| egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        frames(
-            true,
-            rows,
-            vec![egui::Event::PointerMoved(at), button(true), button(false)],
-        )
-        .0
-    }
-
-    /// Where row `index`'s radio is.
-    fn radio(index: usize) -> Pos2 {
-        let above = SWITCH_ABOVE
-            + DIALOG_SWITCH_ROW_HEIGHT
-            + INTRO_ABOVE
-            + LINE.line_height
-            + SECTION_ABOVE;
-        BODY + vec2(RADIO / 2.0, above + index as f32 * LINE.line_height + 10.0)
     }
 
     #[test]
@@ -924,14 +1534,15 @@ mod tests {
     fn a_row_that_isn_t_signed_in_can_t_be_chosen() {
         let mut rows = rows_in(&RowState::SignedIn);
         rows[1].state = RowState::NotSignedIn;
-        assert_eq!(click(&rows, radio(1)), None, "not signed in");
+        let mut page = Page::shown(&rows);
+        assert_eq!(page.click(page.radio(1)), None, "not signed in");
         assert_eq!(
-            click(&rows, radio(0)),
+            page.click(page.radio(0)),
             Some(Event::Choose(rows[0].choice)),
             "the signed-in row above it takes the click"
         );
         let last = rows.len() - 1;
-        assert_eq!(click(&rows, radio(last)), None, "no key saved");
+        assert_eq!(page.click(page.radio(last)), None, "no key saved");
         // The rule itself, without a frame.
         assert_eq!(pick(&rows[1]), None);
         assert_eq!(pick(&rows[0]), Some(Event::Choose(rows[0].choice)));
@@ -954,5 +1565,313 @@ mod tests {
         };
         let events = vec![egui::Event::PointerMoved(at), button(true), button(false)];
         assert_eq!(frames(false, &rows, events).0, Some(Event::SetOn(true)));
+    }
+
+    #[test]
+    fn a_default_that_signed_out_is_drawn_chosen_and_dimmed() {
+        let mut rows = rows_in(&RowState::SignedIn);
+        rows[1].state = RowState::NotSignedIn;
+        rows[1].chosen = true;
+        let mut page = Page::shown(&rows);
+        let (_, shapes) = page.frame(vec![egui::Event::PointerMoved(Pos2::ZERO)]);
+        let dots = chosen_dots(&shapes);
+        let radio = page.radio(1);
+        assert_eq!(dots.len(), 1, "{dots:?}");
+        assert!((dots[0] - radio).length() < 0.5, "{dots:?} {radio:?}");
+        // It is still not one to click.
+        assert_eq!(page.click(radio), None);
+
+        // No row is drawn chosen when none is.
+        rows[1].chosen = false;
+        let mut page = Page::shown(&rows);
+        let (_, shapes) = page.frame(vec![egui::Event::PointerMoved(Pos2::ZERO)]);
+        assert!(chosen_dots(&shapes).is_empty());
+    }
+
+    #[test]
+    fn the_links_and_buttons_do_what_they_say() {
+        // A tool that wasn't found, one that isn't signed in, and no key.
+        let mut rows = rows_in(&RowState::NotFound);
+        rows[1].state = RowState::NotSignedIn;
+        let mut page = Page::shown(&rows);
+        assert_eq!(
+            page.click(page.link(0, CHOOSE)),
+            Some(Event::ChoosePath(Tool::Claude))
+        );
+        assert_eq!(
+            page.click(page.link(1, CHOOSE)),
+            Some(Event::ChoosePath(Tool::Codex)),
+            "on the line under how to sign in"
+        );
+        assert_eq!(page.click(page.link(2, ADD_KEY)), Some(Event::AddKey));
+        let look_again = pos2(BODY.x + 5.0, page.top(Line::LookAgain) + 10.0);
+        assert_eq!(page.click(look_again), Some(Event::LookAgain));
+        let test = pos2(
+            BODY.x + 5.0,
+            page.top(Line::Test) + DIALOG_ACTION_HEIGHT / 2.0,
+        );
+        assert_eq!(page.click(test), Some(Event::Test));
+        // While a test runs, `Test` does nothing.
+        page.tested = Tested::Running;
+        assert_eq!(page.click(test), None);
+
+        // Tools pointed at by hand, whatever they say.
+        for state in [
+            RowState::SignedIn,
+            RowState::NotSignedIn,
+            RowState::CouldNotCheck,
+            RowState::NotFound,
+        ] {
+            let mut rows = rows_in(&state);
+            rows[0].by_hand = true;
+            rows[0].path = Some("/Users/maya/My Tools/a long folder name/claude nightly".into());
+            let mut page = Page::shown(&rows);
+            assert_eq!(
+                page.click(page.link(0, USE_FOUND)),
+                Some(Event::ClearPath(Tool::Claude)),
+                "{state:?}"
+            );
+            if state != RowState::SignedIn {
+                assert_eq!(
+                    page.click(page.link(0, CHOOSE)),
+                    Some(Event::ChoosePath(Tool::Claude)),
+                    "{state:?}"
+                );
+            }
+        }
+
+        // One key saved: it can be replaced or removed, and the other provider's added.
+        let mut rows = rows_in(&RowState::SignedIn);
+        rows[2] = key_row(Provider::Openai);
+        let mut page = Page::shown(&rows);
+        assert_eq!(
+            page.click(page.link(2, REPLACE)),
+            Some(Event::ReplaceKey(Provider::Openai))
+        );
+        assert_eq!(
+            page.click(page.link(2, REMOVE)),
+            Some(Event::RemoveKey(Provider::Openai))
+        );
+        assert_eq!(page.click(page.link(2, ADD_KEY)), Some(Event::AddKey));
+
+        // Both saved: each row's own.
+        rows[2] = key_row(Provider::Anthropic);
+        rows.push(key_row(Provider::Openai));
+        let mut page = Page::shown(&rows);
+        assert_eq!(
+            page.click(page.link(3, REMOVE)),
+            Some(Event::RemoveKey(Provider::Openai))
+        );
+        assert_eq!(
+            page.click(page.link(2, REPLACE)),
+            Some(Event::ReplaceKey(Provider::Anthropic))
+        );
+        assert!(!page.painted().iter().any(|text| text == ADD_KEY));
+    }
+
+    #[test]
+    fn a_signed_in_tool_chosen_by_hand_shows_its_path_and_the_way_back() {
+        let mut rows = rows_in(&RowState::SignedIn);
+        rows[0].by_hand = true;
+        rows[0].path = Some("/opt/tools/claude".into());
+        let mut page = Page::shown(&rows);
+        let painted = page.painted();
+        assert!(painted.iter().any(|text| text == USE_FOUND), "{painted:?}");
+        assert!(
+            painted.iter().any(|text| text.ends_with("tools/claude")),
+            "{painted:?}"
+        );
+        // A row found by the search has no such link.
+        rows[0].by_hand = false;
+        let painted = Page::shown(&rows).painted();
+        assert!(!painted.iter().any(|text| text == USE_FOUND), "{painted:?}");
+    }
+
+    /// A Keychain that has a key and won't let it go.
+    struct Locked;
+
+    impl exo_ai::KeyStore for Locked {
+        fn get(&self, _: Provider) -> Result<Option<String>, exo_ai::KeyError> {
+            Ok(Some("sk-test-0123456789ab12".to_owned()))
+        }
+
+        fn set(&self, _: Provider, _: &str) -> Result<(), exo_ai::KeyError> {
+            Ok(())
+        }
+
+        fn delete(&self, _: Provider) -> Result<(), exo_ai::KeyError> {
+            Err(exo_ai::KeyError::Store("the keychain is locked".into()))
+        }
+    }
+
+    #[test]
+    fn a_key_that_can_t_be_removed_says_so_on_its_row() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Nothing is written there: AI stays off, and a key isn't kept in a file.
+        let nowhere = std::env::temp_dir().join(format!(
+            "exo-ai-page-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let ai = exo_ai::Ai::load(exo_ai::Config {
+            state: nowhere.join("state"),
+            home: nowhere.clone(),
+            user: "maya".to_owned(),
+            folders: Vec::new(),
+            keys: Arc::new(Locked),
+            endpoints: exo_ai::Endpoints::mock("http://127.0.0.1:1"),
+            runtime: runtime.handle().clone(),
+            status_limit: std::time::Duration::from_secs(1),
+            ask_limit: std::time::Duration::from_secs(1),
+            changed: Arc::new(|| {}),
+        });
+        ai.save_key(Provider::Openai, "sk-test-0123456789ab12")
+            .unwrap();
+        let key = Choice::Key(Provider::Openai);
+        let shown = |ai: &exo_ai::Ai| ai.rows().into_iter().find(|row| row.choice == key);
+        assert!(shown(&ai).is_some());
+
+        let mut state = State::default();
+        state.remove_key(&ai, Provider::Openai);
+        assert_eq!(
+            state.errors.keys.get(&Provider::Openai).map(String::as_str),
+            Some(KEY_NOT_REMOVED)
+        );
+        assert!(shown(&ai).is_some(), "the key is still there, and shown");
+
+        // The row says so in place of the key's ending, with its links under it.
+        let rows = ai.rows();
+        let index = rows.iter().position(|row| row.choice == key).unwrap();
+        let mut page = Page::new(true, &rows);
+        page.errors
+            .keys
+            .insert(Provider::Openai, KEY_NOT_REMOVED.to_owned());
+        page.fit();
+        page.settle();
+        let painted = page.painted();
+        assert!(
+            painted.iter().any(|text| text == KEY_NOT_REMOVED),
+            "{painted:?}"
+        );
+        assert!(
+            !painted.iter().any(|text| text.starts_with("Key ending")),
+            "{painted:?}"
+        );
+        assert!(page.lines().contains(&Line::Links(index)));
+        assert_eq!(
+            page.click(page.link(index, REMOVE)),
+            Some(Event::RemoveKey(Provider::Openai)),
+            "it can be tried again"
+        );
+    }
+
+    /// The key form open on a page with AI on, drawn, with the keyboard in its field.
+    fn form_page() -> Page {
+        let mut page = Page::new(true, &rows_in(&RowState::SignedIn));
+        page.form.open(Provider::Anthropic);
+        page.fit();
+        page.settle();
+        page
+    }
+
+    #[test]
+    fn a_typed_key_is_painted_as_dots_and_never_as_itself() {
+        let typed = "zq7-XKJ9";
+        let mut page = form_page();
+        let mut painted = Vec::new();
+        // A character a frame, as typing is, and every frame is looked at.
+        for c in typed.chars() {
+            let (_, shapes) = page.frame(vec![egui::Event::Text(c.to_string())]);
+            painted.extend(texts(&shapes));
+        }
+        painted.extend(page.painted());
+        assert_eq!(page.form.typed(), typed, "the field has the keyboard");
+
+        assert!(
+            painted.iter().any(|text| *text == dots(typed)),
+            "{painted:?}"
+        );
+        for text in &painted {
+            for at in 0..typed.len() - 1 {
+                let pair = &typed[at..at + 2];
+                assert!(
+                    !text.contains(pair),
+                    "{pair} of the key was painted: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn undo_never_brings_back_a_key_that_was_typed() {
+        let typed = "zq7-XKJ9";
+        let mut page = form_page();
+        let field = page.field();
+
+        // Typed, left alone long enough for egui to keep it as something to undo to, and typed
+        // on.
+        page.frame_at(vec![egui::Event::Text(typed.to_owned())], Some(10.0));
+        assert_eq!(page.form.typed(), typed, "the field has the keyboard");
+        page.frame_at(Vec::new(), Some(12.0));
+        page.frame_at(vec![egui::Event::Text("w".to_owned())], Some(12.1));
+        assert_eq!(page.form.typed(), "zq7-XKJ9w");
+
+        // Cancel, as the page carries it out.
+        let cancel = page.cancel();
+        assert_eq!(page.click(cancel), Some(Event::CancelKey));
+        page.form.close();
+        assert_eq!(page.form.typed(), "");
+        assert!(
+            egui::TextEdit::load_state(&page.ctx, field).is_none(),
+            "egui still keeps the field's state"
+        );
+
+        // Open again, and Undo with the keyboard in the field.
+        page.form.open(Provider::Anthropic);
+        page.frame_at(Vec::new(), Some(13.0));
+        page.frame_at(Vec::new(), Some(13.1));
+        let undo = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: Some(egui::Key::Z),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        page.frame_at(vec![undo], Some(13.2));
+        page.frame_at(Vec::new(), Some(13.3));
+        assert_eq!(page.form.typed(), "", "Undo brought the key back");
+
+        // The field does take what is typed now, so Undo did reach it.
+        page.frame_at(vec![egui::Event::Text("k".to_owned())], Some(13.4));
+        assert_eq!(page.form.typed(), "k");
+    }
+
+    #[test]
+    fn egui_keeps_nothing_of_the_key_once_the_form_is_gone() {
+        let typed = "zq7-XKJ9";
+        // Closed.
+        let mut page = form_page();
+        page.frame(vec![egui::Event::Text(typed.to_owned())]);
+        page.painted();
+        assert_eq!(page.form.typed(), typed);
+        assert!(egui::TextEdit::load_state(&page.ctx, page.field()).is_some());
+        page.form.close();
+        assert!(egui::TextEdit::load_state(&page.ctx, page.field()).is_none());
+
+        // Opened on another provider, as `Replace` does while it is open.
+        let mut page = form_page();
+        page.frame(vec![egui::Event::Text(typed.to_owned())]);
+        page.form.open(Provider::Openai);
+        assert!(egui::TextEdit::load_state(&page.ctx, page.field()).is_none());
+
+        // Dropped while open, as when the dialog's state is made anew.
+        let mut page = form_page();
+        page.frame(vec![egui::Event::Text(typed.to_owned())]);
+        let (ctx, field) = (page.ctx.clone(), page.field());
+        assert!(egui::TextEdit::load_state(&ctx, field).is_some());
+        page.form = KeyForm::default();
+        assert!(egui::TextEdit::load_state(&ctx, field).is_none());
     }
 }
