@@ -52,6 +52,12 @@ pub(super) struct ScrollState {
     pub(super) reveal_draft: Option<String>,
     /// Whether the draft being typed in showed when last looked at.
     pub(super) draft_was_in_view: bool,
+    /// The wheel scrolled the draft being typed in out of its place at the bottom, when the draft
+    /// had had this many changes and the thread's drafts were this tall together. The thread then
+    /// stays where the wheel left it, to read while replying, until the draft changes or the
+    /// drafts' height does. Moving the caret alone, or text still being composed (IME), leaves
+    /// the thread where it is.
+    pub(super) draft_let_go: Option<(u64, f32)>,
     /// Scroll to the end once everything is measured (a reply was just sent).
     pub(super) reveal_end: bool,
     /// A note to bring into view on the next frame.
@@ -352,19 +358,36 @@ impl ThreadView {
         self.animate_over(to, DRAFT_SCROLL_DURATION);
     }
 
-    /// Keeps the focused draft's bottom 28px above the messages' bottom.
-    pub(super) fn keep_draft_in_view(&mut self, drafts: &HashMap<String, f32>) {
-        let viewport = self.scroll_state.viewport;
-        let bottom = self
-            .items
+    /// The lowest bottom of the messages with a draft under them, in the content.
+    fn drafts_bottom(&self, drafts: &HashMap<String, f32>) -> Option<f32> {
+        self.items
             .iter()
             .zip(&self.scroll_state.tops)
             .filter(|(item, _)| drafts.get(&item.id).is_some_and(|height| *height > 0.0))
             .map(|(_, (top, height))| top + height)
-            .fold(f32::NEG_INFINITY, f32::max);
-        if bottom.is_finite() && bottom > self.scroll_state.scroll + viewport - DRAFT_MARGIN_BOTTOM
-        {
-            self.scroll_state.scroll = self.clamp_scroll(bottom - viewport + DRAFT_MARGIN_BOTTOM);
+            .reduce(f32::max)
+    }
+
+    /// Where the thread scrolls to keep the drafts' bottom 28px above the messages' bottom, when
+    /// it is lower than that.
+    fn draft_scroll(&self, drafts: &HashMap<String, f32>) -> Option<f32> {
+        let viewport = self.scroll_state.viewport;
+        self.drafts_bottom(drafts)
+            .filter(|bottom| *bottom > self.scroll_state.scroll + viewport - DRAFT_MARGIN_BOTTOM)
+            .map(|bottom| self.clamp_scroll(bottom - viewport + DRAFT_MARGIN_BOTTOM))
+    }
+
+    /// Whether the drafts' bottom is lower than where [`Self::keep_draft_in_view`] keeps it, by
+    /// more than the scroll's rounding to a device pixel.
+    fn draft_bottom_below_view(&self, drafts: &HashMap<String, f32>) -> bool {
+        self.draft_scroll(drafts)
+            .is_some_and(|to| to > self.scroll_state.scroll + 1.0)
+    }
+
+    /// Keeps the focused draft's bottom 28px above the messages' bottom.
+    pub(super) fn keep_draft_in_view(&mut self, drafts: &HashMap<String, f32>) {
+        if let Some(to) = self.draft_scroll(drafts) {
+            self.scroll_state.scroll = to;
         }
     }
 
@@ -420,6 +443,7 @@ impl ThreadView {
         reveal: Option<egui::Vec2>,
         wheel_y: f32,
         typing: bool,
+        followed: Option<u64>,
         bodies: &Bodies,
         drafts: Option<&crate::compose::Inline<'_>>,
         draft_heights: &HashMap<String, f32>,
@@ -461,7 +485,20 @@ impl ThreadView {
         {
             self.scroll_to_note(&id, all_notes);
         }
-        if typing && self.scroll_state.animation.is_none() {
+        // In the items' order, so the sum is the same from frame to frame.
+        let drafts_height: f32 = self
+            .items
+            .iter()
+            .filter_map(|item| draft_heights.get(&item.id))
+            .sum();
+        let followed = followed.map(|edits| (edits, drafts_height));
+        if self.scroll_state.draft_let_go != followed {
+            self.scroll_state.draft_let_go = None;
+        }
+        if followed.is_some()
+            && self.scroll_state.draft_let_go.is_none()
+            && self.scroll_state.animation.is_none()
+        {
             self.keep_draft_in_view(draft_heights);
         }
         // When the draft being typed in scrolls away, suggest popping it out.
@@ -485,6 +522,7 @@ impl ThreadView {
                 ui.ctx().request_repaint();
             }
         }
+        let mut wheeled = false;
         if ui.rect_contains_pointer(messages) {
             let pointer = ui.input(|input| input.pointer.hover_pos());
             // A reply at its max height scrolls its own body first.
@@ -494,6 +532,7 @@ impl ThreadView {
             if wheel_y != 0.0 && !form {
                 self.scroll_state.animation = None;
                 self.scroll_state.scroll -= wheel_y;
+                wheeled = true;
             }
         }
         if let Some(delta) = reveal.map(|reveal| reveal.y).filter(|delta| *delta != 0.0) {
@@ -503,5 +542,9 @@ impl ThreadView {
         self.scroll_state.scroll = self.clamp_scroll(self.scroll_state.scroll);
         // Scroll offsets land on device pixels, as Chromium's do.
         self.scroll_state.scroll = (self.scroll_state.scroll * scale).round() / scale;
+        // The wheel lets go of the draft only by moving it from where it's kept.
+        if wheeled && followed.is_some() && self.draft_bottom_below_view(draft_heights) {
+            self.scroll_state.draft_let_go = followed;
+        }
     }
 }

@@ -217,10 +217,15 @@ impl Mail {
             .unwrap_or_default();
         thread.set_chips(chips);
         let region = self.commands.region();
-        let typing = self
+        let focused = self
             .compose
             .focused()
-            .is_some_and(|open| open.thread.as_deref() == Some(thread.id()));
+            .filter(|open| open.thread.as_deref() == Some(thread.id()));
+        let typing = focused.is_some();
+        // The thread keeps a reply typed in under its message in view, not one popped out.
+        let followed = focused
+            .filter(|open| self.compose.popped() != Some(open.id.as_str()))
+            .map(|open| open.sync.edits);
         let detail = thread.shared_detail();
         let mut inline = detail.as_deref().map(|detail| {
             self.compose.inline(
@@ -243,6 +248,7 @@ impl Mail {
             events,
             inline.as_mut(),
             typing,
+            followed,
             &mut self.notes,
         );
         self.show_notes_alone(ui, content, rem, now);
