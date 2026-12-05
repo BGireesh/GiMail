@@ -1,7 +1,7 @@
 //! The AI tools Exo can ask, the half without UI.
 //!
 //! Exo has no AI service of its own. It asks a tool the user already has signed in on this Mac
-//! (Claude Code, Codex or opencode), or a provider directly with an API key the user pasted. This
+//! (Claude Code or Codex), or a provider directly with an API key the user pasted. This
 //! crate finds the tools ([`find`]), remembers the AI settings in `ai.json` in the app's state
 //! folder ([`Saved`]), and holds the types every part of it shares: which tool or key is asked
 //! ([`Choice`]), what is asked ([`Request`]) and how asking fails ([`AiError`]).
@@ -25,6 +25,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const MAX_TEXT: usize = 200_000;
 
 /// A command-line AI tool Exo can run.
+///
+/// opencode was left out on 2026-12-05: tried by hand, `opencode run --agent plan` ran a shell
+/// command and fetched a web page without asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tool {
@@ -32,20 +35,17 @@ pub enum Tool {
     Claude,
     /// Codex.
     Codex,
-    /// opencode.
-    Opencode,
 }
 
 impl Tool {
     /// Every tool, in the order the AI page lists them.
-    pub const ALL: [Tool; 3] = [Tool::Claude, Tool::Codex, Tool::Opencode];
+    pub const ALL: [Tool; 2] = [Tool::Claude, Tool::Codex];
 
     /// The name the user sees.
     pub fn name(self) -> &'static str {
         match self {
             Tool::Claude => "Claude Code",
             Tool::Codex => "Codex",
-            Tool::Opencode => "opencode",
         }
     }
 
@@ -54,7 +54,6 @@ impl Tool {
         match self {
             Tool::Claude => "claude",
             Tool::Codex => "codex",
-            Tool::Opencode => "opencode",
         }
     }
 
@@ -63,7 +62,6 @@ impl Tool {
         match self {
             Tool::Claude => "claude auth login",
             Tool::Codex => "codex login",
-            Tool::Opencode => "opencode auth login",
         }
     }
 }
@@ -111,10 +109,9 @@ pub enum Choice {
 
 impl Choice {
     /// Every choice, in the order the AI page lists them.
-    pub const ALL: [Choice; 5] = [
+    pub const ALL: [Choice; 4] = [
         Choice::Tool(Tool::Claude),
         Choice::Tool(Tool::Codex),
-        Choice::Tool(Tool::Opencode),
         Choice::Key(Provider::Anthropic),
         Choice::Key(Provider::Openai),
     ];
@@ -127,8 +124,7 @@ impl Choice {
         }
     }
 
-    /// The word the choice is saved as: `claude`, `codex`, `opencode`, `anthropic-key` or
-    /// `openai-key`.
+    /// The word the choice is saved as: `claude`, `codex`, `anthropic-key` or `openai-key`.
     pub fn word(self) -> &'static str {
         match self {
             Choice::Tool(tool) => tool.program(),
@@ -197,8 +193,9 @@ impl std::fmt::Debug for Request {
     }
 }
 
-/// Why a request got no answer. What it displays is the sentence the user reads.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Why a request got no answer. What it displays is the sentence the user reads. Its `Debug`
+/// leaves out the reason [`AiError::Failed`] carries.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AiError {
     /// The AI switch is off.
     #[error("AI is off. Turn it on in Settings.")]
@@ -209,7 +206,7 @@ pub enum AiError {
     /// The default's program isn't on this Mac, or its key isn't saved.
     #[error("{} wasn't found on this Mac. Check Settings.", .0.name())]
     NotFound(Choice),
-    /// The tool says it isn't signed in, or the provider refused the key.
+    /// The tool says it isn't signed in, or the provider refused the key (401).
     #[error("{}", not_signed_in(.0))]
     NotSignedIn(Choice),
     /// No answer came within the time a request gets.
@@ -224,6 +221,28 @@ pub enum AiError {
     /// Anything else, with a short reason for the user. The reason is shown, never logged.
     #[error("{} failed: {}", .0.name(), .1)]
     Failed(Choice, String),
+}
+
+/// Shows which variant it is and what was asked. Of [`AiError::Failed`]'s reason it shows only the
+/// length: a tool may repeat the text it was given in its own message, and `Debug` output ends up
+/// in logs.
+impl std::fmt::Debug for AiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AiError::Off => f.write_str("Off"),
+            AiError::NothingChosen => f.write_str("NothingChosen"),
+            AiError::NotFound(choice) => f.debug_tuple("NotFound").field(choice).finish(),
+            AiError::NotSignedIn(choice) => f.debug_tuple("NotSignedIn").field(choice).finish(),
+            AiError::TimedOut(choice) => f.debug_tuple("TimedOut").field(choice).finish(),
+            AiError::TooLong => f.write_str("TooLong"),
+            AiError::Cancelled => f.write_str("Cancelled"),
+            AiError::Failed(choice, reason) => f
+                .debug_tuple("Failed")
+                .field(choice)
+                .field(&format_args!("{} characters", reason.chars().count()))
+                .finish(),
+        }
+    }
 }
 
 /// The sentence for [`AiError::NotSignedIn`], which differs between a tool and a key.
@@ -260,6 +279,18 @@ mod tests {
             Choice::Key(Provider::Anthropic)
         );
         assert!(serde_json::from_str::<Choice>("\"cursor\"").is_err());
+    }
+
+    #[test]
+    fn opencode_is_not_a_tool_or_a_choice() {
+        assert_eq!(Tool::ALL, [Tool::Claude, Tool::Codex]);
+        assert_eq!(Choice::ALL.len(), 4);
+        assert_eq!(Choice::from_word("opencode"), None);
+        assert!(serde_json::from_str::<Choice>("\"opencode\"").is_err());
+        assert!(serde_json::from_str::<Tool>("\"opencode\"").is_err());
+        for tool in Tool::ALL {
+            assert!(!tool.sign_in_hint().contains("opencode"), "{tool:?}");
+        }
     }
 
     #[test]
@@ -303,8 +334,41 @@ mod tests {
             "OpenAI API key wasn't found on this Mac. Check Settings."
         );
         assert_eq!(
-            AiError::TimedOut(Choice::Tool(Tool::Opencode)).to_string(),
-            "opencode took longer than 90 seconds."
+            AiError::TimedOut(Choice::Tool(Tool::Codex)).to_string(),
+            "Codex took longer than 90 seconds."
         );
+    }
+
+    #[test]
+    fn a_failure_s_debug_leaves_its_reason_out() {
+        let failed = AiError::Failed(
+            Choice::Tool(Tool::Codex),
+            "dear maya, see you thursday".to_owned(),
+        );
+        let shown = format!("{failed:?} {:?}", Err::<String, _>(failed.clone()));
+        assert!(
+            !shown.contains("maya") && !shown.contains("thursday"),
+            "{shown}"
+        );
+        assert_eq!(format!("{failed:?}"), "Failed(Tool(Codex), 27 characters)");
+        // What the user reads still has the reason.
+        assert_eq!(
+            failed.to_string(),
+            "Codex failed: dear maya, see you thursday"
+        );
+
+        // The other variants show as they did when `Debug` was derived.
+        let claude = Choice::Tool(Tool::Claude);
+        for (error, shown) in [
+            (AiError::Off, "Off"),
+            (AiError::NothingChosen, "NothingChosen"),
+            (AiError::NotFound(claude), "NotFound(Tool(Claude))"),
+            (AiError::NotSignedIn(claude), "NotSignedIn(Tool(Claude))"),
+            (AiError::TimedOut(claude), "TimedOut(Tool(Claude))"),
+            (AiError::TooLong, "TooLong"),
+            (AiError::Cancelled, "Cancelled"),
+        ] {
+            assert_eq!(format!("{error:?}"), shown);
+        }
     }
 }

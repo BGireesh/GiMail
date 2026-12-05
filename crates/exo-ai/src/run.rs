@@ -5,16 +5,25 @@
 //! together. Nothing here knows which tool it runs; [`crate::tools`] builds the commands.
 
 use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
-/// The most a program may print, standard output and standard error together, in bytes.
+/// The most a program may print to standard output, in bytes. More fails the run.
 pub const MAX_ANSWER: usize = 1 << 20;
+
+/// The most of a program's standard error that is kept, in bytes: its end. What came before is
+/// read and thrown away, and never fails the run. Codex repeats the whole request there before
+/// anything it has to say, so the end is where a failure's reason is.
+pub const MAX_ERROR: usize = 64 * 1024;
+
+/// How long the program's output is still read after the program itself has exited. Something it
+/// started and left running somewhere [`run`] can't kill may hold the output open for good.
+pub const GRACE: Duration = Duration::from_secs(2);
 
 /// How much is read from a pipe at a time.
 const CHUNK: usize = 16 * 1024;
@@ -61,7 +70,8 @@ pub struct Output {
     pub code: Option<i32>,
     /// Everything it printed to standard output.
     pub stdout: Vec<u8>,
-    /// Everything it printed to standard error.
+    /// What it printed to standard error: all of it, or the last [`MAX_ERROR`] bytes from the
+    /// start of a line.
     pub stderr: Vec<u8>,
     /// The folder it ran in, with any file it wrote. Dropping this removes the folder.
     pub dir: tempfile::TempDir,
@@ -87,16 +97,26 @@ pub enum RunError {
     /// The program was still running at the time limit, and was killed.
     #[error("the program took too long")]
     TimedOut,
-    /// The program printed more than [`MAX_ANSWER`], and was killed.
+    /// The program printed more than [`MAX_ANSWER`] to standard output, and was killed.
     #[error("the program printed too much")]
     TooMuch,
+    /// The program started, and how it ended couldn't be learned.
+    #[error("the program couldn't be waited for: {0}")]
+    Wait(#[source] std::io::Error),
 }
 
-/// Runs `program` in a new empty folder with only `env`'s three variables, in its own process group.
-/// Dropping the future, a timeout, or too much output kills the group.
+/// Runs `program` in a new empty folder only this user can open, with only `env`'s three
+/// variables, in its own process group. Dropping the future, a timeout, or too much output kills
+/// the group.
+///
+/// `limit` is how long the program has to exit. Once it has, whatever is left of its group is
+/// killed, and what it printed is read for at most [`GRACE`] more: a program it started in a
+/// group of its own can keep the output open, and that must not turn a finished answer into a
+/// timeout.
 pub async fn run(program: Program, env: &Env, limit: Duration) -> Result<Output, RunError> {
     let dir = tempfile::Builder::new()
         .prefix("exo-ai-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .map_err(RunError::Start)?;
 
@@ -123,64 +143,136 @@ pub async fn run(program: Program, env: &Env, limit: Duration) -> Result<Output,
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let printed = AtomicUsize::new(0);
+    // What is read lives out here, so it is still there when the reading is given up on.
+    let mut printed = Vec::new();
+    let mut complained = Vec::new();
 
-    let work = async {
+    let status = {
         let feed = async {
             if let (Some(mut pipe), Some(text)) = (stdin, program.stdin.as_deref()) {
                 // A program that exits without reading closes the pipe. That isn't a failure.
                 let _ = pipe.write_all(text.as_bytes()).await;
                 let _ = pipe.shutdown().await;
             }
-            Ok::<(), RunError>(())
         };
-        let exit = async {
-            let status = child.wait().await.map_err(RunError::Start)?;
-            // Anything the program left running still holds the pipes open. Kill it now, while
-            // the group's number can't have been given to another program.
-            group.kill();
-            Ok::<_, RunError>(status)
+        let reads = async {
+            tokio::try_join!(
+                read_answer(stdout, &mut printed),
+                read_error(stderr, &mut complained)
+            )
+            .map(|((), ())| ())
         };
-        tokio::try_join!(feed, exit, read(stdout, &printed), read(stderr, &printed))
+        tokio::pin!(feed, reads);
+
+        // The program is fed and read while it runs, so it never waits on a full pipe.
+        let exited = async {
+            let mut fed = false;
+            let mut read = false;
+            loop {
+                tokio::select! {
+                    status = child.wait() => {
+                        break Ok::<_, RunError>((status.map_err(RunError::Wait)?, read));
+                    }
+                    () = &mut feed, if !fed => fed = true,
+                    ended = &mut reads, if !read => {
+                        ended?;
+                        read = true;
+                    }
+                }
+            }
+        };
+        let (status, read) = tokio::time::timeout(limit, exited)
+            .await
+            .map_err(|_| RunError::TimedOut)??;
+
+        // Anything the program left running in its group still holds the pipes open. Kill it
+        // now, while the group's number can't have been given to another program.
+        group.kill();
+        // Past the grace, what was read so far is what the program printed.
+        if !read && let Ok(ended) = tokio::time::timeout(GRACE, &mut reads).await {
+            ended?;
+        }
+        status
     };
-    let ((), status, stdout, stderr) = tokio::time::timeout(limit, work)
-        .await
-        .map_err(|_| RunError::TimedOut)??;
 
     Ok(Output {
         code: status.code(),
-        stdout,
-        stderr,
+        stdout: printed,
+        stderr: complained,
         dir,
     })
 }
 
-/// Reads `pipe` to its end. `printed` counts what both pipes have read, and going over
-/// [`MAX_ANSWER`] stops the read without keeping the part that went over.
-async fn read(
+/// Reads standard output into `all` to its end. More than [`MAX_ANSWER`] stops the read without
+/// keeping the part that went over.
+async fn read_answer(
     pipe: Option<impl AsyncRead + Unpin>,
-    printed: &AtomicUsize,
-) -> Result<Vec<u8>, RunError> {
-    let mut all = Vec::new();
+    all: &mut Vec<u8>,
+) -> Result<(), RunError> {
     let Some(mut pipe) = pipe else {
-        return Ok(all);
+        return Ok(());
     };
     let mut chunk = vec![0u8; CHUNK];
     loop {
         // A pipe that can't be read has nothing more to give.
         let count = pipe.read(&mut chunk).await.unwrap_or(0);
         if count == 0 {
-            return Ok(all);
+            return Ok(());
         }
-        if printed.fetch_add(count, Ordering::Relaxed) + count > MAX_ANSWER {
+        if all.len() + count > MAX_ANSWER {
             return Err(RunError::TooMuch);
         }
         all.extend_from_slice(&chunk[..count]);
     }
 }
 
+/// Reads standard error to its end and keeps the end of it in `kept`: all of it up to
+/// [`MAX_ERROR`], and otherwise the last [`MAX_ERROR`] bytes without the line they start part-way
+/// through. However much there is, it never fails the run.
+async fn read_error(
+    pipe: Option<impl AsyncRead + Unpin>,
+    kept: &mut Vec<u8>,
+) -> Result<(), RunError> {
+    let Some(mut pipe) = pipe else {
+        return Ok(());
+    };
+    let mut chunk = vec![0u8; CHUNK];
+    let mut cut = false;
+    loop {
+        // A pipe that can't be read has nothing more to give.
+        let count = pipe.read(&mut chunk).await.unwrap_or(0);
+        if count == 0 {
+            break;
+        }
+        kept.extend_from_slice(&chunk[..count]);
+        // Letting it grow to twice the size before cutting keeps the cutting rare.
+        if kept.len() > 2 * MAX_ERROR {
+            keep_end(kept);
+            cut = true;
+        }
+    }
+    if kept.len() > MAX_ERROR {
+        keep_end(kept);
+        cut = true;
+    }
+    if cut {
+        // The first line left is the end of a longer one. Half a line could read as something
+        // the whole line didn't say, so it goes too.
+        let line_end = kept.iter().position(|byte| *byte == b'\n');
+        kept.drain(..line_end.map_or(0, |at| at + 1));
+    }
+    Ok(())
+}
+
+/// Drops all but the last [`MAX_ERROR`] bytes of `kept`.
+fn keep_end(kept: &mut Vec<u8>) {
+    let over = kept.len().saturating_sub(MAX_ERROR);
+    kept.drain(..over);
+}
+
 /// A running program's process group. Dropping it kills every process in the group, which covers
-/// a timeout, too much output and a dropped [`run`].
+/// a timeout, too much output and a dropped [`run`]. A process that left the group, by starting a
+/// session of its own, is out of its reach.
 struct Group(Option<libc::pid_t>);
 
 impl Group {
@@ -214,12 +306,12 @@ mod tests {
     #[test]
     fn a_program_s_debug_leaves_its_words_out() {
         let program = Program {
-            path: PathBuf::from("/opt/homebrew/bin/opencode"),
-            args: vec!["run".into(), "dear maya".into()],
+            path: PathBuf::from("/opt/homebrew/bin/codex"),
+            args: vec!["exec".into(), "dear maya".into()],
             stdin: Some("see you thursday".to_owned()),
         };
         let shown = format!("{program:?}");
-        assert!(shown.contains("/opt/homebrew/bin/opencode"), "{shown}");
+        assert!(shown.contains("/opt/homebrew/bin/codex"), "{shown}");
         assert!(
             !shown.contains("maya") && !shown.contains("thursday"),
             "{shown}"
@@ -240,5 +332,48 @@ mod tests {
             !shown.contains("maya") && !shown.contains("thursday"),
             "{shown}"
         );
+    }
+
+    /// What `read_error` keeps of `printed`.
+    async fn kept_of(printed: &[u8]) -> Vec<u8> {
+        let mut kept = Vec::new();
+        read_error(Some(printed), &mut kept).await.unwrap();
+        kept
+    }
+
+    #[tokio::test]
+    async fn standard_error_up_to_its_limit_is_kept_whole() {
+        assert_eq!(kept_of(b"").await, b"");
+        assert_eq!(kept_of(b"no line end").await, b"no line end");
+        let most = vec![b'e'; MAX_ERROR];
+        assert_eq!(kept_of(&most).await, most);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_long_standard_error_is_kept_from_a_line_s_start() {
+        // A banner, a long echo of the request, then the reason: as Codex prints a failure.
+        let mut printed = b"OpenAI Codex v0.154.0\nuser\n".to_vec();
+        for line in 0..40_000 {
+            printed.extend_from_slice(format!("dear maya, line {line}\n").as_bytes());
+        }
+        printed.extend_from_slice(b"ERROR: usage limit reached\n");
+        assert!(printed.len() > 8 * MAX_ERROR);
+
+        let kept = kept_of(&printed).await;
+        assert!(kept.len() <= MAX_ERROR, "{}", kept.len());
+        assert!(kept.len() > MAX_ERROR - 64, "{}", kept.len());
+        assert!(kept.ends_with(b"ERROR: usage limit reached\n"));
+        assert!(
+            kept.starts_with(b"dear maya, line "),
+            "it starts part-way through a line"
+        );
+        assert!(printed.ends_with(&kept));
+
+        // One byte over is cut too, and one line with no end is kept as it is.
+        let mut over = b"first\n".to_vec();
+        over.extend_from_slice(&vec![b'e'; MAX_ERROR - 5]);
+        assert_eq!(kept_of(&over).await, vec![b'e'; MAX_ERROR - 5]);
+        let endless = vec![b'e'; 3 * MAX_ERROR];
+        assert_eq!(kept_of(&endless).await, vec![b'e'; MAX_ERROR]);
     }
 }

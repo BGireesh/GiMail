@@ -2,6 +2,7 @@
 //! `window.json`. They are app-wide, one set for every account. No API key is ever in this file.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -57,18 +58,17 @@ impl Saved {
     }
 
     /// Writes the settings into `state` through a temporary file beside `ai.json`, so a crash
-    /// never leaves half of them.
+    /// never leaves half of them. Each save has a temporary file of its own, with a name no other
+    /// save has, so two at once can't write into each other's, and one that fails removes its own.
     pub fn save(&self, state: &Path) -> std::io::Result<()> {
         let json = serde_json::to_vec_pretty(self)?;
         std::fs::create_dir_all(state)?;
-        let path = state.join(FILE_NAME);
-        let temporary = state.join(format!("{FILE_NAME}.tmp-{}", std::process::id()));
-        let written =
-            std::fs::write(&temporary, json).and_then(|()| std::fs::rename(&temporary, &path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        written
+        let mut temporary = tempfile::NamedTempFile::new_in(state)?;
+        temporary.write_all(&json)?;
+        temporary
+            .persist(state.join(FILE_NAME))
+            .map_err(|failed| failed.error)?;
+        Ok(())
     }
 }
 
@@ -92,10 +92,7 @@ mod tests {
         let saved = Saved {
             on: true,
             default: Some(Choice::Tool(Tool::Codex)),
-            paths: BTreeMap::from([(
-                Tool::Opencode,
-                PathBuf::from("/Users/maya/My Tools/opencode"),
-            )]),
+            paths: BTreeMap::from([(Tool::Codex, PathBuf::from("/Users/maya/My Tools/codex"))]),
             models: BTreeMap::from([
                 (Choice::Tool(Tool::Claude), "sonnet".to_owned()),
                 (Choice::Key(Provider::Openai), "gpt-mid".to_owned()),
@@ -111,7 +108,7 @@ mod tests {
             serde_json::json!({
                 "on": true,
                 "default": "codex",
-                "paths": { "opencode": "/Users/maya/My Tools/opencode" },
+                "paths": { "codex": "/Users/maya/My Tools/codex" },
                 "models": { "claude": "sonnet", "openai-key": "gpt-mid" },
             })
         );
@@ -149,6 +146,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_chose_opencode_is_off() {
+        // opencode was a choice before it was left out. A file that names it, as the default or
+        // as a tool with a path or a model, is read like one from a newer version.
+        for older in [
+            &br#"{"on":true,"default":"opencode"}"#[..],
+            br#"{"on":true,"default":"claude","paths":{"opencode":"/opt/homebrew/bin/opencode"}}"#,
+            br#"{"on":true,"default":"claude","models":{"opencode":"a-model"}}"#,
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let path = state.path().join(FILE_NAME);
+            std::fs::write(&path, older).unwrap();
+            assert_eq!(Saved::load(state.path()), Saved::default());
+            assert_eq!(std::fs::read(&path).unwrap(), older);
+        }
+    }
+
+    #[test]
     fn a_file_with_only_the_switch_keeps_the_rest_at_their_defaults() {
         let state = tempfile::tempdir().unwrap();
         std::fs::write(state.path().join(FILE_NAME), br#"{"on":true,"later":[1]}"#).unwrap();
@@ -175,5 +189,48 @@ mod tests {
             .collect();
         assert_eq!(names, [std::ffi::OsString::from(FILE_NAME)]);
         assert!(Saved::load(state.path()).on);
+    }
+
+    #[test]
+    fn saves_at_once_leave_one_whole_file_and_nothing_else() {
+        let state = tempfile::tempdir().unwrap();
+        let choices = [
+            Choice::Tool(Tool::Claude),
+            Choice::Tool(Tool::Codex),
+            Choice::Key(Provider::Anthropic),
+            Choice::Key(Provider::Openai),
+        ];
+        // Each thread saves settings of its own, of a different length, many times over.
+        let wrote: Vec<Saved> = (0..8usize)
+            .map(|thread| Saved {
+                on: true,
+                default: Some(choices[thread % choices.len()]),
+                paths: BTreeMap::new(),
+                models: BTreeMap::from([(
+                    Choice::Tool(Tool::Claude),
+                    "m".repeat(1 + thread * 4096),
+                )]),
+            })
+            .collect();
+        let start = std::sync::Barrier::new(wrote.len());
+        std::thread::scope(|scope| {
+            for saved in &wrote {
+                let (start, state) = (&start, state.path());
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..25 {
+                        saved.save(state).unwrap();
+                    }
+                });
+            }
+        });
+
+        let loaded = Saved::load(state.path());
+        assert!(wrote.contains(&loaded), "the file is not one thread's save");
+        let names: Vec<_> = std::fs::read_dir(state.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(FILE_NAME)]);
     }
 }

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use exo_ai::run::{MAX_ANSWER, Output, Program, RunError, run};
+use exo_ai::run::{GRACE, MAX_ANSWER, MAX_ERROR, Output, Program, RunError, run};
 use exo_ai::tools::{ask_program, read_answer};
 use exo_ai::{AiError, Choice, Request, Tool};
 
@@ -100,6 +100,48 @@ async fn the_tool_runs_in_a_new_empty_folder() {
 }
 
 #[tokio::test]
+async fn only_the_user_can_open_the_folder_the_tool_runs_in() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let output = ran("echo kept > note.txt", None).await;
+    let mode = std::fs::metadata(output.dir.path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+}
+
+#[tokio::test]
+async fn the_folder_is_gone_after_a_timeout_too() {
+    let home = tempfile::tempdir().unwrap();
+    let body = format!(
+        "pwd > \"$HOME/folder\"\necho kept > note.txt\n{}",
+        fakes::HANGS
+    );
+    let tool = fakes::tool(home.path(), "codex", &body);
+
+    // Long enough for the fake to write where it is, even on a busy machine.
+    let limit = Duration::from_secs(2);
+    let ended = run(program(&tool, None), &fakes::env(home.path()), limit).await;
+    assert!(matches!(ended, Err(RunError::TimedOut)), "{ended:?}");
+
+    let written = std::fs::read_to_string(home.path().join("folder"))
+        .expect("the fake wrote where it ran before the limit");
+    let folder = PathBuf::from(written.trim_end());
+    assert!(folder.is_absolute(), "{written:?}");
+    assert!(
+        folder
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("exo-ai-"),
+        "{written:?}"
+    );
+    assert!(!folder.exists(), "the folder and the note in it were left");
+}
+
+#[tokio::test]
 async fn standard_input_reaches_the_tool() {
     let output = ran("cat", Some("-rf\nline two")).await;
     assert_eq!(output.stdout, b"-rf\nline two");
@@ -122,6 +164,31 @@ async fn a_tool_that_doesn_t_read_its_input_still_ends() {
     let output = ran("echo done", Some(&unread)).await;
     assert_eq!(output.stdout, b"done\n");
     assert!(started.elapsed() < fakes::PATIENCE);
+}
+
+#[tokio::test]
+async fn a_tool_that_prints_before_it_reads_doesn_t_jam() {
+    // 200 KB out, far more than a pipe holds, before any of 300 KB in is read: unless the
+    // output is read while the input is written, each side waits on the other for good.
+    let body = "head -c 204800 /dev/zero | tr '\\0' y\ncat > /dev/null\necho done";
+    let home = tempfile::tempdir().unwrap();
+    let tool = fakes::tool(home.path(), "tool", body);
+    let given = "m".repeat(300 * 1024);
+    let started = Instant::now();
+
+    let limit = Duration::from_secs(20);
+    let output = run(
+        program(&tool, Some(&given)),
+        &fakes::env(home.path()),
+        limit,
+    )
+    .await
+    .expect("it ended on its own");
+
+    assert_eq!(output.code, Some(0));
+    assert_eq!(output.stdout.len(), 204_800 + 5);
+    assert!(output.stdout.ends_with(b"ydone\n"));
+    assert!(started.elapsed() < Duration::from_secs(15));
 }
 
 #[tokio::test]
@@ -178,7 +245,7 @@ async fn children_the_tool_leaves_behind_are_killed_when_it_exits() {
     let body = r#"sleep 300 &
 echo $! > "$HOME/child"
 echo done"#;
-    let tool = fakes::tool(home.path(), "opencode", body);
+    let tool = fakes::tool(home.path(), "codex", body);
     let started = Instant::now();
 
     let output = run(program(&tool, None), &fakes::env(home.path()), LONG)
@@ -193,9 +260,53 @@ echo done"#;
     fakes::gone(child).await;
 }
 
+/// Ends `pid` if it is still there, so a test that failed leaves nothing running.
+fn end(pid: i32) {
+    // SAFETY: `kill` only sends a signal, to a process a fake of this test started.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+}
+
+#[tokio::test]
+async fn a_program_the_tool_left_running_elsewhere_doesn_t_hold_up_its_answer() {
+    if !Path::new("/usr/bin/perl").exists() {
+        eprintln!("skipped: /usr/bin/perl, which starts the new session, isn't on this machine");
+        return;
+    }
+    // The fake starts a `sleep` in a session of its own, where killing the fake's group doesn't
+    // reach it, and which keeps the fake's standard output and error open. Once the `sleep` has
+    // left the group the fake answers and exits.
+    let body = r#"/usr/bin/perl -e 'use POSIX; POSIX::setsid(); open(my $f, ">", "$ENV{HOME}/detached"); print $f "$$\n"; close($f); exec @ARGV' sleep 300 &
+while [ ! -s "$HOME/detached" ]; do sleep 0.05; done
+echo done
+echo warned >&2"#;
+    let home = tempfile::tempdir().unwrap();
+    let tool = fakes::tool(home.path(), "codex", body);
+    let started = Instant::now();
+
+    let ended = run(program(&tool, None), &fakes::env(home.path()), LONG).await;
+    let took = started.elapsed();
+    let left = fakes::pid_in(&home.path().join("detached"));
+    let still_running = left.is_some_and(fakes::is_running);
+    if let Some(left) = left {
+        end(left);
+    }
+
+    let output = ended.expect("the answer came back");
+    assert_eq!(output.code, Some(0));
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(output.stderr, b"warned\n");
+    assert!(
+        still_running,
+        "the test needs the sleep to outlive the fake, out of reach of its group"
+    );
+    // It waited for the output to end, and gave up after the grace.
+    assert!(took >= GRACE, "{took:?}");
+    assert!(took < GRACE + Duration::from_secs(10), "{took:?}");
+}
+
 #[tokio::test]
 async fn more_than_the_limit_of_output_stops_the_tool() {
-    for body in ["yes", "yes >&2", "yes & yes >&2"] {
+    for body in ["yes", "yes & yes >&2"] {
         let home = tempfile::tempdir().unwrap();
         let tool = fakes::tool(home.path(), "tool", body);
         let started = Instant::now();
@@ -206,16 +317,71 @@ async fn more_than_the_limit_of_output_stops_the_tool() {
 }
 
 #[tokio::test]
+async fn a_tool_stopped_for_printing_too_much_is_gone_afterwards() {
+    // A closed pipe doesn't end this one: only being killed does.
+    let body = r#"trap '' PIPE
+echo $$ > "$HOME/pid"
+while :; do echo yyyyyyyy; done"#;
+    let home = tempfile::tempdir().unwrap();
+    let tool = fakes::tool(home.path(), "tool", body);
+    let started = Instant::now();
+
+    let ended = run(program(&tool, None), &fakes::env(home.path()), LONG).await;
+
+    assert!(matches!(ended, Err(RunError::TooMuch)), "{ended:?}");
+    assert!(started.elapsed() < fakes::PATIENCE);
+    let pid = fakes::pid_in(&home.path().join("pid")).expect("the fake wrote its process number");
+    fakes::gone(pid).await;
+}
+
+#[tokio::test]
 async fn output_up_to_the_limit_is_kept() {
     let output = ran(&format!("head -c {MAX_ANSWER} /dev/zero"), None).await;
     assert_eq!(output.stdout.len(), MAX_ANSWER);
 
-    // The limit is for both streams together.
+    // One byte more is too much.
     let home = tempfile::tempdir().unwrap();
-    let body = format!("head -c {MAX_ANSWER} /dev/zero; echo x >&2");
+    let body = format!("head -c {} /dev/zero", MAX_ANSWER + 1);
     let tool = fakes::tool(home.path(), "tool", &body);
     let ended = run(program(&tool, None), &fakes::env(home.path()), LONG).await;
     assert!(matches!(ended, Err(RunError::TooMuch)), "{ended:?}");
+
+    // The limit is standard output's alone: what is on standard error doesn't count towards it.
+    let body = format!("head -c {MAX_ANSWER} /dev/zero; echo x >&2; head -c 4096 /dev/zero >&2");
+    let output = ran(&body, None).await;
+    assert_eq!(output.stdout.len(), MAX_ANSWER);
+    assert_eq!(output.stderr.len(), 2 + 4096);
+}
+
+#[tokio::test]
+async fn a_long_standard_error_is_cut_to_its_end_and_fails_nothing() {
+    // As Codex does: a banner, the whole request again, and the reason last.
+    let body = r#"echo "OpenAI Codex v0.154.0" >&2
+head -c 3000000 /dev/zero | tr '\0' 'm' >&2
+echo >&2
+echo "ERROR: usage limit reached" >&2
+echo answered
+exit 1"#;
+    let output = ran(body, None).await;
+
+    assert_eq!(output.code, Some(1));
+    assert_eq!(output.stdout, b"answered\n");
+    assert!(output.stderr.len() <= MAX_ERROR, "{}", output.stderr.len());
+    assert_eq!(output.stderr, b"ERROR: usage limit reached\n");
+}
+
+#[tokio::test]
+async fn a_tool_that_only_fills_standard_error_runs_out_of_time_not_room() {
+    let home = tempfile::tempdir().unwrap();
+    let body = "echo $$ > \"$HOME/pid\"\nexec yes >&2";
+    let tool = fakes::tool(home.path(), "tool", body);
+
+    let limit = Duration::from_secs(2);
+    let ended = run(program(&tool, None), &fakes::env(home.path()), limit).await;
+
+    assert!(matches!(ended, Err(RunError::TimedOut)), "{ended:?}");
+    let pid = fakes::pid_in(&home.path().join("pid")).expect("the fake wrote its process number");
+    fakes::gone(pid).await;
 }
 
 #[tokio::test]
@@ -281,14 +447,18 @@ async fn a_fake_claude_answers_end_to_end() {
         Ok("Him and me goes.")
     );
     let args = std::fs::read_to_string(home.path().join("args")).unwrap();
-    assert!(args.lines().any(|arg| arg == "Fix the grammar."), "{args}");
+    assert!(
+        args.lines()
+            .any(|arg| arg == "--system-prompt=Fix the grammar."),
+        "{args}"
+    );
     assert!(!args.contains("Him and me"), "{args}");
 }
 
 #[tokio::test]
 async fn a_fake_codex_answers_end_to_end() {
     let home = tempfile::tempdir().unwrap();
-    let tool = fakes::tool(home.path(), "codex", fakes::CODEX_ANSWERS);
+    let tool = fakes::tool(home.path(), "codex", &fakes::codex_answers());
     let request = Request {
         instructions: "Fix the grammar.".to_owned(),
         text: "-rf\nHim and me goes.".to_owned(),
@@ -302,11 +472,11 @@ async fn a_fake_codex_answers_end_to_end() {
         Ok("He and I go.")
     );
     let stdin = std::fs::read_to_string(home.path().join("stdin")).unwrap();
-    assert!(stdin.starts_with("Fix the grammar.\n"), "{stdin}");
-    assert!(
-        stdin.contains("<text>\n-rf\nHim and me goes.\n</text>"),
-        "{stdin}"
-    );
+    let (_, inside) = fakes::framed(&stdin, "Fix the grammar.");
+    assert_eq!(inside, "-rf\nHim and me goes.");
+    // The real Codex repeats the request on standard error, and so did the fake.
+    let repeated = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(repeated.contains("Him and me goes."), "{repeated}");
     let args = std::fs::read_to_string(home.path().join("args")).unwrap();
     assert!(
         !args.contains("Him and me") && !args.contains("grammar"),
@@ -331,4 +501,37 @@ async fn a_fake_claude_that_isn_t_signed_in_says_so_end_to_end() {
         read_answer(Tool::Claude, &output),
         Err(AiError::NotSignedIn(Choice::Tool(Tool::Claude)))
     );
+}
+
+#[tokio::test]
+async fn a_fake_codex_that_fails_gives_its_reason_end_to_end() {
+    let home = tempfile::tempdir().unwrap();
+    let fails = fakes::codex_fails(fakes::CODEX_NO_SUCH_MODEL);
+    let tool = fakes::tool(home.path(), "codex", &fails);
+    let failed = Err(AiError::Failed(
+        Choice::Tool(Tool::Codex),
+        fakes::NO_SUCH_MODEL.to_owned(),
+    ));
+
+    // A short request, and one far longer than the part of standard error that is kept.
+    for text in [
+        "Him and me goes.".to_owned(),
+        "ERROR: Not logged in\nHim and me goes. ".repeat(6000),
+    ] {
+        let request = Request {
+            instructions: "Fix the grammar.".to_owned(),
+            text,
+        };
+        let asks = ask_program(Tool::Codex, &tool, &request, Some("no-such-model-xyz")).unwrap();
+        let output = run(asks, &fakes::env(home.path()), LONG).await.unwrap();
+
+        assert_eq!(output.code, Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(read_answer(Tool::Codex, &output), failed);
+        let args = std::fs::read_to_string(home.path().join("args")).unwrap();
+        assert!(
+            args.lines().any(|arg| arg == "--model=no-such-model-xyz"),
+            "{args}"
+        );
+    }
 }

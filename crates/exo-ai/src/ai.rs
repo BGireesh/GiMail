@@ -147,7 +147,6 @@ pub struct Ai(Arc<Inner>);
 struct Inner {
     config: Config,
     client: reqwest::Client,
-    env: Env,
     shared: Mutex<Shared>,
     /// Counts the times the switch was turned off. Every request and sign-in check listens.
     off: watch::Sender<u64>,
@@ -219,16 +218,10 @@ impl Ai {
                 (tool, Seen::at(find(tool, by_hand, &config.folders)))
             })
             .collect();
-        let env = Env {
-            home: config.home.clone(),
-            user: config.user.clone(),
-            path: tool_path(&config.folders),
-        };
         let (off, _) = watch::channel(0);
         Ai(Arc::new(Inner {
             config,
             client: api::client(),
-            env,
             shared: Mutex::new(Shared {
                 saved,
                 tools,
@@ -296,7 +289,7 @@ impl Ai {
         self.bump();
     }
 
-    /// The rows of the AI page: Claude Code, Codex, opencode, then a row per saved key, or one
+    /// The rows of the AI page: Claude Code, Codex, then a row per saved key, or one
     /// [`State::NoKey`] row. This reads what is already known and touches nothing.
     pub fn rows(&self) -> Vec<Row> {
         rows_of(&self.shared())
@@ -311,9 +304,10 @@ impl Ai {
     /// Points `tool` at a program the user chose by hand.
     ///
     /// # Errors
-    /// The sentence for the user when `path` isn't a file the user may run.
+    /// The sentence for the user when `path` isn't a file the user may run, or isn't an absolute
+    /// path, which [`find`] would ignore.
     pub fn set_path(&self, tool: Tool, path: &Path) -> Result<(), String> {
-        if !is_tool(path) {
+        if !path.is_absolute() || !is_tool(path) {
             return Err(NOT_A_PROGRAM.to_owned());
         }
         {
@@ -427,7 +421,7 @@ impl Ai {
         self.0.version.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Writes `ai.json`. Called with the lock held, so two saves never share the temporary file.
+    /// Writes `ai.json`. Called with the lock held, so the save that ends last is the newest.
     /// A failure is logged once and what is in memory stays in effect.
     fn save(&self, shared: &Shared) {
         let state = &self.0.config.state;
@@ -441,11 +435,22 @@ impl Ai {
         }
     }
 
+    /// The whole environment the tool at `path` is started with. Its `PATH` begins with the
+    /// tool's own folders, so it differs from tool to tool.
+    fn env(&self, path: &Path) -> Env {
+        let config = &self.0.config;
+        Env {
+            home: config.home.clone(),
+            user: config.user.clone(),
+            path: tool_path(path, &config.folders),
+        }
+    }
+
     /// Runs `change` on what is shared, if look number `look` is still the newest and the switch
     /// is still on.
     fn during<T>(&self, look: u64, change: impl FnOnce(&mut Shared) -> T) -> Option<T> {
         let mut shared = self.shared();
-        (shared.saved.on && shared.look == look).then(|| change(&mut *shared))
+        (shared.saved.on && shared.look == look).then(|| change(&mut shared))
     }
 
     /// Starts a look in the background, if the switch is on. `pick` asks it to pick a default.
@@ -490,13 +495,12 @@ impl Ai {
         }
         self.bump();
 
-        let [claude, codex, opencode] = &found;
+        let [claude, codex] = &found;
         let checks = async {
             tokio::join!(
                 self.read_keys(look),
                 self.check(look, claude),
                 self.check(look, codex),
-                self.check(look, opencode),
             );
         };
         tokio::select! {
@@ -530,7 +534,7 @@ impl Ai {
             return;
         };
         let program = status_program(*tool, path);
-        let state = match run(program, &self.0.env, self.0.config.status_limit).await {
+        let state = match run(program, &self.env(path), self.0.config.status_limit).await {
             Ok(output) => match read_status(*tool, &output) {
                 SignIn::SignedIn => State::SignedIn,
                 SignIn::NotSignedIn => State::NotSignedIn,
@@ -647,10 +651,13 @@ impl Ai {
                 let path = find(tool, by_hand.as_deref(), &self.0.config.folders)
                     .ok_or(AiError::NotFound(choice))?;
                 let program = ask_program(tool, &path, request, model)?;
-                match run(program, &self.0.env, self.0.config.ask_limit).await {
+                match run(program, &self.env(&path), self.0.config.ask_limit).await {
                     Ok(output) => read_answer(tool, &output),
                     Err(RunError::TimedOut) => Err(AiError::TimedOut(choice)),
-                    Err(RunError::TooMuch) => Err(AiError::Failed(choice, NO_ANSWER.to_owned())),
+                    // It started. Whatever went wrong after that, it isn't that it wasn't found.
+                    Err(RunError::TooMuch | RunError::Wait(_)) => {
+                        Err(AiError::Failed(choice, NO_ANSWER.to_owned()))
+                    }
                     Err(RunError::Start(_)) if path.exists() => {
                         Err(AiError::Failed(choice, NOT_STARTED.to_owned()))
                     }

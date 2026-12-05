@@ -19,7 +19,6 @@ use mock_servers::MockServer;
 
 const CLAUDE: Choice = Choice::Tool(Tool::Claude);
 const CODEX: Choice = Choice::Tool(Tool::Codex);
-const OPENCODE: Choice = Choice::Tool(Tool::Opencode);
 
 /// A time limit no test should reach unless it sets a shorter one.
 const LONG: Duration = Duration::from_secs(120);
@@ -239,10 +238,11 @@ async fn with_ai_off_no_tool_is_ever_started() {
     let mac = Mac::new();
     // Whatever these are started for, they leave a mark.
     let marks = "touch \"$HOME/started\"\necho '{\"loggedIn\":true}'";
+    // opencode is no longer a tool Email knows. One in the search folders is left alone.
     for name in ["claude", "codex", "opencode"] {
         fakes::tool(&mac.bin(), name, marks);
     }
-    let by_hand = fakes::tool(&mac.home().join("My Tools"), "opencode nightly", marks);
+    let by_hand = fakes::tool(&mac.home().join("My Tools"), "codex nightly", marks);
     mac.keys
         .kept
         .set(Provider::Anthropic, "sk-ant-0123456789ab12")
@@ -256,21 +256,24 @@ async fn with_ai_off_no_tool_is_ever_started() {
     let ai = mac.load();
     assert!(!ai.is_on());
     let rows = ai.rows();
-    assert_eq!(rows.len(), 4, "{rows:?}");
-    for (row, name) in rows.iter().zip(["claude", "codex", "opencode"]) {
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for (row, name) in rows.iter().zip(["claude", "codex"]) {
         assert_eq!(row.state, State::Unchecked, "{row:?}");
         assert_eq!(row.path, Some(mac.bin().join(name)));
     }
     assert!(rows[0].chosen);
-    assert_eq!(rows[3].state, State::NoKey, "no key is read while off");
+    assert_eq!(rows[2].state, State::NoKey, "no key is read while off");
 
     ai.look_again();
     ai.test();
     assert_eq!(soon(ai.ask(request("dear maya"))).await, Err(AiError::Off));
     assert_eq!(tested(&ai).await, Tested::Failed(AiError::Off));
     ai.set_default(CODEX);
-    ai.set_path(Tool::Opencode, &by_hand).unwrap();
-    assert_eq!(state(&ai, OPENCODE), Some(State::Unchecked));
+    ai.set_path(Tool::Codex, &by_hand).unwrap();
+    assert_eq!(
+        row(&ai, CODEX).map(|row| (row.state, row.path)),
+        Some((State::Unchecked, Some(by_hand)))
+    );
 
     tokio::time::sleep(A_WHILE).await;
     assert!(!mac.file("started").exists(), "a tool was started");
@@ -282,7 +285,7 @@ async fn with_ai_off_no_tool_is_ever_started() {
 async fn turning_on_picks_the_first_signed_in_tool() {
     let mac = Mac::new();
     mac.claude(SIGNED_OUT, ANSWERS);
-    let codex = mac.codex(":", fakes::CODEX_ANSWERS);
+    let codex = mac.codex(":", &fakes::codex_answers());
     let ai = mac.load();
     assert_eq!(ai.default(), None);
 
@@ -300,14 +303,12 @@ async fn turning_on_picks_the_first_signed_in_tool() {
             chosen: true,
         })
     );
-    assert_eq!(state(&ai, OPENCODE), Some(State::NotFound));
-    assert_eq!(ai.rows().len(), 4);
-    assert_eq!(ai.rows()[3].state, State::NoKey);
+    assert_eq!(ai.rows().len(), 3);
+    assert_eq!(ai.rows()[2].state, State::NoKey);
     assert_eq!(Saved::load(&mac.state()), on_with(CODEX));
 
     // A row that isn't signed in, or isn't there, can't be chosen.
     ai.set_default(CLAUDE);
-    ai.set_default(OPENCODE);
     ai.set_default(Choice::Key(Provider::Anthropic));
     assert_eq!(ai.default(), Some(CODEX));
     assert_eq!(
@@ -320,7 +321,7 @@ async fn turning_on_picks_the_first_signed_in_tool() {
 async fn a_default_already_chosen_is_kept() {
     let mac = Mac::new();
     mac.claude(SIGNED_IN, ANSWERS);
-    mac.codex(":", fakes::CODEX_ANSWERS);
+    mac.codex(":", &fakes::codex_answers());
     mac.saved(&Saved {
         on: false,
         default: Some(CODEX),
@@ -341,8 +342,10 @@ async fn a_default_already_chosen_is_kept() {
 async fn ask_goes_to_the_default_and_no_other() {
     let mac = Mac::new();
     mac.claude(SIGNED_IN, &format!("touch \"$HOME/started\"\n{ANSWERS}"));
-    let fails = "cat > /dev/null\necho 'Usage limit reached, resets at 5pm' >&2\nexit 1";
-    mac.codex(":", fails);
+    mac.codex(
+        ":",
+        &fakes::codex_fails("ERROR: Usage limit reached, resets at 5pm"),
+    );
     mac.saved(&on_with(CODEX));
     let ai = mac.load();
 
@@ -355,6 +358,99 @@ async fn ask_goes_to_the_default_and_no_other() {
     );
     assert!(!mac.file("started").exists(), "another tool was tried");
     assert_eq!(ai.default(), Some(CODEX));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_codex_s_reason_is_its_own_and_not_the_request_it_repeats() {
+    let mac = Mac::new();
+    mac.codex(":", &fakes::codex_fails(fakes::CODEX_NO_SUCH_MODEL));
+    mac.saved(&Saved {
+        models: BTreeMap::from([(CODEX, "no-such-model-xyz".to_owned())]),
+        ..on_with(CODEX)
+    });
+    let ai = mac.load();
+
+    let asked = soon(ai.ask(request("dear maya, 401 quaggas are unauthorized"))).await;
+    assert_eq!(
+        asked,
+        Err(AiError::Failed(CODEX, fakes::NO_SUCH_MODEL.to_owned()))
+    );
+    let error = asked.unwrap_err();
+    let shown = format!("{error} {error:?}");
+    for word in [
+        "OpenAI Codex",
+        "Reading additional",
+        "maya",
+        "quagga",
+        "grammar",
+    ] {
+        assert!(!shown.contains(word), "{shown}");
+    }
+    // The model went to the fake as one argument.
+    assert!(
+        lines(&mac.file("args")).contains(&"--model=no-such-model-xyz".to_owned()),
+        "{:?}",
+        lines(&mac.file("args"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_finds_the_programs_beside_it_and_beside_what_it_links_to() {
+    // As nvm lays a tool out: a folder that isn't searched has the tool and the `node` that runs
+    // it, and the search folder has only a link to the tool.
+    let mac = Mac::new();
+    let versions = mac.home().join("nvm/versions/node/v22/bin");
+    fakes::tool(&versions, "exo-ai-test-node", ANSWERS);
+    let real = fakes::tool(
+        &versions,
+        "claude",
+        &body(
+            "auth",
+            SIGNED_IN,
+            "printf '%s' \"$PATH\" > \"$HOME/path\"\nexec exo-ai-test-node",
+        ),
+    );
+    std::fs::create_dir_all(mac.bin()).unwrap();
+    std::os::unix::fs::symlink(&real, mac.bin().join("claude")).unwrap();
+    mac.saved(&on_with(CLAUDE));
+    let ai = mac.load();
+
+    assert_eq!(
+        soon(ai.ask(request("dear maya"))).await.as_deref(),
+        Ok("He and I go.")
+    );
+    let path = std::fs::read_to_string(mac.file("path")).unwrap();
+    let folders: Vec<&str> = path.split(':').collect();
+    let bin = mac.bin();
+    let beside_target = versions.canonicalize().unwrap();
+    assert_eq!(
+        folders,
+        [
+            bin.to_str().unwrap(),
+            beside_target.to_str().unwrap(),
+            // Listed again as the one search folder of this made-up Mac.
+            bin.to_str().unwrap(),
+            "/usr/bin",
+            "/bin",
+        ]
+    );
+
+    // A tool chosen by hand outside every search folder finds what is beside it, too.
+    let mac = Mac::new();
+    let tools = mac.home().join("My Tools");
+    fakes::tool(&tools, "exo-ai-test-node", ANSWERS);
+    let by_hand = fakes::tool(
+        &tools,
+        "claude nightly",
+        &body("auth", SIGNED_IN, "exec exo-ai-test-node"),
+    );
+    mac.saved(&on_with(CLAUDE));
+    let ai = mac.load();
+    ai.set_path(Tool::Claude, &by_hand).unwrap();
+    assert_eq!(
+        soon(ai.ask(request("dear maya"))).await.as_deref(),
+        Ok("He and I go.")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -577,7 +673,7 @@ async fn removing_the_default_s_key_leaves_nothing_chosen() {
     ai.remove_key(Provider::Anthropic);
     assert_eq!(ai.default(), None);
     assert_eq!(mac.keys.kept.get(Provider::Anthropic).unwrap(), None);
-    assert_eq!(ai.rows()[3].state, State::NoKey);
+    assert_eq!(ai.rows()[2].state, State::NoKey);
     assert_eq!(
         soon(ai.ask(request("dear maya"))).await,
         Err(AiError::NothingChosen)
@@ -602,7 +698,7 @@ async fn a_saved_key_shows_its_ending_and_can_be_chosen() {
         ai.save_key(Provider::Openai, " \n"),
         Err(KeyError::Empty)
     ));
-    assert_eq!(ai.rows()[3].state, State::NoKey);
+    assert_eq!(ai.rows()[2].state, State::NoKey);
     ai.set_default(openai);
     assert_eq!(ai.default(), None);
 
@@ -615,7 +711,7 @@ async fn a_saved_key_shows_its_ending_and_can_be_chosen() {
         Some("sk-openai-0123456789cd34")
     );
     assert_eq!(
-        ai.rows()[3],
+        ai.rows()[2],
         Row {
             choice: openai,
             state: State::Key {
@@ -660,7 +756,7 @@ async fn a_key_in_the_store_shows_even_when_ai_json_was_never_written() {
     ai.set_on(true);
     let shown = fakes::wait_for("the key's row", || row(&ai, Choice::Key(Provider::Openai))).await;
     assert_eq!(shown.state, key_row(Provider::Openai, "cd34").state);
-    assert_eq!(ai.rows().len(), 4);
+    assert_eq!(ai.rows().len(), 3);
 
     // The file has a default from before the key was saved. It stays the default.
     let mac = Mac::new();
@@ -676,9 +772,9 @@ async fn a_key_in_the_store_shows_even_when_ai_json_was_never_written() {
         .unwrap();
     let ai = mac.load();
     ai.look_again();
-    fakes::wait_for("both keys' rows", || (ai.rows().len() == 5).then_some(())).await;
-    assert_eq!(ai.rows()[3], key_row(Provider::Anthropic, "ab12"));
-    assert_eq!(ai.rows()[4], key_row(Provider::Openai, "cd34"));
+    fakes::wait_for("both keys' rows", || (ai.rows().len() == 4).then_some(())).await;
+    assert_eq!(ai.rows()[2], key_row(Provider::Anthropic, "ab12"));
+    assert_eq!(ai.rows()[3], key_row(Provider::Openai, "cd34"));
     assert_eq!(checked(&ai, CLAUDE).await, State::SignedIn);
     tokio::time::sleep(A_WHILE).await;
     assert_eq!(ai.default(), Some(CLAUDE));
@@ -727,7 +823,7 @@ async fn the_key_path_asks_the_mock_provider() {
 
     // A key the provider refuses.
     ai.look_again();
-    fakes::wait_for("both keys' rows", || (ai.rows().len() == 5).then_some(())).await;
+    fakes::wait_for("both keys' rows", || (ai.rows().len() == 4).then_some(())).await;
     ai.set_default(openai);
     assert_eq!(ai.default(), Some(openai));
     assert_eq!(
@@ -802,14 +898,14 @@ async fn test_sends_nothing_of_the_user_s() {
     );
     let args = lines(&mac.file("args"));
     assert_eq!(
-        args.last().map(String::as_str),
-        Some(TEST_INSTRUCTIONS),
+        args.last(),
+        Some(&format!("--system-prompt={TEST_INSTRUCTIONS}")),
         "{args:?}"
     );
 
     // Codex gets them as one message, and nothing else.
     let mac = Mac::new();
-    mac.codex(":", fakes::CODEX_ANSWERS);
+    mac.codex(":", &fakes::codex_answers());
     mac.saved(&on_with(CODEX));
     let ai = mac.load();
     ai.test();
@@ -818,14 +914,8 @@ async fn test_sends_nothing_of_the_user_s() {
         Tested::Answered { choice: CODEX, .. }
     ));
     let stdin = std::fs::read_to_string(mac.file("stdin")).unwrap();
-    assert!(
-        stdin.starts_with(&format!("{TEST_INSTRUCTIONS}\n")),
-        "{stdin}"
-    );
-    assert!(
-        stdin.ends_with(&format!("<text>\n{TEST_TEXT}\n</text>")),
-        "{stdin}"
-    );
+    let (_, inside) = fakes::framed(&stdin, TEST_INSTRUCTIONS);
+    assert_eq!(inside, TEST_TEXT);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -859,6 +949,11 @@ async fn a_hand_chosen_path_must_be_a_program() {
         ai.set_path(Tool::Claude, &mac.home().join("not here")),
         refused
     );
+    // Enough steps up reach the root from wherever the tests run, so this names `/bin/sh`, a
+    // program, without being an absolute path.
+    let relative = PathBuf::from(format!("{}bin/sh", "../".repeat(64)));
+    assert!(relative.is_relative() && relative.exists());
+    assert_eq!(ai.set_path(Tool::Claude, &relative), refused);
     assert_eq!(state(&ai, CLAUDE), Some(State::NotFound));
     assert!(!mac.state().join(FILE_NAME).exists());
 
@@ -906,7 +1001,7 @@ async fn two_handles_are_one_setting() {
 
     let mac = Mac::new();
     mac.claude(SIGNED_IN, ANSWERS);
-    mac.codex(":", fakes::CODEX_ANSWERS);
+    mac.codex(":", &fakes::codex_answers());
     let one = mac.load();
     let other = one.clone();
     let before = other.version();
@@ -1025,8 +1120,7 @@ async fn the_log_line_has_lengths_not_words() {
     keep_the_log();
     let mac = Mac::new();
     mac.claude(SIGNED_IN, ANSWERS);
-    let fails = "cat > /dev/null\necho 'quagga limit reached' >&2\nexit 1";
-    mac.codex(":", fails);
+    mac.codex(":", &fakes::codex_fails("ERROR: quagga limit reached"));
     mac.saved(&on_with(CLAUDE));
     let ai = mac.load();
 

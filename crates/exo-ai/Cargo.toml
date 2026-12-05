@@ -1,6 +1,6 @@
 [package]
 name = "exo-ai"
-description = "The AI tools Exo can ask: finding Claude Code, Codex and opencode on this Mac, the saved AI settings, and the one place every AI request goes through."
+description = "The AI tools Exo can ask: finding Claude Code and Codex on this Mac, the saved AI settings, and the one place every AI request goes through."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

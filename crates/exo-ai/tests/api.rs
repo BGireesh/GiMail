@@ -1,5 +1,7 @@
 //! The API-key path against `mock-servers`' stand-ins for Anthropic and OpenAI.
 
+use std::time::{Duration, Instant};
+
 use exo_ai::api::{self, Endpoints};
 use exo_ai::tools::NO_ANSWER;
 use exo_ai::{AiError, Choice, Provider, Request};
@@ -94,6 +96,35 @@ async fn a_model_that_is_named_replaces_the_default() {
 }
 
 #[tokio::test]
+async fn a_blank_model_name_means_the_default_model() {
+    let (server, endpoints) = start().await;
+    let client = api::client();
+    for provider in Provider::ALL {
+        for blank in ["", " \t\n"] {
+            let answer = api::ask(
+                &client,
+                &endpoints,
+                provider,
+                key(provider),
+                Some(blank),
+                &request("Fix grammar"),
+            )
+            .await;
+            assert!(answer.is_ok(), "{blank:?}: {answer:?}");
+        }
+    }
+    assert_eq!(
+        seen(&server).await["models"],
+        serde_json::json!([
+            api::ANTHROPIC_MODEL,
+            api::ANTHROPIC_MODEL,
+            api::OPENAI_MODEL,
+            api::OPENAI_MODEL
+        ])
+    );
+}
+
+#[tokio::test]
 async fn a_refused_key_is_not_signed_in() {
     let (server, endpoints) = start().await;
     let client = api::client();
@@ -156,6 +187,114 @@ async fn too_many_requests_and_server_errors_are_failures_with_the_status() {
             AiError::Failed(choice, "the service answered 500".into())
         );
     }
+}
+
+#[tokio::test]
+async fn forbidden_is_a_failure_with_the_status_and_not_a_refused_key() {
+    // The key is the right one. What it may not do is another matter than replacing it.
+    let (server, endpoints) = start().await;
+    for provider in Provider::ALL {
+        let error = ask(&endpoints, provider, "Fix grammar MOCK-403").await;
+        assert_eq!(
+            error,
+            AiError::Failed(Choice::Key(provider), "the service answered 403".into())
+        );
+        let shown = format!("{error} {error:?}").to_lowercase();
+        // Words from the mock's error bodies.
+        for leaked in ["permission", "country", "territory"] {
+            assert!(!shown.contains(leaked), "{shown}");
+        }
+    }
+    let seen = seen(&server).await;
+    assert_eq!(seen["anthropic"], 1);
+    assert_eq!(seen["openai"], 1);
+}
+
+#[tokio::test]
+async fn an_answer_that_was_cut_off_is_a_failure_and_not_half_an_answer() {
+    let (_server, endpoints) = start().await;
+    for provider in Provider::ALL {
+        let error = ask(&endpoints, provider, "Fix grammar MOCK-CUTOFF").await;
+        assert_eq!(
+            error,
+            AiError::Failed(Choice::Key(provider), "the answer was cut off".into())
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("{} API key failed: the answer was cut off", provider.name())
+        );
+        // None of the half that did arrive is in it.
+        assert!(!format!("{error} {error:?}").contains("Fix"));
+    }
+}
+
+#[tokio::test]
+async fn an_answer_the_service_declined_is_a_failure() {
+    let (_server, endpoints) = start().await;
+    for provider in Provider::ALL {
+        let error = ask(&endpoints, provider, "Fix grammar MOCK-REFUSAL").await;
+        assert_eq!(
+            error,
+            AiError::Failed(
+                Choice::Key(provider),
+                "the service declined to answer".into()
+            )
+        );
+        // Neither the half that arrived nor the mock's own refusal is in it.
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("Fix") && !shown.contains("mock"), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_in_a_body_over_the_limit_is_a_failure() {
+    // The answer itself is short and whole. The body around it is three megabytes, more than is
+    // read.
+    let (_server, endpoints) = start().await;
+    for provider in Provider::ALL {
+        let error = ask(&endpoints, provider, "Fix grammar MOCK-HUGE").await;
+        assert_eq!(
+            error,
+            AiError::Failed(Choice::Key(provider), NO_ANSWER.into())
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_service_slower_than_the_client_s_limit_is_timed_out() {
+    let (_server, endpoints) = start().await;
+    // The mock answers two seconds late.
+    let impatient = api::client_with(Duration::from_millis(300));
+    for provider in Provider::ALL {
+        let started = Instant::now();
+        let asked = api::ask(
+            &impatient,
+            &endpoints,
+            provider,
+            key(provider),
+            None,
+            &request("Fix grammar MOCK-SLOW"),
+        )
+        .await;
+        assert_eq!(asked, Err(AiError::TimedOut(Choice::Key(provider))));
+        assert!(started.elapsed() < Duration::from_millis(1900));
+    }
+
+    // Given the time, the same request is answered.
+    let patient = api::client_with(Duration::from_secs(30));
+    let asked = api::ask(
+        &patient,
+        &endpoints,
+        Provider::Anthropic,
+        key(Provider::Anthropic),
+        None,
+        &request("Fix grammar MOCK-SLOW"),
+    )
+    .await;
+    assert_eq!(
+        asked.as_deref(),
+        Ok("[anthropic] Fix grammar MOCK-SLOW | dear maya")
+    );
 }
 
 #[tokio::test]
