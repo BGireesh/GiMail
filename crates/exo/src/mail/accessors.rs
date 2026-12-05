@@ -74,6 +74,22 @@ impl Mail {
         self.settings.set_quit_warning(warning);
     }
 
+    /// Shows `AI` in the settings menu for `ai`, the app's AI settings, or no such row with `None`.
+    pub fn set_ai(&mut self, ai: Option<exo_ai::Ai>) {
+        self.settings.set_ai(ai);
+    }
+
+    /// Opens Settings' AI dialog, as the menu's `AI` row does. Screenshots open it this way.
+    pub fn open_ai_settings(&mut self) {
+        let now = self.ctx.input(|input| input.time);
+        self.run(
+            crate::commands::Action::Settings(crate::settings::Action::Open(
+                crate::settings::Dialog::Ai,
+            )),
+            now,
+        );
+    }
+
     /// Takes the clock's time for this frame, which everything dated relative to now reads.
     pub(super) fn set_now(&mut self, now: Zoned) {
         if now.timestamp().as_second() / 60 != self.now.timestamp().as_second() / 60 {

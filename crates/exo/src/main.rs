@@ -16,6 +16,53 @@ const MOCK_CLIENT_ID: &str = "exo-dev.apps.googleusercontent.com";
 const MOCK_CLIENT_SECRET: &str = "GOCSPX-mock-servers";
 const MOCK_MICROSOFT_CLIENT_ID: &str = "exo-dev-microsoft";
 
+/// Where real API keys are kept: the login keychain.
+#[cfg(target_os = "macos")]
+fn key_store() -> Arc<dyn exo_ai::KeyStore> {
+    Arc::new(exo_ai::key::KeychainKeys)
+}
+
+/// No keychain off macOS, so keys last for the run.
+#[cfg(not(target_os = "macos"))]
+fn key_store() -> Arc<dyn exo_ai::KeyStore> {
+    Arc::new(exo_ai::MemoryKeys::default())
+}
+
+/// The app's one handle on the AI settings kept in `state`, whose checks and tests run on
+/// `runtime`. On mock-servers (`mock`) its keys die with the run and the providers are the
+/// mock's. `None` when the Mac doesn't say where the home folder is, and Settings then has no AI.
+fn ai_settings(
+    state: &std::path::Path,
+    mock: Option<&url::Url>,
+    runtime: tokio::runtime::Handle,
+) -> Option<exo_ai::Ai> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    let home = std::path::PathBuf::from(home);
+    // A tool needs `USER` to find its own sign-in.
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_default();
+    let keys: Arc<dyn exo_ai::KeyStore> = match mock {
+        Some(_) => Arc::new(exo_ai::MemoryKeys::default()),
+        None => key_store(),
+    };
+    let endpoints = match mock {
+        Some(origin) => exo_ai::Endpoints::mock(origin.as_str()),
+        None => exo_ai::Endpoints::real(),
+    };
+    Some(exo_ai::Ai::load(exo_ai::Config {
+        state: state.to_owned(),
+        folders: exo_ai::find::folders(&home),
+        home,
+        user,
+        keys,
+        endpoints,
+        runtime,
+        status_limit: exo_ai::tools::STATUS_LIMIT,
+        ask_limit: exo_ai::tools::ASK_LIMIT,
+    }))
+}
+
 fn main() -> anyhow::Result<()> {
     // This goes first. An update's helper runs here and exits, and a relaunch's update flags
     // come off.
@@ -133,6 +180,15 @@ fn main() -> anyhow::Result<()> {
         }));
         options
     };
+    // AI's sign-in checks and tests run on a thread of their own. The accounts' runtime is made
+    // with sign-in, inside the app, where this can't reach it.
+    let ai_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("ai")
+        .enable_all()
+        .build()
+        .context("starting the AI runtime")?;
+    let ai_handle = ai_runtime.handle().clone();
     let result = fastframe_graphics::Graphics::new("Exo")
         .run_native(options, || {
             let (assets, config, state, mock) = (
@@ -148,6 +204,7 @@ fn main() -> anyhow::Result<()> {
                 updates.clone(),
                 receipt.clone(),
             );
+            let ai_handle = ai_handle.clone();
             Box::new(move |cc| {
                 exo::mail_client::ready();
                 // Exo.app's first run on real mail makes it the default email app.
@@ -156,6 +213,8 @@ fn main() -> anyhow::Result<()> {
                 }
                 // `Warn Before Quitting`, which the quit alert and the settings menu share.
                 let quit_warning = desktop::QuitWarning::load(&state);
+                // The AI settings, which every window and account shares.
+                let ai = ai_settings(&state, mock.as_ref(), ai_handle);
                 let zoom = exo::zoom::Zoom::load(&state);
                 // The tabs open where the last run left them, kept beside the window's place.
                 let tabs = state.clone();
@@ -197,6 +256,9 @@ fn main() -> anyhow::Result<()> {
                     Opening::launch(),
                 ));
                 app.set_quit_warning(quit_warning);
+                if let Some(ai) = ai {
+                    app.set_ai(ai);
+                }
                 app.set_zoom(zoom);
                 app.keep_tabs(&cc.egui_ctx, &tabs);
                 if let Some(notifier) = notifier {
@@ -212,6 +274,8 @@ fn main() -> anyhow::Result<()> {
             })
         })
         .map_err(|error| anyhow::anyhow!("{error}"));
+    // Quitting stops a check or a test in progress, and doesn't wait on the Keychain.
+    ai_runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     if let Some(dir) = &mock_state {
         let _ = std::fs::remove_dir_all(dir);
     }

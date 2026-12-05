@@ -6,6 +6,7 @@
 //! feature Exo doesn't have yet are left out. See [`menu`] for the full list.
 
 mod account_settings;
+mod ai;
 mod auto_advance;
 mod auto_bcc;
 mod autocorrect;
@@ -36,6 +37,7 @@ use exo_store::{ListId, RemoteContentBlocking, Theme};
 use crate::account::Account;
 
 pub use account_settings::Event as AccountEvent;
+pub use ai::Event as AiEvent;
 pub use auto_advance::Event as AutoAdvanceEvent;
 pub use auto_bcc::Event as AutoBccEvent;
 pub use downloads::Event as DownloadsEvent;
@@ -53,6 +55,8 @@ pub(crate) use split_inbox::{
 /// The announcement the gear's dot is for. The dot shows until Settings is opened on this device.
 const NEW_SETTING: &str = "2023-06-13-salespackUI";
 const DIALOG: &[Region] = &[Region::Dialog];
+/// How often the AI dialog looks again while a sign-in check or a test is running.
+const AI_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a settings command, row or button does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +139,8 @@ pub enum Action {
     InstantIntro(InstantIntroEvent),
     /// Something in the Emoji dialog.
     Emoji(EmojiEvent),
+    /// Something in the AI dialog.
+    Ai(AiEvent),
 }
 
 /// An account setting one of the menu's toggles flips.
@@ -200,6 +206,8 @@ pub enum Dialog {
     Autocorrect,
     /// Notes: where thread notes show (Exo's own).
     Notes,
+    /// AI: the switch, the AI tools on this Mac and the default (Exo's own).
+    Ai,
 }
 
 /// The settings menu and dialogs on screen.
@@ -223,6 +231,9 @@ pub struct Settings {
     login_item: login_item::LoginItem,
     /// `Warn Before Quitting`, when the app has it.
     quit_warning: Option<crate::desktop::QuitWarning>,
+    /// The app's AI settings, when it has them, and the AI dialog's key form and row errors.
+    ai: Option<exo_ai::Ai>,
+    ai_page: ai::State,
     /// The Notifications dialog's open list.
     notifications: notifications::State,
     /// The Reminders dialog's inputs.
@@ -261,6 +272,8 @@ impl Settings {
             accounts: account_settings::State::default(),
             login_item: login_item::LoginItem::new(ctx),
             quit_warning: None,
+            ai: None,
+            ai_page: ai::State::default(),
             notifications: notifications::State::default(),
             reminders: reminders::State::default(),
             auto_advance: auto_advance::State::default(),
@@ -321,6 +334,11 @@ impl Settings {
         self.quit_warning = warning;
     }
 
+    /// Shows the menu's `AI` row and its dialog for `ai`, or no row without one.
+    pub fn set_ai(&mut self, ai: Option<exo_ai::Ai>) {
+        self.ai = ai;
+    }
+
     /// Hides the menu, as the right pane moving to another conversation does.
     pub fn hide(&mut self) {
         self.visible = false;
@@ -371,6 +389,14 @@ impl Settings {
             Action::Open(dialog) => {
                 match dialog {
                     Dialog::Theme | Dialog::Images | Dialog::Autocorrect | Dialog::Notes => {}
+                    // Opening it checks the tools afresh, once. Without AI there's no dialog.
+                    Dialog::Ai => {
+                        let Some(ai) = &self.ai else {
+                            return Outcome::default();
+                        };
+                        ai.look_again();
+                        self.ai_page = ai::State::default();
+                    }
                     Dialog::SplitInbox => self.splits.open_list(),
                     Dialog::HideEmptySplits => self.splits.open_hide_empty(),
                     Dialog::BlockedSenders => self.blocked.reset(),
@@ -429,6 +455,8 @@ impl Settings {
                 {
                     account.update_settings(|settings| settings.reminders = saved);
                 }
+                // A key half typed is forgotten.
+                self.ai_page.form.close();
                 self.dialog_open = false;
             }
             Action::SetTheme(theme) => account.update_settings(|settings| settings.theme = theme),
@@ -556,6 +584,7 @@ impl Settings {
                     }));
                 }
             }
+            Action::Ai(event) => self.run_ai(event),
             Action::Emoji(event) => {
                 let current = account.settings().emoji_skin_tone.unwrap_or_default();
                 let tone = self.emoji.handle(event, current);
@@ -679,7 +708,55 @@ impl Settings {
         }
     }
 
+    /// Carries out what was done in the AI dialog.
+    fn run_ai(&mut self, event: AiEvent) {
+        let Some(ai) = &self.ai else {
+            return;
+        };
+        let page = &mut self.ai_page;
+        match event {
+            AiEvent::SetOn(on) => {
+                ai.set_on(on);
+                if !on {
+                    page.form.close();
+                }
+            }
+            AiEvent::Choose(choice) => ai.set_default(choice),
+            AiEvent::ChoosePath(tool) => {
+                // A cancelled chooser leaves the row as it was.
+                if let Some(path) = crate::downloads::pick_file() {
+                    match ai.set_path(tool, &path) {
+                        Ok(()) => page.path_errors.remove(&tool),
+                        Err(error) => page.path_errors.insert(tool, error),
+                    };
+                }
+            }
+            AiEvent::Test => ai.test(),
+            AiEvent::LookAgain => {
+                page.path_errors.clear();
+                ai.look_again();
+            }
+            AiEvent::AddKey => page.form.open(exo_ai::Provider::Anthropic),
+            AiEvent::ReplaceKey(provider) => page.form.open(provider),
+            AiEvent::KeyProvider(provider) => page.form.set_provider(provider),
+            // Saving a key leaves the default alone: the user picks the key's row.
+            AiEvent::SaveKey => match ai.save_key(page.form.provider(), page.form.typed()) {
+                Ok(()) => page.form.close(),
+                Err(error) => {
+                    if let exo_ai::KeyError::Store(error) = &error {
+                        log::warn!("the AI key wasn't saved: {error}");
+                    }
+                    page.form.set_error(key_error(&error).to_owned());
+                }
+            },
+            AiEvent::CancelKey => page.form.close(),
+            AiEvent::RemoveKey(provider) => ai.remove_key(provider),
+        }
+    }
+
     fn open(&mut self, dialog: Dialog) {
+        // A key half typed in the AI dialog is forgotten when another dialog takes its place.
+        self.ai_page.form.close();
         // The split dialogs share one overlay, so moving between them doesn't fade it again.
         let shared = |dialog| matches!(dialog, Some(Dialog::SplitInbox | Dialog::HideEmptySplits));
         if !(self.dialog_open && shared(self.dialog) && shared(Some(dialog))) {
@@ -726,7 +803,7 @@ impl Settings {
             Dialog::SplitInbox | Dialog::HideEmptySplits => {
                 self.splits.register_keys(commands, &wrap);
             }
-            Dialog::Theme | Dialog::Images | Dialog::Autocorrect | Dialog::Notes => {}
+            Dialog::Theme | Dialog::Images | Dialog::Autocorrect | Dialog::Notes | Dialog::Ai => {}
         }
     }
 
@@ -755,6 +832,7 @@ impl Settings {
             menu::ExoRows {
                 open_at_login: self.login_item.on(),
                 warn_before_quitting: quit_warning,
+                ai: self.ai.is_some(),
             },
             outlook,
         )
@@ -933,6 +1011,41 @@ impl Settings {
                 );
                 self.finish_dialog(response, std::convert::identity)
             }
+            Dialog::Ai => {
+                let Some(ai) = &self.ai else {
+                    self.dialog = None;
+                    return None;
+                };
+                // However the dialog closed, a key half typed is forgotten.
+                if !self.dialog_open {
+                    self.ai_page.form.close();
+                }
+                let (rows, tested) = (ai.rows(), ai.tested());
+                // The tools answer off this thread, so the dialog looks again while it waits.
+                let version = ai.version();
+                if self.ai_page.seen.replace(version) != Some(version) {
+                    ctx.request_repaint();
+                }
+                let on = ai.is_on();
+                let checking = rows.iter().any(|row| row.state == exo_ai::State::Unchecked);
+                let waiting = tested == exo_ai::Tested::Running || (on && checking);
+                if waiting {
+                    ctx.request_repaint_after(AI_POLL);
+                }
+                let response = ai::dialog(
+                    ctx,
+                    area,
+                    self.dialog_open,
+                    ai::View {
+                        on,
+                        rows: &rows,
+                        tested: &tested,
+                        form: &mut self.ai_page.form,
+                        path_errors: &self.ai_page.path_errors,
+                    },
+                );
+                self.finish_dialog(response, Action::Ai)
+            }
             Dialog::SplitInbox | Dialog::HideEmptySplits => {
                 let Some((event, close)) =
                     self.splits.show(ctx, area, self.dialog_open, account, book)
@@ -963,6 +1076,16 @@ impl Settings {
         } else {
             event.map(map)
         }
+    }
+}
+
+/// The sentence the key form shows for `error`.
+fn key_error(error: &exo_ai::KeyError) -> &'static str {
+    match error {
+        exo_ai::KeyError::Empty => "Enter a key.",
+        exo_ai::KeyError::TooLong => "That key is too long.",
+        exo_ai::KeyError::NotPlain => "A key has no spaces or unusual characters.",
+        exo_ai::KeyError::Store(_) => "Email couldn't save the key in the Keychain.",
     }
 }
 

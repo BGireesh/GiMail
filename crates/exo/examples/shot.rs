@@ -6,7 +6,7 @@
 //!        [--teardown corrupt|full|locked|error] [--vacation JSON] [--calendar-event JSON]...
 //!        [--places "NAME|ADDRESS;…"] [--joined TIMESTAMP] [--inbox-zero-photo FILE] [--first-run] [--account-setup] [--welcome-alert]
 //!        [--first-get-me-to-zero]
-//!        [--updates]
+//!        [--updates] [--ai JSON [--ai-dialog]]
 //!
 //! The account is in-process mock servers with its defaults (seed 1, now 2026-11-17 09:00 New
 //! York) synced into a fresh store in a temporary directory, so every run shows the same mail.
@@ -42,6 +42,14 @@
 //!
 //! `--updates` gives Exo an updater whose checks never hear back, for ⌘K's `Check for Updates`:
 //! `--keys "Meta+k type:check%20for%20updates Enter"` shows `Checking for updates…`.
+//!
+//! `--ai JSON` gives Exo AI settings made of stand-ins, so Settings has its `AI` row, and
+//! `--ai-dialog` opens that row's dialog. The JSON is `{"on": true, "default": "claude", "tools":
+//! {"claude": "signed-in", "codex": "not-signed-in"}, "keys": ["anthropic"]}`. A tool is
+//! `signed-in`, `not-signed-in`, `missing` (as is one left out) or `hangs`, whose check is given
+//! up on after half a second (`Couldn't check`). A signed-in stand-in answers `Test` with `OK`.
+//! Each provider in `keys` has a made-up key ending in `ab12`, and asking with one fails, because
+//! nothing answers at its address. The key step `ai-wait` waits for the checks or a test to end.
 //!
 //! `--signed-out` starts on the sign-in screen, with no account on the device. Its sign-in never
 //! hears back from the browser, so `--keys Enter` shows the spinner. With `--sign-in-error` the
@@ -117,6 +125,110 @@ struct Options {
     welcome_alert: bool,
     first_get_me_to_zero: bool,
     updates: bool,
+    /// The AI settings' stand-ins (`--ai`), and whether their dialog opens (`--ai-dialog`).
+    ai: Option<String>,
+    ai_dialog: bool,
+}
+
+/// What `--ai` asks for.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AiShot {
+    #[serde(default)]
+    on: bool,
+    #[serde(default)]
+    default: Option<exo_ai::Choice>,
+    #[serde(default)]
+    tools: std::collections::BTreeMap<exo_ai::Tool, FakeTool>,
+    #[serde(default)]
+    keys: Vec<exo_ai::Provider>,
+}
+
+/// How a stand-in for a tool answers when asked whether it is signed in.
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum FakeTool {
+    SignedIn,
+    NotSignedIn,
+    Missing,
+    Hangs,
+}
+
+/// `--ai`: AI settings in `dir` whose tools are shell scripts there, with made-up keys kept in
+/// memory and providers nothing answers at. One script stands in for any tool: its sign-in check
+/// prints Claude Code's JSON and exits as Codex does, and asked anything it answers `OK` both
+/// ways.
+fn ai_for_shot(
+    json: &str,
+    dir: &std::path::Path,
+    runtime: tokio::runtime::Handle,
+) -> anyhow::Result<exo_ai::Ai> {
+    use exo_ai::KeyStore as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let shot: AiShot = serde_json::from_str(json).context("--ai takes JSON")?;
+    let (bin, state) = (dir.join("bin"), dir.join("state"));
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(&state)?;
+    for (tool, fake) in &shot.tools {
+        let status = match fake {
+            FakeTool::Missing => continue,
+            FakeTool::SignedIn => "echo '{\"loggedIn\": true}'",
+            FakeTool::NotSignedIn => "echo '{\"loggedIn\": false}'; exit 1",
+            FakeTool::Hangs => "exec sleep 30",
+        };
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\nauth | login) {status} ;;\n*)\n  cat >/dev/null\n  \
+             while [ $# -gt 0 ]; do\n    if [ \"$1\" = \"-o\" ]; then echo OK >\"$2\"; fi\n    \
+             shift\n  done\n  echo '{{\"is_error\":false,\"result\":\"OK\"}}'\n  ;;\nesac\n"
+        );
+        let path = bin.join(tool.program());
+        std::fs::write(&path, script)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    exo_ai::Saved {
+        on: shot.on,
+        default: shot.default,
+        ..exo_ai::Saved::default()
+    }
+    .save(&state)?;
+    let keys = exo_ai::MemoryKeys::default();
+    for provider in &shot.keys {
+        keys.set(
+            *provider,
+            &format!("sk-shot-{}-0000ab12", provider.account()),
+        )?;
+    }
+    Ok(exo_ai::Ai::load(exo_ai::Config {
+        state,
+        home: dir.to_owned(),
+        user: "shot".to_owned(),
+        folders: vec![bin],
+        keys: Arc::new(keys),
+        endpoints: exo_ai::Endpoints::mock("http://127.0.0.1:1"),
+        runtime,
+        status_limit: Duration::from_millis(500),
+        ask_limit: Duration::from_secs(5),
+    }))
+}
+
+/// Runs frames until the AI page has no sign-in check or test to wait for, five seconds at most.
+fn ai_settle(harness: &mut egui_kittest::Harness<'_, exo::App>, ai: &exo_ai::Ai) {
+    let started = Instant::now();
+    loop {
+        harness.run_steps(1);
+        let checking = ai.is_on()
+            && ai
+                .rows()
+                .iter()
+                .any(|row| row.state == exo_ai::State::Unchecked);
+        let waiting = checking || ai.tested() == exo_ai::Tested::Running;
+        if !waiting || started.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    harness.run_steps(2);
 }
 
 /// The releases for `--updates`, whose checks never hear back, and an app around them that shows
@@ -216,7 +328,7 @@ impl outlook::TokenProvider for Refreshing {
 
 fn options() -> anyhow::Result<Options> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: shot <out.png> [width height] [--keys \"j x e\"] [--hover X,Y] [--theme snow|carbon|auto] [--outlook] [--settings FILE] [--device-settings FILE] [--split-library FILE] [--signed-out [--sign-in-error | --no-client] | --revoked] [--accounts LIST] [--calendar-accounts LIST] [--photo] [--contact-photos] [--eml FILE]... [--connection offline|auth|gmail|throttled|disabled] [--fault JSON]... [--teardown corrupt|full|locked|error] [--vacation JSON] [--calendar-event JSON]... [--pdf FILE] [--places \"NAME|ADDRESS;…\"] [--joined TIMESTAMP] [--locale en_GB] [--first-run] [--account-setup] [--welcome-alert] [--first-get-me-to-zero]";
+    let usage = "usage: shot <out.png> [width height] [--keys \"j x e\"] [--hover X,Y] [--theme snow|carbon|auto] [--outlook] [--settings FILE] [--device-settings FILE] [--split-library FILE] [--signed-out [--sign-in-error | --no-client] | --revoked] [--accounts LIST] [--calendar-accounts LIST] [--photo] [--contact-photos] [--eml FILE]... [--connection offline|auth|gmail|throttled|disabled] [--fault JSON]... [--teardown corrupt|full|locked|error] [--vacation JSON] [--calendar-event JSON]... [--pdf FILE] [--places \"NAME|ADDRESS;…\"] [--joined TIMESTAMP] [--locale en_GB] [--first-run] [--account-setup] [--welcome-alert] [--first-get-me-to-zero] [--updates] [--ai JSON [--ai-dialog]]";
     let mut options = Options {
         out: args.next().context(usage)?,
         width: 1280.0,
@@ -250,6 +362,8 @@ fn options() -> anyhow::Result<Options> {
         welcome_alert: false,
         first_get_me_to_zero: false,
         updates: false,
+        ai: None,
+        ai_dialog: false,
     };
     let mut positional = Vec::new();
     while let Some(arg) = args.next() {
@@ -313,6 +427,8 @@ fn options() -> anyhow::Result<Options> {
             "--welcome-alert" => options.welcome_alert = true,
             "--first-get-me-to-zero" => options.first_get_me_to_zero = true,
             "--updates" => options.updates = true,
+            "--ai" => options.ai = Some(args.next().context(usage)?),
+            "--ai-dialog" => options.ai_dialog = true,
             "--locale" => exo::format::locale::install(exo::format::locale::Locale::named(
                 &args.next().context(usage)?,
             )),
@@ -664,6 +780,14 @@ fn main() -> anyhow::Result<()> {
         None
     };
 
+    let ai = match &options.ai {
+        Some(json) => Some(ai_for_shot(
+            json,
+            &stores.join("ai"),
+            runtime.handle().clone(),
+        )?),
+        None => None,
+    };
     let assets = exo::assets_dir();
     let mut harness = egui_kittest::Harness::builder()
         .with_size([options.width, options.height])
@@ -692,6 +816,9 @@ fn main() -> anyhow::Result<()> {
             // `Warn Before Quitting` from the settings menu, loaded as Exo loads it, which leaves
             // it on.
             app.set_quit_warning(exo::desktop::QuitWarning::load(&stores));
+            if let Some(ai) = &ai {
+                app.set_ai(ai.clone());
+            }
             if options.updates {
                 app.set_updates(exo::update::Updates::with(Unanswered, Unanswered));
             }
@@ -755,6 +882,15 @@ fn main() -> anyhow::Result<()> {
         }
     }
     settle(&mut harness);
+    if options.ai_dialog {
+        let ai = ai.as_ref().context("--ai-dialog needs --ai")?;
+        harness
+            .state_mut()
+            .mail_mut()
+            .context("--ai-dialog needs mail")?
+            .open_ai_settings();
+        ai_settle(&mut harness, ai);
+    }
     if let Some(connection) = options.connection {
         let url = server.url().join("/__mock/faults")?;
         let fault = |fault: serde_json::Value| {
@@ -865,6 +1001,12 @@ fn main() -> anyhow::Result<()> {
                 .mail_mut()
                 .context("`download:N:P` needs mail")?
                 .hold_download(card.parse()?, percent.parse()?);
+            since_key = Some(settle(&mut harness));
+            continue;
+        }
+        if name == "ai-wait" {
+            // The AI page's sign-in checks or its test, which end in their own time.
+            ai_settle(&mut harness, ai.as_ref().context("`ai-wait` needs --ai")?);
             since_key = Some(settle(&mut harness));
             continue;
         }
