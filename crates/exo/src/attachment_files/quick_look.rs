@@ -31,7 +31,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[name = "ExoPreviewItem"]
     #[ivars = Item]
-    pub(super) struct PreviewItem;
+    struct PreviewItem;
 
     unsafe impl NSObjectProtocol for PreviewItem {}
 
@@ -63,7 +63,7 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "ExoQuickLookController"]
     #[ivars = RefCell<Option<Retained<PreviewItem>>>]
-    pub(super) struct Controller;
+    struct Controller;
 
     // The `QLPreviewPanelController` methods. The panel picks the first object in the responder
     // chain that accepts control of it, and hands itself over while it's open.
@@ -115,7 +115,7 @@ impl Controller {
 }
 
 /// What Quick Look needs of the app's window and the panel, which tests stand in for.
-pub(super) trait Window {
+trait Window {
     /// A controller of the panel that this window holds.
     type Controller: Copy;
 
@@ -135,7 +135,7 @@ pub(super) trait Window {
 }
 
 /// The app's window and the shared `QLPreviewPanel`.
-pub(super) struct AppKit(MainThreadMarker);
+struct AppKit(MainThreadMarker);
 
 impl Window for AppKit {
     type Controller = &'static Controller;
