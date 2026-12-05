@@ -69,7 +69,7 @@ impl Mail {
     pub(crate) fn calendar_details_covered(&self) -> bool {
         // The palette and the shortcuts as they are now, then whatever else takes the keyboard
         // this frame.
-        self.calendar.prompt.is_some()
+        self.calendar_prompt().is_some()
             || [self.commands.region(), self.resolve_region()]
                 .into_iter()
                 .any(|region| {
