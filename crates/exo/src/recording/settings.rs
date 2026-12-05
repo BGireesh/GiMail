@@ -203,7 +203,7 @@ mod tests {
         let movies = home.join("Movies").join("Exo Recordings");
         assert_eq!(folder(&ctx), movies);
         assert_eq!(shared(&ctx).folder(), movies, "the recorder's too");
-        assert_eq!(display(&ctx), None, "the main display");
+        assert_eq!(shared(&ctx).display(), None, "the main display");
         assert!(
             !dir.join(FILE_NAME).exists(),
             "nothing is written until something is chosen"
@@ -229,11 +229,11 @@ mod tests {
 
         recorder.choose_display(Some(7));
         assert_eq!(
-            display(&ctx),
+            shared(&ctx).display(),
             Some(7),
             "the recorder's choice reaches Settings"
         );
-        choose_display(&ctx, Some(9));
+        shared(&ctx).choose_display(Some(9));
         assert_eq!(recorder.display(), Some(9), "and Settings' the recorder");
 
         let json: serde_json::Value =
@@ -249,12 +249,12 @@ mod tests {
         let relaunched = Context::default();
         install(&relaunched, &dir);
         assert_eq!(folder(&relaunched), desktop, "read back at the next launch");
-        assert_eq!(display(&relaunched), Some(9));
+        assert_eq!(shared(&relaunched).display(), Some(9));
 
-        choose_display(&relaunched, None);
+        shared(&relaunched).choose_display(None);
         let again = Context::default();
         install(&again, &dir);
-        assert_eq!(display(&again), None, "back to the main display");
+        assert_eq!(shared(&again).display(), None, "back to the main display");
         assert_eq!(folder(&again), desktop, "and the folder stays");
         std::fs::remove_dir_all(dir).expect("cleans up");
     }
@@ -287,7 +287,7 @@ mod tests {
             default,
             "nor is one read from the file"
         );
-        assert_eq!(display(&relaunched), Some(3), "its display still counts");
+        assert_eq!(shared(&relaunched).display(), Some(3), "its display still counts");
         std::fs::remove_dir_all(dir).expect("cleans up");
     }
 }
