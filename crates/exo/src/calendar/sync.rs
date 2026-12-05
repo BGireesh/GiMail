@@ -1598,11 +1598,22 @@ mod tests {
         std::path::PathBuf,
         crate::account::Account,
     ) {
+        account_on(name, mock_servers::Config::default())
+    }
+
+    /// [`account`], on mock servers built from `config`.
+    fn account_on(
+        name: &str,
+        config: mock_servers::Config,
+    ) -> (
+        tokio::runtime::Runtime,
+        mock_servers::MockServer,
+        std::path::PathBuf,
+        crate::account::Account,
+    ) {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let server = runtime
-            .block_on(mock_servers::MockServer::start(
-                mock_servers::Config::default(),
-            ))
+            .block_on(mock_servers::MockServer::start(config))
             .expect("mock starts");
         let tokens = Arc::new(gmail::StaticToken(mock_servers::DEV_ACCESS_TOKEN.into()));
         let dir = std::env::temp_dir().join(format!("exo-calendar-{name}-{}", std::process::id()));
@@ -1759,6 +1770,152 @@ mod tests {
         assert!(
             found["items"].as_array().is_some_and(Vec::is_empty),
             "Calendar never heard of it"
+        );
+    }
+
+    const LENA: &str = "lena@brightmoor.co";
+    /// How many `Transferred from …` calendars the busy account has besides its own.
+    const TRANSFERRED: usize = 80;
+    /// How long each of Google's answers takes for the busy account. One at a time, its
+    /// calendars take [`TRANSFERRED`] times this to fetch.
+    const LATENCY: Duration = Duration::from_millis(150);
+
+    /// An account that syncs [`TRANSFERRED`] empty calendars besides its own, as one that took
+    /// over many colleagues' calendars does, with every answer of Google's [`LATENCY`] late.
+    fn busy_account(
+        name: &str,
+    ) -> (
+        tokio::runtime::Runtime,
+        mock_servers::MockServer,
+        std::path::PathBuf,
+        crate::account::Account,
+    ) {
+        account_on(
+            name,
+            mock_servers::Config {
+                extra_calendars: TRANSFERRED,
+                latency: LATENCY,
+                ..mock_servers::Config::default()
+            },
+        )
+    }
+
+    /// `days` of the busy account's own calendar, with every calendar of its synced.
+    fn busy_window(days: Range<Date>) -> Window {
+        let mut synced: Vec<String> = (0..TRANSFERRED)
+            .map(|n| format!("transferred-{n}@group.calendar.google.com"))
+            .collect();
+        synced.push(ME.into());
+        Window {
+            days,
+            shown: vec![ME.into()],
+            synced,
+            tz: TimeZone::get("America/New_York").expect("zone"),
+        }
+    }
+
+    /// Waits until `done` holds, idle or not, for `within` at most.
+    fn soon(calendar: &CalendarSync, within: Duration, done: impl Fn(&Data) -> bool) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < within {
+            if done(&calendar.data()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Waits until the task is idle, for as long as the busy account's calendars take one at a
+    /// time and more.
+    fn idle(calendar: &CalendarSync) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < LATENCY * (TRANSFERRED as u32) * 3 {
+            if calendar.is_idle() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn a_guest_s_calendar_comes_while_my_calendars_are_fetched() {
+        let (_runtime, _server, dir, account) = busy_account("calendar-busy-guest");
+        let calendar = account.calendar();
+        assert!(idle(calendar), "the calendars are listed");
+        let monday = Date::constant(2026, 11, 16);
+        let window = busy_window(monday..Date::constant(2026, 11, 23));
+        let tz = window.tz.clone();
+        calendar.show(window);
+        // Meanwhile, a guest's calendar is asked for, as Meet does.
+        let day = |date: Date| date.to_zoned(tz.clone()).expect("exists").timestamp();
+        calendar.load_guests(
+            &[LENA.to_owned()],
+            day(Date::constant(2026, 11, 17)),
+            day(Date::constant(2026, 11, 18)),
+        );
+        let came = soon(calendar, Duration::from_secs(3), |data| {
+            data.guests.get(LENA).is_some_and(|guest| !guest.loading)
+        });
+        let loading = calendar.data().loading;
+        assert!(idle(calendar));
+        drop(account);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(came, "Lena's calendar came");
+        assert!(loading, "while my calendars were still being fetched");
+    }
+
+    #[test]
+    fn days_asked_for_during_a_fetch_show_their_stored_events_at_once() {
+        let (_runtime, _server, dir, account) = busy_account("calendar-busy-days");
+        let calendar = account.calendar();
+        let this_week = busy_window(Date::constant(2026, 11, 16)..Date::constant(2026, 11, 23));
+        calendar.show(this_week.clone());
+        assert!(idle(calendar), "this week is fetched");
+        assert!(
+            !calendar.data().events.is_empty(),
+            "the fixtures have events this week"
+        );
+        // Days never fetched, whose fetch takes a while.
+        let spring = busy_window(Date::constant(2027, 3, 1)..Date::constant(2027, 3, 8));
+        calendar.show(spring.clone());
+        assert!(
+            soon(calendar, Duration::from_secs(2), |data| {
+                data.window.as_ref() == Some(&spring)
+            }),
+            "spring is on screen"
+        );
+        // Back to this week while spring is still being fetched.
+        calendar.show(this_week.clone());
+        let shown = soon(calendar, Duration::from_secs(2), |data| {
+            data.window.as_ref() == Some(&this_week) && !data.events.is_empty()
+        });
+        assert!(idle(calendar));
+        drop(account);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(shown, "this week's stored events show without waiting for spring");
+    }
+
+    #[test]
+    fn my_calendars_are_fetched_several_at_a_time() {
+        let (_runtime, _server, dir, account) = busy_account("calendar-busy-together");
+        let calendar = account.calendar();
+        assert!(idle(calendar), "the calendars are listed");
+        let window = busy_window(Date::constant(2026, 11, 16)..Date::constant(2026, 11, 23));
+        let started = Instant::now();
+        calendar.show(window.clone());
+        assert!(idle(calendar), "the week is fetched");
+        let took = started.elapsed();
+        let data = calendar.data();
+        drop(account);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(data.window.as_ref(), Some(&window));
+        assert!(!data.loading, "nothing is loading once every calendar came");
+        // One at a time they take the latency each.
+        assert!(
+            took < LATENCY * (TRANSFERRED as u32) / 2,
+            "{TRANSFERRED} calendars came in {took:?}"
         );
     }
 

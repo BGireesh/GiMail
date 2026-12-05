@@ -46,6 +46,10 @@ pub struct Config {
     /// per app and mailbox does: one more is refused with a 429. `None` (the default) sets no
     /// limit.
     pub graph_concurrency: Option<u32>,
+    /// How many more calendars the account has, each selected, without events, and named
+    /// `Transferred from …` (`transferred-{n}@group.calendar.google.com`), as an account that
+    /// took over many colleagues' calendars has. None by default.
+    pub extra_calendars: usize,
 }
 
 impl Default for Config {
@@ -62,6 +66,7 @@ impl Default for Config {
             photo: false,
             contact_photos: false,
             graph_concurrency: None,
+            extra_calendars: 0,
         }
     }
 }

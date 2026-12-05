@@ -333,7 +333,8 @@ pub fn personal(email: &str, now: &Zoned) -> Calendars {
     calendars
 }
 
-pub fn calendars(now: &Zoned) -> Calendars {
+/// The account's calendars and events, with `extra` more empty `Transferred from …` calendars.
+pub fn calendars(now: &Zoned, extra: usize) -> Calendars {
     let me = cast::me();
     let tz_name = zone_name(now);
     let entry = |id: &str, summary: &str, color: (&str, &str, &str), role: &str| {
@@ -362,6 +363,15 @@ pub fn calendars(now: &Zoned) -> Calendars {
             )
         },
     ];
+    let mut entries = entries;
+    entries.extend((0..extra).map(|n| {
+        entry(
+            &format!("transferred-{n}@group.calendar.google.com"),
+            &format!("Transferred from colleague{n}@brightmoor.co"),
+            ("1", "#ac725e", "#000000"),
+            "owner",
+        )
+    }));
     let mut calendars = Calendars::new(me.email, now.time_zone().clone(), entries);
 
     for meeting in MEETINGS {

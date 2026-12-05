@@ -162,7 +162,7 @@ pub fn world(config: &Config) -> World {
         clock: Clock::new(now.timestamp()),
         graph: crate::graph::Outlook::new(&mail, outlook_folders(&labels)),
         mail,
-        calendar: calendar::calendars(now),
+        calendar: calendar::calendars(now, config.extra_calendars),
         others: std::collections::BTreeMap::new(),
         people: people::directory(
             GOOGLE_ID,
