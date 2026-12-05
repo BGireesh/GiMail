@@ -2309,6 +2309,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "exo-ai"
+version = "0.2.2"
+dependencies = [
+ "libc",
+ "log",
+ "mock-servers",
+ "reqwest",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "exo-auth"
 version = "0.2.2"
 dependencies = [
