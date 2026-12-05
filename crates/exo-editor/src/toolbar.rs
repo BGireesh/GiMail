@@ -967,7 +967,11 @@ mod tests {
             }
             // 7px of padding at each end, 26px a button, 7px between two.
             let width = if ai { 337.0 } else { 304.0 };
-            assert!((frame.width() - width).abs() < 0.01, "ai: {ai}: {}", frame.width());
+            assert!(
+                (frame.width() - width).abs() < 0.01,
+                "ai: {ai}: {}",
+                frame.width()
+            );
         }
     }
 
