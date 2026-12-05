@@ -3,11 +3,22 @@
 //! path and in its wire format.
 //!
 //! The answer repeats what was asked, `[anthropic] <system prompt> | <user text>`, so a test can
-//! see that the two parts arrived apart. A system prompt containing `MOCK-429` or `MOCK-500` is
-//! answered with that status, and `MOCK-GARBLED` with a 200 that isn't JSON. `/ai/redirect` sends
-//! the caller on to the Messages path, and `/__mock/ai/requests` says what arrived where.
+//! see that the two parts arrived apart. A word in the system prompt asks for something else:
+//!
+//! - `MOCK-403`, `MOCK-429` or `MOCK-500`: that status, with the provider's error body.
+//! - `MOCK-GARBLED`: a 200 that isn't JSON.
+//! - `MOCK-CUTOFF`: a 200 with the first half of the answer, stopped at the token limit as each
+//!   provider says it (`stop_reason: "max_tokens"`, `status: "incomplete"`).
+//! - `MOCK-REFUSAL`: a 200 with the first half of the answer and the provider's refusal
+//!   (`stop_reason: "refusal"`, a `refusal` content part).
+//! - `MOCK-HUGE`: a 200 with the whole answer and three megabytes of padding beside it.
+//! - `MOCK-SLOW`: the usual answer, two seconds late.
+//!
+//! `/ai/redirect` sends the caller on to the Messages path, and `/__mock/ai/requests` says what
+//! arrived where.
 
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -25,6 +36,12 @@ const OPENAI_KEY: &str = "mock-openai-key";
 
 /// Where `/ai/redirect` sends its caller.
 const MESSAGES: &str = "/ai/anthropic/v1/messages";
+
+/// How late a `MOCK-SLOW` answer is.
+const SLOW: Duration = Duration::from_secs(2);
+
+/// How much padding a `MOCK-HUGE` answer carries, in bytes.
+const HUGE: usize = 3 << 20;
 
 /// What has arrived, as `/__mock/ai/requests` reports it.
 #[derive(Debug, Default, Clone, Serialize)]
@@ -110,8 +127,18 @@ async fn messages(State(seen): Shared, headers: HeaderMap, body: Bytes) -> Respo
         return invalid("messages: at least one message is required");
     };
     let system = body["system"].as_str().unwrap_or_default();
-    match scripted(system) {
+    let scripted = scripted(system);
+    let whole = format!("[anthropic] {system} | {text}");
+    // How the answer ends, what of it is there, and what else the body carries.
+    let (stop_reason, text, extra) = match scripted {
         Some(Scripted::Garbled) => return garbled(),
+        Some(Scripted::Forbidden) => {
+            return fail(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "Your API key does not have permission to use the specified resource.",
+            );
+        }
         Some(Scripted::TooMany) => {
             return fail(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -126,24 +153,40 @@ async fn messages(State(seen): Shared, headers: HeaderMap, body: Bytes) -> Respo
                 "Internal server error",
             );
         }
-        None => {}
-    }
+        Some(Scripted::CutOff) => ("max_tokens", half(&whole), json!({})),
+        Some(Scripted::Refusal) => (
+            "refusal",
+            half(&whole),
+            json!({ "stop_details": {
+                "type": "refusal",
+                "category": null,
+                "explanation": "The mock was asked to refuse.",
+            } }),
+        ),
+        Some(Scripted::Huge) => ("end_turn", whole, json!({ "padding": "x".repeat(HUGE) })),
+        Some(Scripted::Slow) => {
+            tokio::time::sleep(SLOW).await;
+            ("end_turn", whole, json!({}))
+        }
+        None => ("end_turn", whole, json!({})),
+    };
     lock(&seen).models.push(model.to_owned());
     // A thinking block comes first, as it does from a model that thinks.
-    axum::Json(json!({
+    let mut answer = json!({
         "id": "msg_mock",
         "type": "message",
         "role": "assistant",
         "model": model,
         "content": [
             { "type": "thinking", "thinking": "", "signature": "mock" },
-            { "type": "text", "text": format!("[anthropic] {system} | {text}") },
+            { "type": "text", "text": text },
         ],
-        "stop_reason": "end_turn",
+        "stop_reason": stop_reason,
         "stop_sequence": null,
         "usage": { "input_tokens": 1, "output_tokens": 1 },
-    }))
-    .into_response()
+    });
+    merge(&mut answer, extra);
+    axum::Json(answer).into_response()
 }
 
 /// OpenAI's `POST /v1/responses`.
@@ -179,8 +222,20 @@ async fn responses(State(seen): Shared, headers: HeaderMap, body: Bytes) -> Resp
         return invalid("Missing required parameter: 'input'.");
     };
     let instructions = body["instructions"].as_str().unwrap_or_default();
-    match scripted(instructions) {
+    let scripted = scripted(instructions);
+    let whole = format!("[openai] {instructions} | {text}");
+    let said = |text: String| json!({ "type": "output_text", "text": text, "annotations": [] });
+    // How the response ends, the parts of its message, and what else the body carries.
+    let (status, content, extra) = match scripted {
         Some(Scripted::Garbled) => return garbled(),
+        Some(Scripted::Forbidden) => {
+            return fail(
+                StatusCode::FORBIDDEN,
+                "request_forbidden",
+                Some("unsupported_country_region_territory"),
+                "Country, region, or territory not supported",
+            );
+        }
         Some(Scripted::TooMany) => {
             return fail(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -197,53 +252,103 @@ async fn responses(State(seen): Shared, headers: HeaderMap, body: Bytes) -> Resp
                 "The server had an error while processing your request.",
             );
         }
-        None => {}
-    }
+        Some(Scripted::CutOff) => (
+            "incomplete",
+            vec![said(half(&whole))],
+            json!({ "incomplete_details": { "reason": "max_output_tokens" } }),
+        ),
+        // A refusal comes in a response that completed.
+        Some(Scripted::Refusal) => (
+            "completed",
+            vec![
+                said(half(&whole)),
+                json!({ "type": "refusal", "refusal": "The mock was asked to refuse." }),
+            ],
+            json!({}),
+        ),
+        Some(Scripted::Huge) => (
+            "completed",
+            vec![said(whole)],
+            json!({ "padding": "x".repeat(HUGE) }),
+        ),
+        Some(Scripted::Slow) => {
+            tokio::time::sleep(SLOW).await;
+            ("completed", vec![said(whole)], json!({}))
+        }
+        None => ("completed", vec![said(whole)], json!({})),
+    };
     lock(&seen).models.push(model.to_owned());
     // A reasoning item comes first, as it does from a model that reasons.
-    axum::Json(json!({
+    let mut answer = json!({
         "id": "resp_mock",
         "object": "response",
-        "status": "completed",
+        "status": status,
         "model": model,
         "output": [
             { "type": "reasoning", "id": "rs_mock", "summary": [] },
             {
                 "type": "message",
                 "id": "msg_mock",
-                "status": "completed",
+                "status": status,
                 "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": format!("[openai] {instructions} | {text}"),
-                    "annotations": [],
-                }],
+                "content": content,
             },
         ],
         "usage": { "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 },
-    }))
-    .into_response()
+    });
+    merge(&mut answer, extra);
+    axum::Json(answer).into_response()
 }
 
-/// What a system prompt can ask the mock to answer with in place of an answer.
+/// What a system prompt can ask the mock to answer with in place of the usual answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scripted {
+    /// A 403.
+    Forbidden,
     /// A 429.
     TooMany,
     /// A 500.
     Broken,
     /// A 200 that isn't JSON.
     Garbled,
+    /// A 200 with half the answer, stopped at the token limit.
+    CutOff,
+    /// A 200 with half the answer and a refusal.
+    Refusal,
+    /// A 200 with the answer and megabytes of padding.
+    Huge,
+    /// The usual answer, late.
+    Slow,
 }
 
+/// The words that script an answer, and what each asks for.
+const SCRIPTS: [(&str, Scripted); 8] = [
+    ("MOCK-403", Scripted::Forbidden),
+    ("MOCK-429", Scripted::TooMany),
+    ("MOCK-500", Scripted::Broken),
+    ("MOCK-GARBLED", Scripted::Garbled),
+    ("MOCK-CUTOFF", Scripted::CutOff),
+    ("MOCK-REFUSAL", Scripted::Refusal),
+    ("MOCK-HUGE", Scripted::Huge),
+    ("MOCK-SLOW", Scripted::Slow),
+];
+
 fn scripted(system: &str) -> Option<Scripted> {
-    if system.contains("MOCK-429") {
-        Some(Scripted::TooMany)
-    } else if system.contains("MOCK-500") {
-        Some(Scripted::Broken)
-    } else if system.contains("MOCK-GARBLED") {
-        Some(Scripted::Garbled)
-    } else {
-        None
+    SCRIPTS
+        .into_iter()
+        .find(|(word, _)| system.contains(word))
+        .map(|(_, scripted)| scripted)
+}
+
+/// The first half of `text`, by characters.
+fn half(text: &str) -> String {
+    text.chars().take(text.chars().count() / 2).collect()
+}
+
+/// Adds the fields of `extra`, a JSON object, to `answer`, another.
+fn merge(answer: &mut Value, extra: Value) {
+    if let (Value::Object(answer), Value::Object(extra)) = (answer, extra) {
+        answer.extend(extra);
     }
 }
 
@@ -362,7 +467,12 @@ mod tests {
     #[tokio::test]
     async fn a_scripted_system_prompt_gets_its_status() {
         let router = router();
-        for (word, wanted) in [("MOCK-429", 429), ("MOCK-500", 500), ("MOCK-GARBLED", 200)] {
+        for (word, wanted) in [
+            ("MOCK-403", 403),
+            ("MOCK-429", 429),
+            ("MOCK-500", 500),
+            ("MOCK-GARBLED", 200),
+        ] {
             let messages = json!({
                 "model": "claude-mock",
                 "max_tokens": 64,
@@ -386,5 +496,83 @@ mod tests {
         let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(response.headers()[header::LOCATION], MESSAGES);
+    }
+
+    /// Asks both stand-ins with `word` in the system prompt and returns their 200 answers.
+    async fn scripted_answers(word: &str) -> (Value, Value) {
+        let router = router();
+        let messages = json!({
+            "model": "claude-mock",
+            "max_tokens": 64,
+            "system": format!("Fix grammar {word}"),
+            "messages": [{ "role": "user", "content": "dear maya" }],
+        });
+        let (status, anthropic) = send(
+            &router,
+            ask(MESSAGES, ("x-api-key", ANTHROPIC_KEY), &messages),
+        )
+        .await;
+        assert_eq!(status, 200, "{word}");
+        let responses = json!({
+            "model": "gpt-mock",
+            "instructions": format!("Fix grammar {word}"),
+            "input": "dear maya",
+        });
+        let bearer = format!("Bearer {OPENAI_KEY}");
+        let (status, openai) = send(
+            &router,
+            ask(
+                "/ai/openai/v1/responses",
+                ("authorization", bearer.as_str()),
+                &responses,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{word}");
+        (
+            serde_json::from_str(&anthropic).unwrap(),
+            serde_json::from_str(&openai).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_answer_is_half_the_text_and_says_so() {
+        let (anthropic, openai) = scripted_answers("MOCK-CUTOFF").await;
+        assert_eq!(anthropic["stop_reason"], "max_tokens");
+        assert_eq!(anthropic["content"][1]["text"], "[anthropic] Fix grammar");
+        assert_eq!(openai["status"], "incomplete");
+        assert_eq!(openai["incomplete_details"]["reason"], "max_output_tokens");
+        assert_eq!(openai["output"][1]["status"], "incomplete");
+        assert_eq!(
+            openai["output"][1]["content"][0]["text"],
+            "[openai] Fix grammar M"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_in_each_provider_s_own_shape() {
+        let (anthropic, openai) = scripted_answers("MOCK-REFUSAL").await;
+        assert_eq!(anthropic["stop_reason"], "refusal");
+        assert_eq!(anthropic["stop_details"]["type"], "refusal");
+        assert_eq!(anthropic["content"][1]["text"], "[anthropic] Fix grammar ");
+        assert_eq!(openai["status"], "completed");
+        let content = &openai["output"][1]["content"];
+        assert_eq!(content[0]["type"], "output_text");
+        assert_eq!(content[1]["type"], "refusal");
+        assert!(content[1]["refusal"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_huge_answer_is_whole_with_padding_beside_it() {
+        let (anthropic, openai) = scripted_answers("MOCK-HUGE").await;
+        assert_eq!(anthropic["stop_reason"], "end_turn");
+        assert_eq!(
+            anthropic["content"][1]["text"],
+            "[anthropic] Fix grammar MOCK-HUGE | dear maya"
+        );
+        assert_eq!(openai["status"], "completed");
+        for answer in [anthropic, openai] {
+            assert_eq!(answer["padding"].as_str().map(str::len), Some(HUGE));
+        }
     }
 }
