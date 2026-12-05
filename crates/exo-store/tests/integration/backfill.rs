@@ -266,6 +266,34 @@ async fn the_lists_people_open_most_fill_at_start() {
     assert_eq!(before, after);
 }
 
+/// The mock's mail is dated back from the mock's "now", not today, so a store that went by the
+/// system's clock would hold less of it every day the tests run later.
+#[tokio::test]
+async fn all_mails_pass_goes_back_from_the_time_the_store_is_given() {
+    let month = jiff::SignedDuration::from_hours(31 * 24);
+    let oldest_stored = async |now: jiff::Timestamp| {
+        let options = exo_store::Options {
+            backfill_now: Some(now),
+            ..support::options()
+        };
+        let harness = Harness::synced_with(options).await;
+        let all = harness.all(&ListId::All).await;
+        all.last().expect("All Mail has rows").date
+    };
+    let now = support::now();
+    let oldest = oldest_stored(now).await;
+    assert!(oldest < now - month, "the pass reaches back a month");
+    assert!(
+        oldest > now - month - jiff::SignedDuration::from_hours(7 * 24),
+        "and stops there: {oldest}"
+    );
+    // Three weeks on, the same mailbox is mostly out of reach.
+    let later = now + jiff::SignedDuration::from_hours(21 * 24);
+    let oldest_later = oldest_stored(later).await;
+    assert!(oldest_later < later - month);
+    assert!(oldest_later > oldest, "{oldest_later} is after {oldest}");
+}
+
 #[tokio::test]
 async fn a_finished_all_mail_backfill_covers_every_list() {
     let harness = Harness::synced().await;

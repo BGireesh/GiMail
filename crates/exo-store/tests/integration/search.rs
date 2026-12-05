@@ -189,7 +189,7 @@ async fn gmail_finds_what_the_window_left_out() {
         local.results.len(),
         gmail.len()
     );
-    let cutoff = jiff::Timestamp::now().as_millisecond() - WINDOW_MS;
+    let cutoff = support::now().as_millisecond() - WINDOW_MS;
     while !session.gmail_done() {
         let page = harness.store.search_gmail(&session).await.expect("gmail");
         session.add_gmail(page);
@@ -1003,7 +1003,7 @@ async fn an_old_thread(harness: &Harness) -> ThreadId {
         let page = harness.store.search_gmail(&session).await.expect("gmail");
         session.add_gmail(page);
     }
-    let cutoff = jiff::Timestamp::now().as_millisecond() - WINDOW_MS;
+    let cutoff = support::now().as_millisecond() - WINDOW_MS;
     harness
         .store
         .search(&mut session, 200, true, 15)
@@ -1057,7 +1057,7 @@ async fn without_notes_gmail_still_adds_the_rest() {
     let found = id_set(&merged);
     assert!(!found.contains(old.as_str()), "Gmail's match has a note");
     assert!(found.len() > local.results.len(), "Gmail added older ones");
-    let cutoff = jiff::Timestamp::now().as_millisecond() - WINDOW_MS;
+    let cutoff = support::now().as_millisecond() - WINDOW_MS;
     assert!(
         merged
             .results
@@ -1110,7 +1110,7 @@ async fn a_negated_group_with_notes_asks_gmail_for_everything_it_could_add() {
             .expect("search"),
     );
     assert!(!found.contains(old.as_str()), "it has both");
-    let cutoff = jiff::Timestamp::now().as_millisecond() - WINDOW_MS;
+    let cutoff = support::now().as_millisecond() - WINDOW_MS;
     let mut newsletters = Search::new("from:newsletter@freightsignals.com");
     let older: Vec<String> = harness
         .store
