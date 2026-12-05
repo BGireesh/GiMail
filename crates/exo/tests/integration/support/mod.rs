@@ -6,6 +6,8 @@
     reason = "each test binary uses a different part of the fixture"
 )]
 
+pub mod ai;
+
 use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
@@ -518,6 +520,45 @@ impl Fixture {
             self.harness.run_steps(1);
         }
         self.settle();
+    }
+
+    /// [`Fixture::click`] without waiting for what it starts, for a click whose work a test
+    /// watches while it is in progress (an AI request that is held).
+    pub fn click_now(&mut self, at: Pos2) {
+        for to in [at - vec2(5.0, 0.0), at] {
+            self.harness
+                .input_mut()
+                .events
+                .push(Event::PointerMoved(to));
+            self.harness.run_steps(1);
+        }
+        for pressed in [true, false] {
+            let button = PointerButton::Primary;
+            self.harness.input_mut().events.push(Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            self.harness.run_steps(1);
+        }
+    }
+
+    /// Runs frames until `done` says so, for what a test waits on while the app isn't idle.
+    /// Panics after 30 seconds, naming `what` it waited for.
+    pub fn run_until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let started = Instant::now();
+        loop {
+            self.harness.run_steps(1);
+            if done(self) {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "gave up waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Moves the pointer onto `at` and right-clicks there.

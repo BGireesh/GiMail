@@ -51,6 +51,14 @@
 //! Each provider in `keys` has a made-up key ending in `ab12`, and asking with one fails, because
 //! nothing answers at its address. The key step `ai-wait` waits for the checks or a test to end.
 //!
+//! Two more fields are for Improve writing. With `"answer": "TEXT"` a signed-in stand-in answers
+//! every request with TEXT instead of `OK`, and with `"slow": true` it never answers, so the shot
+//! shows what waits for it still waiting. The key step `ai-button` clicks the AI button at the end
+//! of the selection bar of the draft with the keyboard, which opens the Improve writing panel, and
+//! waits for the rewrite unless the stand-in is slow. So after `--keys "Enter r type:TEXT Meta+a"`
+//! the shot is the bar with its AI button, and with `ai-button` after those keys it is the panel:
+//! with its rewrite (`answer`), while it writes (`slow`), or with its error (AI off, or no `--ai`).
+//!
 //! `--signed-out` starts on the sign-in screen, with no account on the device. Its sign-in never
 //! hears back from the browser, so `--keys Enter` shows the spinner. With `--sign-in-error` the
 //! browser fails to open instead (the generic error), and `--no-client` leaves Exo without an
@@ -142,6 +150,32 @@ struct AiShot {
     tools: std::collections::BTreeMap<exo_ai::Tool, FakeTool>,
     #[serde(default)]
     keys: Vec<exo_ai::Provider>,
+    /// What a signed-in stand-in answers every request with. `OK` without it.
+    #[serde(default)]
+    answer: Option<String>,
+    /// Whether a signed-in stand-in never answers a request.
+    #[serde(default)]
+    slow: bool,
+}
+
+/// Set by `--ai`'s `"slow": true`: a rewrite's request never ends, so [`settle`] doesn't wait for
+/// it.
+static SLOW_AI: AtomicBool = AtomicBool::new(false);
+
+/// How many frames [`settle`] runs before it stops waiting for a rewrite that never ends.
+const WRITING_FRAMES: usize = 40;
+
+/// How long a request to a slow stand-in may take, and how long that stand-in sleeps: longer
+/// than any shot takes.
+const SLOW_LIMIT: Duration = Duration::from_secs(120);
+
+/// Whether the Improve writing panel waits on a request that `"slow": true` keeps from ending.
+fn writing(harness: &egui_kittest::Harness<'_, exo::App>) -> bool {
+    SLOW_AI.load(Ordering::Relaxed)
+        && harness
+            .state()
+            .mail()
+            .is_some_and(|mail| mail.rewrite_state() == Some("running"))
 }
 
 /// How a stand-in for a tool answers when asked whether it is signed in.
@@ -156,8 +190,10 @@ enum FakeTool {
 
 /// `--ai`: AI settings in `dir` whose tools are shell scripts there, with made-up keys kept in
 /// memory and providers nothing answers at. One script stands in for any tool: its sign-in check
-/// prints Claude Code's JSON and exits as Codex does, and asked anything it answers `OK` both
-/// ways.
+/// prints Claude Code's JSON and exits as Codex does, and asked anything it answers both ways:
+/// Claude Code's line of JSON on standard output, and the file Codex's `-o` names. The answer is
+/// `OK`, or the JSON's `answer`. With `slow` it sleeps instead, for longer than a request may
+/// take.
 fn ai_for_shot(
     json: &str,
     dir: &std::path::Path,
@@ -180,14 +216,31 @@ fn ai_for_shot(
             }
             FakeTool::Hangs => "exec sleep 30",
         };
+        let slow = SLOW_LIMIT.as_secs();
         let script = format!(
             "#!/bin/sh\ncase \"$1\" in\nauth | login) {status} ;;\n*)\n  cat >/dev/null\n  \
-             while [ $# -gt 0 ]; do\n    if [ \"$1\" = \"-o\" ]; then echo OK >\"$2\"; fi\n    \
-             shift\n  done\n  echo '{{\"is_error\":false,\"result\":\"OK\"}}'\n  ;;\nesac\n"
+             if [ -f \"$HOME/slow\" ]; then exec sleep {slow}; fi\n  \
+             while [ $# -gt 0 ]; do\n    \
+             if [ \"$1\" = \"-o\" ]; then cat \"$HOME/answer.txt\" >\"$2\"; fi\n    \
+             shift\n  done\n  cat \"$HOME/answer.json\"\n  ;;\nesac\n"
         );
         let path = bin.join(tool.program());
         std::fs::write(&path, script)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // What a stand-in answers with, in its home folder: for Codex's file, and Claude Code's line.
+    let answer = shot.answer.as_deref().unwrap_or("OK");
+    std::fs::write(dir.join("answer.txt"), format!("{answer}\n"))?;
+    std::fs::write(
+        dir.join("answer.json"),
+        format!(
+            "{}\n",
+            serde_json::json!({ "is_error": false, "result": answer })
+        ),
+    )?;
+    if shot.slow {
+        std::fs::write(dir.join("slow"), "")?;
+        SLOW_AI.store(true, Ordering::Relaxed);
     }
     exo_ai::Saved {
         on: shot.on,
@@ -211,7 +264,11 @@ fn ai_for_shot(
         endpoints: exo_ai::Endpoints::mock("http://127.0.0.1:1"),
         runtime,
         status_limit: Duration::from_millis(500),
-        ask_limit: Duration::from_secs(5),
+        ask_limit: if shot.slow {
+            SLOW_LIMIT
+        } else {
+            Duration::from_secs(5)
+        },
         // The harness draws its frames itself.
         changed: Arc::new(|| {}),
     }))
@@ -511,14 +568,16 @@ fn key_events(name: &str) -> anyhow::Result<(Key, Modifiers, Option<String>)> {
     Ok((key, modifiers, text))
 }
 
-/// Runs frames until the account has nothing in flight. Returns how many it ran.
+/// Runs frames until the account has nothing in flight, or nothing but a rewrite that a slow
+/// stand-in ([`SLOW_AI`]) keeps from ending. Returns how many it ran.
 fn settle(harness: &mut egui_kittest::Harness<'_, exo::App>) -> usize {
     let started = Instant::now();
     let mut frames = 0;
     loop {
         harness.run_steps(1);
         frames += 1;
-        if harness.state().is_idle() || started.elapsed() > Duration::from_secs(60) {
+        let held = frames >= WRITING_FRAMES && writing(harness);
+        if harness.state().is_idle() || held || started.elapsed() > Duration::from_secs(60) {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -1010,6 +1069,34 @@ fn main() -> anyhow::Result<()> {
             since_key = Some(settle(&mut harness));
             continue;
         }
+        if name == "ai-button" {
+            // The AI button at the end of the selection bar of the draft with the keyboard. The
+            // pointer goes back out of the window afterwards, unless another step leaves it in.
+            let at = harness
+                .state()
+                .mail()
+                .and_then(|mail| mail.compose_toolbar_button(exo_editor::ToolbarAction::Ai))
+                .context("`ai-button` needs a draft with text selected")?
+                .center();
+            harness
+                .input_mut()
+                .events
+                .push(Event::PointerMoved(at - egui::vec2(30.0, 0.0)));
+            harness.run_steps(1);
+            harness.input_mut().events.push(Event::PointerMoved(at));
+            harness.run_steps(1);
+            for pressed in [true, false] {
+                harness.input_mut().events.push(Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+                harness.run_steps(1);
+            }
+            since_key = Some(settle(&mut harness));
+            continue;
+        }
         if let Some(ms) = name.strip_prefix("wait:") {
             let frames = (ms.parse::<f32>()? / 1000.0 * 60.0).round() as usize;
             harness.run_steps(frames);
@@ -1217,12 +1304,22 @@ fn main() -> anyhow::Result<()> {
     {
         harness.run_steps((60 - (since + frames) % 60) % 60);
     }
+    // The Improve writing panel's spinner turns once a second by the app's clock, so show it at
+    // the top of a second.
+    if writing(&harness) {
+        let frame = (harness.ctx.input(|input| input.time) * 60.0).round() as usize;
+        harness.run_steps((60 - frame % 60) % 60);
+    }
     harness
         .render()
         .map_err(anyhow::Error::msg)?
         .save(&options.out)?;
     if let Some(pdf) = &options.pdf {
         print_to_pdf(&mut harness, pdf)?;
+    }
+    // A stand-in still asleep goes now, as the tools do when the app quits.
+    if let Some(ai) = &ai {
+        ai.stop();
     }
     drop(harness);
     let _ = std::fs::remove_dir_all(&stores);
