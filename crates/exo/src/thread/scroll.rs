@@ -55,7 +55,8 @@ pub(super) struct ScrollState {
     /// The wheel scrolled the draft being typed in out of its place at the bottom, when the draft
     /// had had this many changes and the thread's drafts were this tall together. The thread then
     /// stays where the wheel left it, to read while replying, until the draft changes or the
-    /// drafts' height does.
+    /// drafts' height does. Moving the caret alone, or text still being composed (IME), leaves
+    /// the thread where it is.
     pub(super) draft_let_go: Option<(u64, f32)>,
     /// Scroll to the end once everything is measured (a reply was just sent).
     pub(super) reveal_end: bool,
@@ -376,10 +377,11 @@ impl ThreadView {
             .map(|bottom| self.clamp_scroll(bottom - viewport + DRAFT_MARGIN_BOTTOM))
     }
 
-    /// Whether the drafts' bottom is lower than where [`Self::keep_draft_in_view`] keeps it.
+    /// Whether the drafts' bottom is lower than where [`Self::keep_draft_in_view`] keeps it, by
+    /// more than the scroll's rounding to a device pixel.
     fn draft_bottom_below_view(&self, drafts: &HashMap<String, f32>) -> bool {
         self.draft_scroll(drafts)
-            .is_some_and(|to| to != self.scroll_state.scroll)
+            .is_some_and(|to| to > self.scroll_state.scroll + 1.0)
     }
 
     /// Keeps the focused draft's bottom 28px above the messages' bottom.
