@@ -222,7 +222,7 @@ pub struct Loader {
     pub(super) runtime: tokio::runtime::Handle,
     /// Stops what it started with the account's loops.
     pub(super) restarts: Arc<Restarts>,
-    pub(super) store: Store,
+    pub(crate) store: Store,
     pub(super) http: crate::remote_content::Client,
     pub(super) requests: Requests,
 }

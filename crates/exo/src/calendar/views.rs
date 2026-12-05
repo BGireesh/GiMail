@@ -439,6 +439,7 @@ impl crate::Mail {
         } else {
             self.calendar_rule_line(&event, &source)
         };
+        let recordings = self.calendar_recordings(&key, guest);
         let shown = Shown {
             event: &event,
             source: &source,
@@ -451,6 +452,8 @@ impl crate::Mail {
             rule,
             guest,
             online: self.snapshot.connection.is_online(),
+            recordings: &recordings,
+            covered: self.calendar_details_covered(),
         };
         let Some(details) = self.calendar.details.as_mut() else {
             return;
@@ -512,6 +515,13 @@ impl crate::Mail {
                 }
                 DetailsAction::Copy(text) => self.calendar_copy(ui.ctx(), text),
                 DetailsAction::Menu(MenuItem::Delete) => self.calendar_delete(&key, &now),
+                DetailsAction::RevealRecording(file) => self.attachment_files.reveal(&file),
+                DetailsAction::LocateRecording(old) => self.calendar_locate_recording(&old),
+                DetailsAction::SelectRecording(index) => {
+                    if let Some(details) = &mut self.calendar.details {
+                        details.select_recording(index);
+                    }
+                }
             }
         }
         if let Some(alert) = self
@@ -541,6 +551,34 @@ impl crate::Mail {
                 Some(_) => self.calendar_run(Action::DetailsEscape),
                 None => {}
             }
+        }
+    }
+
+    /// The recordings of event `key`, oldest first, as its details list them. A `guest`'s event
+    /// has none: a recording belongs to an event on the mail account's own calendars.
+    pub(super) fn calendar_recordings(
+        &self,
+        key: &str,
+        guest: bool,
+    ) -> Vec<crate::recording::library::Entry> {
+        if guest {
+            return Vec::new();
+        }
+        super::details::recordings_of(&self.ctx, self.account.email(), key)
+    }
+
+    /// `Locate…` beside a recording whose file is gone: a file picker, and the film picked takes
+    /// the place of the one that was at `old` in the list of recordings, its event and start
+    /// kept. Nothing changes when the picker is cancelled.
+    fn calendar_locate_recording(&self, old: &std::path::Path) {
+        let Some(found) = crate::compose::pick_files(&["mov", "mp4", "m4v"])
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        if let Some(library) = crate::recording::library(&self.ctx) {
+            library.relocate(old, found);
         }
     }
 
