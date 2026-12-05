@@ -464,7 +464,9 @@ impl AttachmentFiles {
         }
         #[cfg(target_os = "macos")]
         if let Some(mtm) = objc2::MainThreadMarker::new()
-            && let Some(wait) = self.quick_look.poll(mtm)
+            && let Some(wait) = self
+                .quick_look
+                .poll(&mut quick_look::AppKit(mtm), std::time::Instant::now())
         {
             self.ctx.request_repaint_after(wait);
         }
@@ -534,7 +536,8 @@ impl AttachmentFiles {
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };
-        if let Some(wait) = self.quick_look.preview(mtm, path, title) {
+        let (mut window, now) = (quick_look::AppKit(mtm), std::time::Instant::now());
+        if let Some(wait) = self.quick_look.preview(&mut window, path, title, now) {
             self.ctx.request_repaint_after(wait);
         }
     }
