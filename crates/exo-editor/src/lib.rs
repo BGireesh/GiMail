@@ -61,6 +61,7 @@ pub mod html;
 mod image;
 mod model;
 pub mod outgoing;
+pub mod rewrite;
 mod spelling;
 mod toolbar;
 mod trigger;
