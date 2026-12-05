@@ -52,6 +52,10 @@ pub(super) struct ScrollState {
     pub(super) reveal_draft: Option<String>,
     /// Whether the draft being typed in showed when last looked at.
     pub(super) draft_was_in_view: bool,
+    /// The wheel scrolled the thread while a draft had the keyboard, when the thread's drafts
+    /// were this tall together. The thread then stays where the wheel left it, to read while
+    /// replying, until a key is pressed or the drafts change height.
+    pub(super) draft_let_go: Option<f32>,
     /// Scroll to the end once everything is measured (a reply was just sent).
     pub(super) reveal_end: bool,
     /// A note to bring into view on the next frame.
@@ -461,7 +465,20 @@ impl ThreadView {
         {
             self.scroll_to_note(&id, all_notes);
         }
-        if typing && self.scroll_state.animation.is_none() {
+        let drafts_height: f32 = draft_heights.values().sum();
+        if !typing
+            || keyed(ui)
+            || self
+                .scroll_state
+                .draft_let_go
+                .is_some_and(|height| height != drafts_height)
+        {
+            self.scroll_state.draft_let_go = None;
+        }
+        if typing
+            && self.scroll_state.draft_let_go.is_none()
+            && self.scroll_state.animation.is_none()
+        {
             self.keep_draft_in_view(draft_heights);
         }
         // When the draft being typed in scrolls away, suggest popping it out.
@@ -494,6 +511,9 @@ impl ThreadView {
             if wheel_y != 0.0 && !form {
                 self.scroll_state.animation = None;
                 self.scroll_state.scroll -= wheel_y;
+                if typing {
+                    self.scroll_state.draft_let_go = Some(drafts_height);
+                }
             }
         }
         if let Some(delta) = reveal.map(|reveal| reveal.y).filter(|delta| *delta != 0.0) {
@@ -504,4 +524,21 @@ impl ThreadView {
         // Scroll offsets land on device pixels, as Chromium's do.
         self.scroll_state.scroll = (self.scroll_state.scroll * scale).round() / scale;
     }
+}
+
+/// Whether the keyboard was used this frame: a key went down, or text was typed, composed, pasted
+/// or cut.
+fn keyed(ui: &Ui) -> bool {
+    ui.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::Ime(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Cut
+            )
+        })
+    })
 }
