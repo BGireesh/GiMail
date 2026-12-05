@@ -472,6 +472,24 @@ impl crate::Mail {
         self.calendar.form.as_ref()?.values.when.clone()
     }
 
+    /// Where the open form's Repeat (`repeat`) or meeting link (`meeting`) was drawn last frame
+    /// (for tests, which click them wherever the form's height puts them).
+    pub fn calendar_form_row(&self, ctx: &egui::Context, row: &str) -> Option<egui::Rect> {
+        self.calendar.form.as_ref()?;
+        let field = match row {
+            "repeat" => Field::Repeat,
+            "meeting" => Field::Meeting,
+            _ => return None,
+        };
+        let id = exo_ui::id(ctx, ("calendar-form-field", field));
+        ctx.read_response(id).map(|response| response.rect)
+    }
+
+    /// Whether the open form's event is all day (for tests).
+    pub fn calendar_form_all_day(&self) -> Option<bool> {
+        Some(self.calendar.form.as_ref()?.values.all_day)
+    }
+
     /// Meet's guests' addresses, in the order they were added (for tests).
     pub fn calendar_meet_guests(&self) -> Vec<String> {
         self.calendar

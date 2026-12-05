@@ -16,6 +16,8 @@ pub(crate) const DATE_PICKER_SIZE: Vec2 = vec2(316.0, 256.0);
 /// The popup hangs 6px below the input's box and 24px left of it.
 pub const DATE_PICKER_OFFSET: Vec2 = vec2(-24.0, 6.0);
 const PADDING: Vec2 = vec2(12.0, 16.0);
+/// The popup keeps this far inside the window's right edge.
+const WINDOW_MARGIN: f32 = 4.0;
 const SHADOWS: [BoxShadow; 2] = [
     BoxShadow::new(
         [3.0, 0.0],
@@ -373,6 +375,10 @@ impl DatePicker<'_> {
     /// month change.
     pub fn show(self, ctx: &egui::Context, at: Pos2) -> Option<DatePick> {
         let colors = PopupColors::of(crate::app_theme(ctx));
+        // Opened near the window's right edge (the right pane's form), it moves left to fit.
+        let window = ctx.content_rect();
+        let fits = (window.right() - DATE_PICKER_SIZE.x - WINDOW_MARGIN).max(window.left());
+        let at = pos2(at.x.min(fits), at.y);
         let rect = crate::pixel_snap(Rect::from_min_size(at, DATE_PICKER_SIZE));
         egui::Area::new(self.id)
             .order(egui::Order::Tooltip)

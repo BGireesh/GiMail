@@ -21,6 +21,15 @@ use super::timezones::{ZoneField, ZoneInput};
 
 /// The field's two rows, 20px each and 12px apart (`gap: 12px`).
 pub const HEIGHT: f32 = 20.0 + ROW_GAP + 20.0;
+/// The field's height: its two rows, or three where it's `narrow` (the right pane's form), with
+/// `All day` (and a later day's end date) on a row between the times and the zone.
+pub const fn height(narrow: bool) -> f32 {
+    if narrow {
+        HEIGHT + ROW_GAP + 20.0
+    } else {
+        HEIGHT
+    }
+}
 const ROW_GAP: f32 = 12.0;
 /// The inputs: 12px/16px nudged `top: 1px` over `padding-bottom: 2px` and a 2px border,
 /// transparent until focused.
@@ -58,6 +67,8 @@ const ITEM_TOP: f32 = 6.0;
 const LIST_BOTTOM: f32 = 3.0;
 const ITEM_TEXT: f32 = 10.0;
 const END_PADDING: f32 = 16.0;
+/// A time list keeps this far inside the window's right edge.
+const LIST_WINDOW_MARGIN: f32 = 4.0;
 /// `#aeb1dd` focused and `#f67b7b` wrong, Classic literals both themes keep.
 const FOCUSED: Color32 = Color32::from_rgb(0xae, 0xb1, 0xdd);
 const WRONG: Color32 = Color32::from_rgb(0xf6, 0x7b, 0x7b);
@@ -126,12 +137,20 @@ pub struct Shown<'a> {
     pub today: Date,
     /// The weekday weeks start on, for the months.
     pub week_start: Weekday,
+    /// Too narrow for `All day` beside the times (the right pane's form), so it goes to the end
+    /// of a row under them, which a later day's end date starts, and the zone to the row after.
+    pub narrow: bool,
 }
 
 impl WhenEdit {
     /// Takes the keyboard to `part` on the next frame.
     pub fn focus(&mut self, part: Part) {
         self.focus = Some(part);
+    }
+
+    /// Takes the keyboard to the start's date on the next frame, unless a part was asked for.
+    pub fn focus_first(&mut self) {
+        self.focus.get_or_insert(Part::StartDate);
     }
 
     /// Whether a list or month is open, which Escape closes first.
@@ -291,11 +310,17 @@ impl WhenEdit {
                 }
             }
             if !same_day {
+                // Where it's narrow, the end's date starts the row under the times.
+                let (end_x, end_y) = if shown.narrow {
+                    (at.x, at.y + 20.0 + ROW_GAP)
+                } else {
+                    (x, at.y)
+                };
                 let end_date = self.date_input(
                     ui,
                     Part::EndDate,
-                    x,
-                    at.y,
+                    end_x,
+                    end_y,
                     shown,
                     focus == Some(Part::EndDate),
                 );
@@ -323,18 +348,16 @@ impl WhenEdit {
             }
         }
 
-        // `All day` and its switch, at the row's end.
-        let right = at.x + width;
-        let switch = Rect::from_min_size(
-            pos2(right - exo_ui::SLIDER_SIZE.x, at.y - 1.0),
-            exo_ui::SLIDER_SIZE,
-        );
+        // `All day` and its switch, at the row's end, or where that's too narrow, at the end of
+        // the row under it.
+        let second_row = at.y + 20.0 + ROW_GAP;
         let label_width = SMALL_LINE.width(&ctx, "All day");
+        let switch_left = at.x + width - exo_ui::SLIDER_SIZE.x;
+        let label_left = switch_left - ALL_DAY_GAP - label_width;
+        let all_day_top = if shown.narrow { second_row } else { at.y };
+        let switch = Rect::from_min_size(pos2(switch_left, all_day_top - 1.0), exo_ui::SLIDER_SIZE);
         let label = Rect::from_min_size(
-            pos2(
-                switch.left() - ALL_DAY_GAP - label_width,
-                at.y + SMALL_NUDGE,
-            ),
+            pos2(label_left, all_day_top + SMALL_NUDGE),
             vec2(label_width, SMALL_LINE.line_height),
         );
         let toggle = ui
@@ -374,10 +397,15 @@ impl WhenEdit {
             changes.push(Change::AllDay);
         }
 
-        // The time zone, on the second row.
+        // The time zone, on the second row (the third, under `All day`, where it's narrow).
+        let zone_top = if shown.narrow {
+            second_row + 20.0 + ROW_GAP
+        } else {
+            second_row
+        };
         let zone_line = Rect::from_min_size(
-            pos2(at.x, at.y + 20.0 + ROW_GAP),
-            vec2(ZONE_WIDTH, INPUT.line_height),
+            pos2(at.x, zone_top),
+            vec2(ZONE_WIDTH.min(width), INPUT.line_height),
         );
         let iana = shown.start.time_zone().iana_name().map(str::to_owned);
         let field = ZoneField {
@@ -391,7 +419,11 @@ impl WhenEdit {
             show_rule: true,
             always_ruled: false,
             blur_on_pick: false,
-            list_width: ZONE_LIST_WIDTH,
+            list_width: if shown.narrow {
+                ZONE_LIST_WIDTH.min(width)
+            } else {
+                ZONE_LIST_WIDTH
+            },
             list_offset: super::timezones::DEFAULT_LIST_OFFSET,
             rows: super::timezones::ZoneRows::EDIT_EVENT,
         };
@@ -580,10 +612,14 @@ impl WhenEdit {
             &mut self.end_date
         };
         if out.lost_focus && !ui.memory(|memory| memory.has_focus(id)) {
-            // Leaving it closes the month, and what's typed and not taken goes back.
+            // Leaving it closes the month. What's typed and reads as a date is taken, as a time's
+            // is, so a date typed before a click on Save isn't lost. Anything else goes back.
             input.month = None;
             if taken.picked.is_none() && !input.error {
-                *input = DateInput::showing(Some(current), shown.today);
+                taken.picked = input.parsed.filter(|date| *date != current);
+                if taken.picked.is_none() {
+                    *input = DateInput::showing(Some(current), shown.today);
+                }
             }
         }
         taken
@@ -712,9 +748,12 @@ impl WhenEdit {
             } else {
                 END_LIST
             };
+            // Near the window's right edge (the right pane's form), the list moves left to fit.
+            let window = ctx.content_rect();
+            let fits = (window.right() - list_width - LIST_WINDOW_MARGIN).max(window.left());
             let rect = Rect::from_min_size(
                 pos2(
-                    line.left() - LIST_LEFT,
+                    (line.left() - LIST_LEFT).min(fits),
                     line.bottom() + 2.0 + UNDERLINE + LIST_BELOW,
                 ),
                 vec2(list_width, list_height(listed.len())),
@@ -1143,6 +1182,7 @@ mod tests {
             all_day: false,
             today: start.date(),
             week_start: Weekday::Sunday,
+            narrow: false,
         };
         assert_eq!(
             parse_part_time("3p", Part::EndTime, &shown),
@@ -1170,6 +1210,7 @@ mod tests {
             all_day: false,
             today: start.date(),
             week_start: Weekday::Sunday,
+            narrow: false,
         };
         assert_eq!(
             parse_part_time("10a", Part::EndTime, &same_day),
@@ -1191,6 +1232,7 @@ mod tests {
             all_day: false,
             today: start.date(),
             week_start: Weekday::Sunday,
+            narrow: false,
         };
         let options = time_options(Part::EndTime, &shown);
         let labels: Vec<(&str, &str)> = options

@@ -387,8 +387,12 @@ fn a_day_off_made_in_the_calendar_is_offered_a_reply_at_once() {
     app.type_text("Vacation");
     app.key(Key::Tab);
     app.key(Key::Tab);
-    app.press(Key::A, CMD);
-    app.type_text("tomorrow 8am to 6pm");
+    // When's date, then its start and its end.
+    app.type_text("nov 18");
+    app.key(Key::Enter);
+    app.type_text("8a");
+    app.key(Key::Enter);
+    app.type_text("6p");
     app.key(Key::Enter);
     app.press(Key::Enter, CMD);
     let (title, text) = app.mail().out_of_office_alert_text().expect("the nudge");

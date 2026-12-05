@@ -54,8 +54,9 @@ pub(super) struct InputSpec<'a> {
 }
 
 impl EventForm {
-    /// When: for a new event, the typed time with its suggestions listed across the `form`, and
-    /// for an edit, the event's dates, times and zone ([`when_edit::WhenEdit`]).
+    /// When: the event's dates, times and zone ([`when_edit::WhenEdit`]), for a new event as for
+    /// an edit. A new event without a time yet has the typed time with its suggestions listed
+    /// across the `form` instead, though every way of opening the form gives it one.
     pub(super) fn when_row(
         &mut self,
         ui: &mut Ui,
@@ -64,8 +65,13 @@ impl EventForm {
         row: &mut RowContext<'_, '_>,
     ) -> bool {
         let shown = row.shown;
-        if self.mode == Mode::Edit {
-            return self.edited_when(ui, value, shown);
+        if self.mode == Mode::Edit || self.values.when.is_some() {
+            // A new event's When takes the keyboard on its date. An edited one's parts are asked
+            // for by name ([`EventForm::focus`]).
+            if focus && self.mode == Mode::Create {
+                self.when_edit.focus_first();
+            }
+            return self.edited_when(ui, value, shown, row.pane);
         }
         let palette = exo_ui::palette(ui.ctx());
         let id = Field::When.id(ui.ctx());
@@ -139,7 +145,7 @@ impl EventForm {
     }
 
     /// An edited event's When, with its changes taken.
-    fn edited_when(&mut self, ui: &mut Ui, value: Rect, shown: &Shown<'_>) -> bool {
+    fn edited_when(&mut self, ui: &mut Ui, value: Rect, shown: &Shown<'_>, narrow: bool) -> bool {
         let Some((start, end)) = self.values.when.clone() else {
             return false;
         };
@@ -149,6 +155,7 @@ impl EventForm {
             all_day: self.values.all_day,
             today: shown.now.date(),
             week_start: shown.week_start,
+            narrow,
         };
         let (changes, focused) = self.when_edit.show(ui, value.min, value.width(), &edit);
         for change in changes {
