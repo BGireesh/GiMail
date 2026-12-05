@@ -263,20 +263,30 @@ impl BodyView {
             .set_style_property(self.root, "--exo-width", &format!("{width}px"));
     }
 
-    /// The content's width in the document's own CSS px: the right edge of the furthest box.
+    /// The content's width in the document's own CSS px: the right edge of the furthest box, as
+    /// far as it shows. A box that hides or scrolls what overflows it sideways (`overflow-x` of
+    /// `hidden`, `auto` or `scroll`) cuts its descendants off at its own right edge, so what's
+    /// past that edge isn't on screen and doesn't count.
     fn document_content_width(&self) -> f32 {
         let mut right: f64 = 0.0;
-        let mut stack = vec![self.root];
-        while let Some(id) = stack.pop() {
+        let mut stack = vec![(self.root, f64::INFINITY)];
+        while let Some((id, mut cut)) = stack.pop() {
             let Some(node) = self.document.get_node(id) else {
                 continue;
             };
             if matches!(node.data, NodeData::Element(_))
                 && let Some(rect) = self.document.get_client_bounding_rect(id)
             {
-                right = right.max(rect.x + rect.width);
+                let edge = rect.x + rect.width;
+                right = right.max(edge.min(cut));
+                let cuts = node
+                    .primary_styles()
+                    .is_some_and(|style| style.clone_overflow_x().is_scrollable());
+                if cuts {
+                    cut = cut.min(edge);
+                }
             }
-            stack.extend(node.children.iter().copied());
+            stack.extend(node.children.iter().map(|child| (*child, cut)));
         }
         (right as f32).max(self.width / self.zoom)
     }

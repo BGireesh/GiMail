@@ -158,6 +158,9 @@ span[style*=border]:has(> img[alt*="Image removed by sender."]:only-child),
 span[style*=border]:has(> img[alt*="Das Bild wurde vom Absender entfernt"]:only-child) { display: none; }
 
 :where(table:not(table[width])) { max-width: 100%; }
+/* A table as wide as its container has nothing beside it, so it needn't float. Floated, Blitz puts
+   the table after it beside it, past the container's edge, when the container centres its content. */
+:where(table[align="left"][width="100%"], table[align="right"][width="100%"]) { float: none; }
 :where(table) { word-break: initial; white-space: normal; }
 :where(table[style*="width:0in"], table[style*="width: 0in"]), :where(table[style*="width:0cm"], table[style*="width: 0cm"]) { width: unset !important; }
 .exo-external-warning-banner { float: none; }
