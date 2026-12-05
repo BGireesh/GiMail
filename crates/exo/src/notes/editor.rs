@@ -166,6 +166,7 @@ impl Notes {
             &EditorStyle {
                 placeholder: Some(PLACEHOLDER.to_owned()),
                 min_height: text.height(),
+                ai: false,
             },
         );
         // No trigger opens a dropdown here (snippets and mentions are compose's, and the emoji

@@ -724,6 +724,7 @@ fn draw_outlook(
             let style = EditorStyle {
                 placeholder: Some(OUTLOOK_PLACEHOLDER.into()),
                 min_height: OUTLOOK_EDITOR_HEIGHT,
+                ai: false,
             };
             let edited = local.editor.ui(ui, &style);
             (

@@ -88,6 +88,7 @@ pub(super) fn show(
         &EditorStyle {
             placeholder,
             min_height: layout.body_height,
+            ai: false,
         },
     );
     drop(find);

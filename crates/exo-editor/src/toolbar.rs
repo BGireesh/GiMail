@@ -14,6 +14,8 @@ use crate::{
 const BUTTON: f32 = 26.0;
 const GAP: f32 = 7.0;
 const PADDING: f32 = 7.0;
+/// The AI button's sparkle, which is Exo's own drawing and not one of Classic's icons.
+const SPARKLE: Vec2 = Vec2::new(14.0, 14.0);
 /// The link input: 200px wide, Exo Sans 12px/24px, `padding: 3px 8px 0`, and Chromium's
 /// placeholder colour (`#757575`, in both themes).
 const LINK_WIDTH: f32 = 200.0;
@@ -79,6 +81,9 @@ pub enum ToolbarAction {
     Bullets,
     /// The quote button.
     Quote,
+    /// The AI button, which a mail draft's bar ends in ([`crate::EditorStyle::ai`]). The editor
+    /// does nothing for it: the app rewrites the selection.
+    Ai,
 }
 
 impl ToolbarAction {
@@ -110,7 +115,7 @@ impl ToolbarAction {
                 &["⌘", "V"],
                 "to instantly set a link!",
             )),
-            Self::Format(_) => None,
+            Self::Format(_) | Self::Ai => None,
         }
     }
 }
@@ -142,6 +147,9 @@ pub(crate) struct State {
     pub(crate) popover_closed: Option<(Selection, u64)>,
     /// Where the toolbar and the popover were drawn. Clicks there keep the editor's focus.
     pub(crate) rects: Vec<Rect>,
+    /// Where each of the bar's buttons was drawn last frame. Empty while the bar doesn't show its
+    /// buttons.
+    pub(crate) buttons: Vec<(ToolbarAction, Rect)>,
     /// The link input's spelling (its `<input>` has Chromium's spellcheck on).
     pub(crate) link_spelling: crate::FieldSpelling,
 }
@@ -232,14 +240,27 @@ impl Editor {
         }
     }
 
+    /// Where the bar's `action` button was drawn last frame, or `None` when the bar didn't show
+    /// it. A test clicks there.
+    pub fn toolbar_button(&self, action: ToolbarAction) -> Option<Rect> {
+        self.view
+            .toolbar
+            .buttons
+            .iter()
+            .find(|(button, _)| *button == action)
+            .map(|(_, rect)| *rect)
+    }
+
     /// Draws the toolbar under the selection (whose bounds are `selection`) when it should
-    /// show, and handles its clicks and keys.
+    /// show, and handles its clicks and keys. With `ai` its buttons end in the AI button.
     pub(crate) fn show_toolbar(
         &mut self,
         ui: &Ui,
         selection: Rect,
         focused: bool,
+        ai: bool,
     ) -> Option<ToolbarAction> {
+        self.view.toolbar.buttons.clear();
         let has_text = !self.selected_text().trim().is_empty();
         let show = self.view.toolbar.is_open()
             || (focused
@@ -254,7 +275,7 @@ impl Editor {
         let id = exo_ui::id(&ctx, "exo_editor::toolbar");
         let opacity = ctx.animate_bool_with_time(id.with("fade"), true, 0.2);
         let width = match &self.view.toolbar.mode {
-            Mode::Buttons => PADDING * 2.0 + BUTTON * 9.0 + GAP * 8.0,
+            Mode::Buttons => buttons_width(ai),
             Mode::Link { .. } => PADDING * 2.0 + LINK_WIDTH,
             Mode::Color { .. } => 7.0 * 2.0 + SWATCH * 6.0 + SWATCH_GAP * 5.0,
         };
@@ -290,7 +311,7 @@ impl Editor {
                 // Clicks on the toolbar's padding don't reach the editor under it.
                 ui.allocate_exact_size(rect.size(), Sense::click());
                 action = match self.view.toolbar.mode.clone() {
-                    Mode::Buttons => self.buttons(ui, rect, command),
+                    Mode::Buttons => self.buttons(ui, rect, command, ai),
                     Mode::Link { input, fresh } => self.link_input(ui, rect, input, fresh),
                     Mode::Color { index, original } => {
                         self.color_picker(ui, rect, index, original);
@@ -301,9 +322,10 @@ impl Editor {
         action
     }
 
-    fn buttons(&mut self, ui: &Ui, rect: Rect, command: bool) -> Option<ToolbarAction> {
-        // Classic's faces: letters for the text styles, legacy icons at their own sizes.
-        let buttons: [(Face, &str, Option<&str>, ToolbarAction); 9] = [
+    fn buttons(&mut self, ui: &Ui, rect: Rect, command: bool, ai: bool) -> Option<ToolbarAction> {
+        // Classic's faces: letters for the text styles, legacy icons at their own sizes. The AI
+        // button comes last, and only where the editor is asked for it.
+        let buttons: [(Face, &str, Option<&str>, ToolbarAction); 10] = [
             (
                 Face::Letter("B"),
                 "B",
@@ -353,14 +375,24 @@ impl Editor {
                 Some("⇧"),
                 ToolbarAction::Quote,
             ),
+            (
+                Face::Icon("ai/sparkle", SPARKLE),
+                "J",
+                None,
+                ToolbarAction::Ai,
+            ),
         ];
         let palette = exo_ui::palette(ui.ctx());
         let mut clicked = None;
-        for (index, (face, key, shift, action)) in buttons.into_iter().enumerate() {
+        let shown = buttons
+            .into_iter()
+            .filter(|(_, _, _, action)| ai || *action != ToolbarAction::Ai);
+        for (index, (face, key, shift, action)) in shown.enumerate() {
             let button = Rect::from_min_size(
                 rect.min + vec2(PADDING + index as f32 * (BUTTON + GAP), PADDING),
                 Vec2::splat(BUTTON),
             );
+            self.view.toolbar.buttons.push((action, button));
             let response = ui.interact(button, ui.id().with(("toolbar", index)), Sense::click());
             let selected = match action {
                 ToolbarAction::Format(format) => self.has_format(format.tag()),
@@ -447,7 +479,8 @@ impl Editor {
             ToolbarAction::Numbers => self.toggle_list(true),
             ToolbarAction::Bullets => self.toggle_list(false),
             ToolbarAction::Quote => self.toggle_quote(),
-            ToolbarAction::LinkRemoved | ToolbarAction::LinkPasted => {}
+            // The AI button is the app's: nothing in the editor changes.
+            ToolbarAction::LinkRemoved | ToolbarAction::LinkPasted | ToolbarAction::Ai => {}
         }
         Some(action)
     }
@@ -774,6 +807,12 @@ impl Editor {
     }
 }
 
+/// The bar's width with its nine format buttons, and the AI button with `ai`.
+fn buttons_width(ai: bool) -> f32 {
+    let count = if ai { 10.0 } else { 9.0 };
+    PADDING * 2.0 + BUTTON * count + GAP * (count - 1.0)
+}
+
 /// Where a toolbar anchors: a point under the selection.
 pub(crate) fn anchor(rects: &[Rect]) -> Rect {
     rects
@@ -795,15 +834,35 @@ mod tests {
     use egui::{Event, Key, Modifiers, Rect, UiBuilder, pos2, vec2};
     use egui_kittest::Harness;
 
-    use super::popover_url;
-    use crate::{Editor, EditorStyle, Pos, Selection};
+    use super::{ToolbarAction, popover_url};
+    use crate::{Color, Editor, EditorStyle, Format, Pos, Selection};
+
+    /// The nine format buttons, in the bar's order.
+    const FORMAT_BUTTONS: [ToolbarAction; 9] = [
+        ToolbarAction::Format(Format::Bold),
+        ToolbarAction::Format(Format::Italic),
+        ToolbarAction::Format(Format::Underline),
+        ToolbarAction::Format(Format::Strikethrough),
+        ToolbarAction::LinkSet,
+        ToolbarAction::Color(Color::None),
+        ToolbarAction::Numbers,
+        ToolbarAction::Bullets,
+        ToolbarAction::Quote,
+    ];
 
     struct State {
         editor: Editor,
         ready: bool,
+        style: EditorStyle,
+        /// The bar's clicks, as the editor reported them.
+        clicked: Vec<ToolbarAction>,
     }
 
     fn editor_harness(editor: Editor) -> Harness<'static, State> {
+        styled_harness(editor, EditorStyle::default())
+    }
+
+    fn styled_harness(editor: Editor, style: EditorStyle) -> Harness<'static, State> {
         let mut harness = Harness::builder()
             .with_size(vec2(400.0, 200.0))
             .with_step_dt(1.0 / 60.0)
@@ -817,15 +876,35 @@ mod tests {
                         UiBuilder::new()
                             .max_rect(Rect::from_min_size(pos2(20.0, 20.0), vec2(320.0, 120.0))),
                         |ui| {
-                            state.editor.ui(ui, &EditorStyle::default());
+                            let out = state.editor.ui(ui, &state.style);
+                            state.clicked.extend(out.toolbar);
                         },
                     );
                 },
                 State {
                     editor,
                     ready: false,
+                    style,
+                    clicked: Vec::new(),
                 },
             );
+        harness.run_steps(2);
+        harness
+    }
+
+    /// A focused editor with a word selected, so the bar shows its buttons: nine, and the AI
+    /// button with `ai`.
+    fn bar(ai: bool) -> Harness<'static, State> {
+        let style = EditorStyle {
+            ai,
+            ..EditorStyle::default()
+        };
+        let mut harness = styled_harness(Editor::from_html("<div>hello there</div>"), style);
+        focus_editor(&mut harness);
+        harness
+            .state_mut()
+            .editor
+            .set_selection(Selection::new(Pos::new(0, 0), Pos::new(0, 5)));
         harness.run_steps(2);
         harness
     }
@@ -842,7 +921,10 @@ mod tests {
     }
 
     fn focus_editor(harness: &mut Harness<'_, State>) {
-        let at = pos2(30.0, 30.0);
+        click(harness, pos2(30.0, 30.0));
+    }
+
+    fn click(harness: &mut Harness<'_, State>, at: egui::Pos2) {
         harness.input_mut().events.push(Event::PointerMoved(at));
         harness.input_mut().events.push(Event::PointerButton {
             pos: at,
@@ -858,6 +940,67 @@ mod tests {
             modifiers: Modifiers::NONE,
         });
         harness.run_steps(1);
+    }
+
+    #[test]
+    fn the_bar_has_nine_buttons_and_a_tenth_for_ai_only_where_asked() {
+        for ai in [false, true] {
+            let harness = bar(ai);
+            let editor = &harness.state().editor;
+            let frame = *editor.view.toolbar.rects.last().expect("the bar shows");
+            let count = if ai { 10 } else { 9 };
+            assert_eq!(editor.view.toolbar.buttons.len(), count, "ai: {ai}");
+            let mut left = frame.min.x;
+            for action in FORMAT_BUTTONS {
+                let button = editor
+                    .toolbar_button(action)
+                    .expect("each format button shows");
+                assert!(frame.contains_rect(button), "{action:?} is in the bar");
+                assert!(button.min.x > left, "{action:?} is in its place");
+                left = button.min.x;
+            }
+            let sparkle = editor.toolbar_button(ToolbarAction::Ai);
+            assert_eq!(sparkle.is_some(), ai, "the AI button shows only with `ai`");
+            if let Some(sparkle) = sparkle {
+                assert!(frame.contains_rect(sparkle), "the AI button is in the bar");
+                assert!(sparkle.min.x > left, "the AI button is the last one");
+            }
+            // 7px of padding at each end, 26px a button, 7px between two.
+            let width = if ai { 337.0 } else { 304.0 };
+            assert!((frame.width() - width).abs() < 0.01, "ai: {ai}: {}", frame.width());
+        }
+    }
+
+    #[test]
+    fn the_ai_button_has_no_hint() {
+        assert!(ToolbarAction::Ai.hint().is_none());
+    }
+
+    #[test]
+    fn clicking_the_ai_button_reports_it_and_leaves_the_editor_as_it_was() {
+        let mut harness = bar(true);
+        let html = harness.state().editor.html();
+        let selection = harness.state().editor.selection();
+        let revision = harness.state().editor.revision();
+        let button = harness
+            .state()
+            .editor
+            .toolbar_button(ToolbarAction::Ai)
+            .expect("the AI button shows");
+        click(&mut harness, button.center());
+        assert_eq!(harness.state().clicked, [ToolbarAction::Ai]);
+        assert_eq!(harness.state().editor.html(), html);
+        assert_eq!(harness.state().editor.selection(), selection);
+        assert_eq!(harness.state().editor.revision(), revision);
+        assert!(!harness.state().editor.can_undo(), "nothing to undo");
+        assert!(
+            harness
+                .state()
+                .editor
+                .toolbar_button(ToolbarAction::Ai)
+                .is_some(),
+            "the bar stays, and the selection with it"
+        );
     }
 
     #[test]

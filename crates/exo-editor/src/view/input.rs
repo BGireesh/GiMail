@@ -358,8 +358,9 @@ impl Editor {
         }
     }
 
-    /// The selection as a copy writes it in HTML, with bare list items in their lists.
-    pub(crate) fn selection_markup(&self) -> String {
+    /// The selection as a copy writes it in HTML, with bare list items in their lists. Text
+    /// selected inside one plain line is written without the line's element.
+    pub fn selection_markup(&self) -> String {
         let blocks = self
             .doc
             .fragment(self.selection.start(), self.selection.end());

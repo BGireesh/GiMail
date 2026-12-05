@@ -104,6 +104,9 @@ pub struct EditorStyle {
     pub placeholder: Option<String>,
     /// The least height the widget takes.
     pub min_height: f32,
+    /// Whether the bar over a selection ends in the AI button
+    /// ([`ToolbarAction::Ai`](crate::ToolbarAction::Ai)), which only a mail draft's has.
+    pub ai: bool,
 }
 
 /// What happened in the editor this frame.
@@ -435,7 +438,7 @@ impl Editor {
                 .filter_map(|at| self.image_rect(rect.min, at)),
         );
         let selection = toolbar::anchor(&text_boxes);
-        out.toolbar = self.show_toolbar(ui, selection, response.has_focus());
+        out.toolbar = self.show_toolbar(ui, selection, response.has_focus(), style.ai);
         // Without the toolbar, a caret in a link shows the link popover under the link.
         let link = if response.has_focus() && !self.view.toolbar.visible {
             self.popover_link()
