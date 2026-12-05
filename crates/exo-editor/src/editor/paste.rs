@@ -1263,7 +1263,10 @@ mod tests {
         let mut editor = Editor::from_html(body);
         outgoing::add_empty_classes(&mut editor.doc.blocks);
         let before = editor.html();
-        assert_eq!(before.matches(r#"<div class=""><div class="">one"#).count(), 1);
+        assert_eq!(
+            before.matches(r#"<div class=""><div class="">one"#).count(),
+            1
+        );
         let (old, new) = ("i will look tomorow", "I will look tomorrow.");
         let sent = accept_rewrite_of_everything(&mut editor, old, new);
         assert!(!sent.contains("Heads up"), "the quoted mail is sent");

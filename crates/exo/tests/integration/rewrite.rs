@@ -354,7 +354,7 @@ fn shorten_and_a_typed_instruction_rewrite_from_what_is_shown() {
     );
     assert!(
         instructions.contains(REQUEST_STARTS)
-            && instructions.ends_with("Return the draft only, without those three lines."),
+            && instructions.ends_with("Return the changed text only, without those three lines."),
         "{instructions}"
     );
     assert_eq!(
@@ -1373,13 +1373,7 @@ fn nothing_written_answered_or_typed_reaches_the_log() {
         assert_eq!(lines, 1, "one line that ends `{ends}`");
     }
     for word in [
-        "zuqavim",
-        "fennick",
-        "wexl",
-        "plorbix",
-        "drummel",
-        "vantorq",
-        "quelmor",
+        "zuqavim", "fennick", "wexl", "plorbix", "drummel", "vantorq", "quelmor",
     ] {
         for line in &logged {
             assert!(

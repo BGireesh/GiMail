@@ -1951,7 +1951,10 @@ mod tests {
         let prepared = prepare(&markup);
         assert_eq!(prepared.kept(), 1);
         let sent = prepared.html();
-        assert!(sent.contains(&format!(r#"<p id="b-0">{REPLY}</p>"#)), "{sent}");
+        assert!(
+            sent.contains(&format!(r#"<p id="b-0">{REPLY}</p>"#)),
+            "{sent}"
+        );
         assert!(
             sent.contains(r#"<p id="b-1">and i will call ana to</p>"#),
             "{sent}"
