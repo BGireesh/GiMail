@@ -697,7 +697,7 @@ fn a_popped_out_draft_is_rewritten_beside_it_by_claude_code() {
 }
 
 #[test]
-fn a_new_message_at_inbox_zero_gets_the_panel_in_the_right_pane() {
+fn a_popped_out_message_at_inbox_zero_gets_the_panel_in_the_right_pane() {
     let mut app = start("rewrite-inbox-zero");
     let tools = app.with_ai(Tool::Codex);
     tools.answers(BETTER);
@@ -707,8 +707,12 @@ fn a_new_message_at_inbox_zero_gets_the_panel_in_the_right_pane() {
     app.settle();
     assert!(app.mail().inbox().at_inbox_zero());
 
-    app.key(Key::C);
-    assert!(app.mail().compose_pane_open(), "C opens a new message");
+    // Popped out, the message is over the inbox, which stays at Inbox Zero.
+    app.press(Key::C, Modifiers::SHIFT);
+    assert!(
+        app.mail().compose_popped_out(),
+        "⇧C writes a new message popped out"
+    );
     app.type_text("priya@brightmoor.co");
     app.key(Key::Enter);
     app.key(Key::Tab);
@@ -727,7 +731,7 @@ fn a_new_message_at_inbox_zero_gets_the_panel_in_the_right_pane() {
     assert_eq!(app.mail().rewrite_state(), Some("ready"));
     assert_eq!(app.mail().rewrite_text().as_deref(), Some(BETTER_TEXT));
     assert!(app.mail().inbox().at_inbox_zero(), "still at Inbox Zero");
-    assert!(app.mail().compose_pane_open());
+    assert!(app.mail().compose_popped_out());
     assert_eq!(body(&app), before);
     let window = app.harness.ctx.content_rect();
     let pane = app.mail().right_pane();
@@ -745,7 +749,10 @@ fn a_new_message_at_inbox_zero_gets_the_panel_in_the_right_pane() {
     let accept = panel(&app, "accept");
     app.click(accept);
     assert_eq!(app.mail().rewrite_state(), None);
-    assert!(app.mail().compose_pane_open(), "the message is still open");
+    assert!(
+        app.mail().compose_popped_out(),
+        "the message is still open"
+    );
     let after = body(&app);
     assert!(
         after.contains(BETTER_TEXT) && !after.contains(WRITTEN),
