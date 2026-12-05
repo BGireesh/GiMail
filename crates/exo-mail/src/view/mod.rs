@@ -246,7 +246,7 @@ impl BodyView {
     /// Shrinks a body that is a little too wide for the column, and measures what's left wider
     /// than it. It shrinks once, so the body isn't rescaled after the images have loaded.
     pub(in crate::view) fn shrink_to_fit(&mut self) {
-        let content = self.document_content_width();
+        let content = self.document_content_width(false);
         if self.zoom == 1.0
             && content > self.width
             && content <= self.width * MAX_SHRINK + SHRINK_AFFORDANCE
@@ -255,7 +255,10 @@ impl BodyView {
             self.set_document_width(content);
             self.resolve();
         }
-        self.content_width = self.document_content_width() * self.zoom;
+        // A body still wider than its column scrolls sideways, as far as there's something to
+        // see: what a box in it cuts off doesn't count.
+        let fits = self.document_content_width(false) <= self.width / self.zoom;
+        self.content_width = self.document_content_width(!fits) * self.zoom;
     }
 
     fn set_document_width(&mut self, width: f32) {
@@ -263,11 +266,11 @@ impl BodyView {
             .set_style_property(self.root, "--exo-width", &format!("{width}px"));
     }
 
-    /// The content's width in the document's own CSS px: the right edge of the furthest box, as
-    /// far as it shows. A box that hides or scrolls what overflows it sideways (`overflow-x` of
-    /// `hidden`, `auto` or `scroll`) cuts its descendants off at its own right edge, so what's
-    /// past that edge isn't on screen and doesn't count.
-    fn document_content_width(&self) -> f32 {
+    /// The content's width in the document's own CSS px: the right edge of the furthest box.
+    /// With `shown`, that's as far as the box shows: one that hides or scrolls what overflows it
+    /// sideways (`overflow-x` of `hidden`, `auto` or `scroll`) cuts its descendants off at its
+    /// own right edge, and what's past that edge isn't on screen.
+    fn document_content_width(&self, shown: bool) -> f32 {
         let mut right: f64 = 0.0;
         let mut stack = vec![(self.root, f64::INFINITY)];
         while let Some((id, mut cut)) = stack.pop() {
@@ -279,9 +282,10 @@ impl BodyView {
             {
                 let edge = rect.x + rect.width;
                 right = right.max(edge.min(cut));
-                let cuts = node
-                    .primary_styles()
-                    .is_some_and(|style| style.clone_overflow_x().is_scrollable());
+                let cuts = shown
+                    && node
+                        .primary_styles()
+                        .is_some_and(|style| style.clone_overflow_x().is_scrollable());
                 if cuts {
                     cut = cut.min(edge);
                 }

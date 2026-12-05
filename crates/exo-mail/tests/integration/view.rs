@@ -260,6 +260,37 @@ fn a_spacer_after_a_full_width_aligned_table_stays_in_the_column() {
 }
 
 #[test]
+fn columns_floated_side_by_side_stay_side_by_side() {
+    // Two half-width columns, each a left-aligned table of full width up to 300px, and a plain
+    // table after them. The columns share a row and the plain table goes under both.
+    let body = rendered(
+        "<table width=\"600\"><tr><td>\
+         <table align=\"left\" width=\"100%\" style=\"max-width:300px\"><tr><td id=\"a\">A</td></tr></table>\
+         <table align=\"left\" width=\"100%\" style=\"max-width:300px\"><tr><td id=\"b\">B</td></tr></table>\
+         <table width=\"100%\"><tr><td id=\"c\">C</td></tr></table>\
+         </td></tr></table>",
+    );
+    let mut view = BodyView::new(&body, ViewOptions::default(), &fonts(), None);
+    // Two lines of text: the columns' row and the table under it.
+    assert_eq!(view.layout(640.0, 2.0), 48.0);
+    assert!((view.content_width() - 640.0).abs() < 0.5);
+}
+
+#[test]
+fn a_slightly_wide_table_in_a_block_that_cuts_it_off_still_shrinks_to_fit() {
+    // The block would hide the table's last 60px. Shrunk like any slightly wide mail, all of it
+    // shows.
+    let body = rendered(
+        "<div style=\"overflow:hidden\"><table width=\"700\" style=\"height:70px\">\
+         <tr><td>x</td></tr></table></div>",
+    );
+    let mut view = BodyView::new(&body, ViewOptions::default(), &fonts(), None);
+    view.layout(640.0, 2.0);
+    assert!((view.zoom() - 640.0 / 700.0).abs() < 0.001, "{}", view.zoom());
+    assert!((view.content_width() - 640.0).abs() < 0.5);
+}
+
+#[test]
 fn text_a_block_cuts_off_does_not_widen_the_body() {
     // Sentry's reports: one unwrapped line, cut off at its block's edge, with a link far along
     // it. What's cut off isn't on screen, so it isn't part of the body's width.
