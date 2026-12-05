@@ -162,6 +162,11 @@ fn main() -> anyhow::Result<()> {
                 desktop::confirm_quit(quit_warning.clone());
                 // Where attachments download to, for every account.
                 exo::downloads::install(&cc.egui_ctx, &state);
+                // The record item in the menu bar and ⌃⌥⌘R. A run on mock-servers has
+                // neither, so it puts nothing in the menu bar.
+                if mock.is_none() {
+                    exo::recording::install(&cc.egui_ctx, &state, exo::Clock::system());
+                }
                 // Find's text, shared with other apps through the macOS find pasteboard.
                 exo::find::share_find_text(&cc.egui_ctx, exo::find::Pasteboard::System);
                 let stores = state.join("accounts");

@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 /// The file in the state folder.
 const FILE_NAME: &str = "recordings.json";
 
+/// Where a file that couldn't be read as a list is put aside, so adding a recording doesn't
+/// destroy it.
+const BROKEN_NAME: &str = "recordings.broken.json";
+
 /// One recording.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -51,11 +55,22 @@ struct Inner {
     file: PathBuf,
     /// Every recording, in the order they were added.
     entries: Vec<Entry>,
+    /// Whether the file is there but couldn't be read as a list. It's put aside before the list
+    /// is first written.
+    broken: bool,
 }
 
 impl Inner {
-    /// Writes the list to its file. A list that can't be written stays in memory for this run.
-    fn save(&self) {
+    /// Writes the list to its file. A list that can't be written stays in memory for this run. A
+    /// file that couldn't be read as a list is first renamed `recordings.broken.json`, in place
+    /// of an older one.
+    fn save(&mut self) {
+        if std::mem::take(&mut self.broken) {
+            let aside = self.file.with_file_name(BROKEN_NAME);
+            if let Err(error) = std::fs::rename(&self.file, &aside) {
+                log::warn!("putting {} aside: {error}", self.file.display());
+            }
+        }
         let saved = Saved {
             recordings: self.entries.clone(),
         };
@@ -75,12 +90,15 @@ pub(crate) struct Library {
 
 impl Library {
     /// Reads the list saved in `state` (the state folder). A file that's missing or can't be
-    /// read is an empty list, and it's left as it is until a recording is added.
+    /// read is an empty list, and it's left as it is until a recording is added. One that isn't
+    /// a list is then kept as `recordings.broken.json`.
     pub(crate) fn load(state: &Path) -> Self {
         let file = state.join(FILE_NAME);
+        let mut broken = false;
         let saved = match std::fs::read(&file) {
             Ok(bytes) => serde_json::from_slice::<Saved>(&bytes).unwrap_or_else(|error| {
                 log::warn!("ignoring {}: {error}", file.display());
+                broken = true;
                 Saved::default()
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Saved::default(),
@@ -93,6 +111,7 @@ impl Library {
             inner: Arc::new(Mutex::new(Inner {
                 file,
                 entries: saved.recordings,
+                broken,
             })),
         }
     }
@@ -267,6 +286,11 @@ mod tests {
             Library::load(&dir).of("me@example.com", "event-1"),
             vec![added],
             "the file is a list again"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(BROKEN_NAME)).expect("put aside"),
+            broken,
+            "what couldn't be read is kept beside it"
         );
         std::fs::remove_dir_all(dir).expect("cleans up");
     }

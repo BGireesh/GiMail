@@ -1,9 +1,12 @@
-//! The event details popover: the event's colour and title with a menu, then When, Where, Who,
-//! the description, the calendar, the organizer and Private rows, and the RSVP bar.
+//! The event details popover: the event's colour and title with a menu, then When, the call and
+//! the meeting's recordings, Where, Who, the description, the calendar, the organizer and Private
+//! rows, and the RSVP bar.
 //!
 //! Everything shown comes from the event, which anyone who can invite the user can write. So the
 //! description goes through exo-mail's sanitizer, and links open only as web links
 //! (`format::urls::web`).
+
+use std::path::{Path, PathBuf};
 
 use egui::{
     Color32, CornerRadius, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2,
@@ -19,7 +22,10 @@ use super::{
     form::Field,
     popup::{self, Placement},
 };
-use crate::rsvp::{RsvpButtonMetrics, show_rsvp_buttons};
+use crate::{
+    recording::library::Entry,
+    rsvp::{RsvpButtonMetrics, show_rsvp_buttons},
+};
 
 /// The popover: 464px wide.
 const WIDTH: f32 = 464.0;
@@ -77,6 +83,18 @@ const JOIN_PADDING: [f32; 2] = [7.0, 10.0];
 const FILE_HEIGHT: f32 = 28.0;
 const FILE_GAP: f32 = 8.0;
 const FILE_TYPE: TextStyle = TextStyle::new(Font::new(Family::Sans, 700), 9.0, 16.0);
+/// The Recording row: the film's file name on a 20px line, then the player, as wide as the row's
+/// value up to the card's padding and as tall as the film's shape makes that, then `Show in
+/// Finder` on a 24px line. A film whose file is gone has `Recording not found` and `Locate…` (8px
+/// after it) on a 20px line in place of both. With more than one recording, each has a 20px line
+/// under those: a radio, and its start 20px in.
+const FILM_TITLE: f32 = 20.0;
+const FILM_WIDTH: f32 = WIDTH - VALUE_LEFT - PADDING_X;
+const FILM_ACTIONS: f32 = 24.0;
+const FILM_LINE: f32 = 20.0;
+const FILM_TEXT_TOP: f32 = 2.0;
+const FILM_LINK_GAP: f32 = 8.0;
+const FILM_TIME_LEFT: f32 = 20.0;
 
 /// The RSVP bar has `padding: 16px 20px 16px 50px` and a 1px top border. `RSVP` in 12px bold sits
 /// 34px before 26px buttons (14px bold uppercase, `padding: 0 12px`, 16px apart, `top: 1px`), all
@@ -126,6 +144,12 @@ pub enum DetailsAction {
     EditDate,
     /// A copy tooltip's text, clicked.
     Copy(String),
+    /// `Show in Finder` under a recording, with the film's file.
+    RevealRecording(PathBuf),
+    /// `Locate…` beside `Recording not found`, with where the film's file was.
+    LocateRecording(PathBuf),
+    /// One of several recordings' lines, clicked, by its place in the list.
+    SelectRecording(usize),
 }
 
 /// An answer waiting on `RSVP {answer} to recurring event`.
@@ -159,6 +183,46 @@ pub struct Details {
     /// it copies (the link's does) rather than copying it.
     tip: exo_ui::CopyTooltip,
     tip_opens: bool,
+    /// Which of the event's recordings shows, by its place in the list.
+    recording: usize,
+}
+
+/// Recordings a test has linked to events, kept in the context since no recorder runs in tests.
+#[derive(Clone, Default)]
+struct TestRecordings(Vec<Entry>);
+
+/// Where the context keeps its [`TestRecordings`].
+fn test_recordings_id() -> Id {
+    Id::new("exo::calendar::details::recordings")
+}
+
+/// The recordings of the event `key` in `account`, oldest first: those in the app's list of
+/// recordings (`recording::library`) and any a test linked ([`link_recording_for_test`]).
+pub(crate) fn recordings_of(ctx: &egui::Context, account: &str, key: &str) -> Vec<Entry> {
+    let mut entries = crate::recording::library(ctx)
+        .map(|library| library.of(account, key))
+        .unwrap_or_default();
+    let linked = ctx
+        .data(|data| data.get_temp::<TestRecordings>(test_recordings_id()))
+        .unwrap_or_default();
+    entries.extend(linked.0.into_iter().filter(|entry| {
+        entry
+            .event
+            .as_ref()
+            .is_some_and(|event| event.account == account && event.key == key)
+    }));
+    entries.sort_by_key(|entry| entry.started);
+    entries
+}
+
+/// Links `entry` to its event in `ctx`'s app for this run, as the recorder would have (for
+/// tests).
+pub(crate) fn link_recording_for_test(ctx: &egui::Context, entry: Entry) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<TestRecordings>(test_recordings_id())
+            .0
+            .push(entry);
+    });
 }
 
 /// The event and what the popover needs to know about it.
@@ -181,6 +245,10 @@ pub struct Shown<'a> {
     pub guest: bool,
     /// Whether Exo is online, which a new call's link waits for.
     pub online: bool,
+    /// The event's recordings, oldest first ([`recordings_of`]).
+    pub recordings: &'a [Entry],
+    /// Something of the app's is drawn over the popover (a prompt), so a film's player hides.
+    pub covered: bool,
 }
 
 impl Details {
@@ -200,8 +268,36 @@ impl Details {
             menu_rect: None,
             tip: exo_ui::CopyTooltip::default(),
             tip_opens: false,
+            recording: 0,
         }
     }
+
+    /// Which of the event's recordings shows, by its place in the list.
+    pub fn recording(&self) -> usize {
+        self.recording
+    }
+
+    /// Shows the recording at `index` of the list.
+    pub fn select_recording(&mut self, index: usize) {
+        self.recording = index;
+    }
+
+    /// Shows `file` in the native player over `rect`, cut to the body (`viewport`). While
+    /// something is drawn over the popover (`covered`, its menu, a copy tooltip, the recurring
+    /// alert), the player hides instead, since a native view would sit on top of it.
+    #[cfg(target_os = "macos")]
+    fn play(&self, ctx: &egui::Context, file: &Path, rect: Rect, viewport: Rect, covered: bool) {
+        use crate::recording::macos::player;
+        if covered || self.menu.is_some() || self.tip.is_open() || self.alert.is_some() {
+            player::cover(ctx);
+        } else {
+            player::show(ctx, file, rect, viewport);
+        }
+    }
+
+    /// No native player off macOS: the film's box stays as it's painted.
+    #[cfg(not(target_os = "macos"))]
+    fn play(&self, _: &egui::Context, _: &Path, _: Rect, _: Rect, _: bool) {}
 
     /// Whether the menu is open.
     pub fn menu_open(&self) -> bool {
@@ -232,7 +328,7 @@ impl Details {
     pub fn show(&mut self, ui: &Ui, area: Rect, shown: &Shown<'_>) -> (Vec<DetailsAction>, Rect) {
         let ctx = ui.ctx().clone();
         let palette = exo_ui::palette(&ctx);
-        let rows = rows(shown);
+        let rows = rows(shown, self.recording);
         let summary = SUMMARY.wrap(
             &ctx,
             &shown.event.title,
@@ -256,6 +352,8 @@ impl Details {
             pos2(popup.right(), popup.bottom() - bar),
         );
         let mut actions = Vec::new();
+        // The film the Recording row has a player for, and where.
+        let mut film = None;
 
         egui::Area::new(exo_ui::id(&ctx, "calendar-details"))
             .order(Order::Foreground)
@@ -336,6 +434,16 @@ impl Details {
                         match event {
                             RowEvent::Open(url) => actions.push(DetailsAction::Open(url)),
                             RowEvent::Hover(tip, opens) => hovered_tip = Some((tip, opens)),
+                            RowEvent::Film(file, rect) => film = Some((file, rect)),
+                            RowEvent::Reveal(file) => {
+                                actions.push(DetailsAction::RevealRecording(file));
+                            }
+                            RowEvent::Locate(file) => {
+                                actions.push(DetailsAction::LocateRecording(file));
+                            }
+                            RowEvent::Select(index) => {
+                                actions.push(DetailsAction::SelectRecording(index));
+                            }
                         }
                     }
                     top += height + ROW_GAP;
@@ -439,6 +547,9 @@ impl Details {
                     }
                 }
             });
+        if let Some((file, rect)) = &film {
+            self.play(&ctx, file, *rect, viewport, shown.covered);
+        }
         (actions, popup)
     }
 
@@ -606,6 +717,11 @@ enum Row {
     /// While Calendar makes the call, the conference row has its message alone, which says
     /// whether Exo is online.
     ConferencePending(&'static str),
+    /// The meeting's recordings, oldest first, and which one shows.
+    Recording {
+        films: Vec<Film>,
+        selected: usize,
+    },
     Where(Vec<Run>),
     Who(Vec<Guest>),
     About(Vec<Line>),
@@ -627,6 +743,71 @@ enum RowEvent {
     Open(String),
     /// Over something with a copy tooltip, whose text opens what it copies.
     Hover(exo_ui::CopyTip, bool),
+    /// The Recording row has a film to play, and its player's box.
+    Film(PathBuf, Rect),
+    /// Clicked `Show in Finder` under this film.
+    Reveal(PathBuf),
+    /// Clicked `Locate…` beside this film, whose file is gone.
+    Locate(PathBuf),
+    /// Clicked another recording's line.
+    Select(usize),
+}
+
+/// A recording as the Recording row lists it.
+struct Film {
+    /// Its movie.
+    path: PathBuf,
+    /// The movie's file name.
+    name: String,
+    /// When it started, as `HH:MM`.
+    time: String,
+    /// Whether its file is gone.
+    gone: bool,
+    /// Its width over its height.
+    aspect: f32,
+}
+
+impl Film {
+    /// How tall the film takes under the row's title: its player and `Show in Finder`, or the
+    /// line that says its file is gone.
+    fn height(&self) -> f32 {
+        if self.gone {
+            FILM_LINE
+        } else {
+            FILM_WIDTH / self.aspect + FILM_ACTIONS
+        }
+    }
+}
+
+/// `file`'s width over its height, as the player reads it.
+#[cfg(target_os = "macos")]
+fn aspect(file: &Path) -> f32 {
+    crate::recording::macos::player::aspect(file)
+}
+
+/// No player reads the film off macOS, so it's taken to be 16:9.
+#[cfg(not(target_os = "macos"))]
+fn aspect(_file: &Path) -> f32 {
+    16.0 / 9.0
+}
+
+/// Paints `label` as a link with its line's top left at `at`, underlined while hovered. Returns
+/// whether it was clicked.
+fn paint_link(ui: &Ui, painter: &egui::Painter, at: Pos2, label: &str, clip: Rect, id: Id) -> bool {
+    let palette = exo_ui::palette(ui.ctx());
+    let width = ROW_TEXT.paint_line(painter, at, label, palette.link_text_primary, None);
+    let rect = Rect::from_min_size(at, vec2(width, ROW_TEXT.line_height));
+    let hit = ui
+        .interact(rect.intersect(clip), id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if hit.hovered() {
+        painter.hline(
+            rect.x_range(),
+            rect.top() + ROW_TEXT.baseline(ui.ctx()) + 1.5,
+            Stroke::new(1.0, palette.link_text_primary),
+        );
+    }
+    hit.clicked()
 }
 
 /// An attendee as the Who row lists them.
@@ -661,7 +842,8 @@ impl Row {
             Row::Who(_) => Some(Field::Guests),
             Row::About(_) => Some(Field::About),
             Row::Conference { .. } | Row::ConferencePending(_) => Some(Field::Meeting),
-            Row::Files(_)
+            Row::Recording { .. }
+            | Row::Files(_)
             | Row::Category(_)
             | Row::Calendar(_)
             | Row::Organizer { .. }
@@ -677,7 +859,9 @@ impl Row {
             Row::About(_) => "legacy/DEPRECATED_description",
             Row::Category(_) => "legacy/DEPRECATED_grayLabel",
             Row::Calendar(_) => "legacy/DEPRECATED_calendar",
-            Row::Conference { .. } | Row::ConferencePending(_) => "legacy/DEPRECATED_conference",
+            Row::Conference { .. } | Row::ConferencePending(_) | Row::Recording { .. } => {
+                "legacy/DEPRECATED_conference"
+            }
             Row::Files(_) => "legacy/DEPRECATED_paperclip",
             Row::Private => "legacy/DEPRECATED_padlock",
         }
@@ -687,6 +871,14 @@ impl Row {
         let lines = match self {
             Row::Who(guests) => return guests.len() as f32 * GUEST,
             Row::Conference { .. } | Row::ConferencePending(_) => 1,
+            Row::Recording { films, selected } => {
+                let list = if films.len() > 1 {
+                    films.len() as f32 * FILM_LINE
+                } else {
+                    0.0
+                };
+                return FILM_TITLE + films.get(*selected).map_or(0.0, Film::height) + list;
+            }
             Row::Files(files) => {
                 return files.len().div_ceil(2) as f32 * (FILE_HEIGHT + FILE_GAP) - FILE_GAP + 2.0;
             }
@@ -875,6 +1067,97 @@ impl Row {
             Row::ConferencePending(message) => {
                 ROW_TEXT.paint_line(painter, text, message, color, None);
                 Vec::new()
+            }
+            Row::Recording { films, selected } => {
+                let mut events = Vec::new();
+                let Some(film) = films.get(*selected) else {
+                    return events;
+                };
+                let left = origin.x + VALUE_LEFT;
+                ROW_TEXT.paint_line(
+                    painter,
+                    pos2(left, origin.y + FILM_TEXT_TOP),
+                    &film.name,
+                    color,
+                    Some(FILM_WIDTH),
+                );
+                let mut top = origin.y + FILM_TITLE;
+                if film.gone {
+                    let at = pos2(left, top + FILM_TEXT_TOP);
+                    let width = ROW_TEXT.paint_line(
+                        painter,
+                        at,
+                        "Recording not found",
+                        palette.text_base_subdued,
+                        None,
+                    );
+                    if paint_link(
+                        ui,
+                        painter,
+                        at + vec2(width + FILM_LINK_GAP, 0.0),
+                        "Locate…",
+                        clip,
+                        exo_ui::id(ctx, "calendar-details-recording-locate"),
+                    ) {
+                        events.push(RowEvent::Locate(film.path.clone()));
+                    }
+                    top += FILM_LINE;
+                } else {
+                    // The film's box, black under the native player and wherever there's none.
+                    let player = Rect::from_min_size(
+                        pos2(left, top),
+                        vec2(FILM_WIDTH, FILM_WIDTH / film.aspect),
+                    );
+                    painter.rect_filled(
+                        exo_ui::pixel_snap(player),
+                        CornerRadius::same(4),
+                        Color32::BLACK,
+                    );
+                    events.push(RowEvent::Film(film.path.clone(), player));
+                    top = player.bottom();
+                    if paint_link(
+                        ui,
+                        painter,
+                        pos2(left, top + (FILM_ACTIONS - ROW_TEXT.line_height) / 2.0),
+                        "Show in Finder",
+                        clip,
+                        exo_ui::id(ctx, "calendar-details-recording-reveal"),
+                    ) {
+                        events.push(RowEvent::Reveal(film.path.clone()));
+                    }
+                    top += FILM_ACTIONS;
+                }
+                if films.len() > 1 {
+                    for (index, each) in films.iter().enumerate() {
+                        let line =
+                            Rect::from_min_size(pos2(left, top), vec2(FILM_WIDTH, FILM_LINE));
+                        let hit = ui
+                            .interact(
+                                line.intersect(clip),
+                                exo_ui::id(ctx, ("calendar-details-recording", index)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let shows = index == *selected;
+                        exo_ui::paint_radio(painter, pos2(left + 1.0, top + 4.0), shows);
+                        ROW_TEXT.paint_line(
+                            painter,
+                            pos2(left + FILM_TIME_LEFT, top + FILM_TEXT_TOP),
+                            &each.time,
+                            if shows {
+                                color
+                            } else {
+                                palette.text_base_subdued
+                            },
+                            None,
+                        );
+                        if hit.clicked() && !shows {
+                            events.push(RowEvent::Select(index));
+                        }
+                        top += FILM_LINE;
+                    }
+                }
+                events
             }
             Row::Files(files) => {
                 let mut events = Vec::new();
@@ -1167,8 +1450,8 @@ pub(super) fn paint_avatar(
     );
 }
 
-/// The body's rows, top to bottom.
-fn rows(shown: &Shown<'_>) -> Vec<Row> {
+/// The body's rows, top to bottom, the Recording row showing the recording at `selected`.
+fn rows(shown: &Shown<'_>, selected: usize) -> Vec<Row> {
     let source = shown.source;
     // A series with a rule says it under the times, in place of ` (recurring)`.
     let recurring = source.recurring_event_id.is_some();
@@ -1190,6 +1473,35 @@ fn rows(shown: &Shown<'_>) -> Vec<Row> {
         } else {
             "Link will be added when online"
         }));
+    }
+    if !shown.recordings.is_empty() {
+        let zone = shown.now.time_zone();
+        let films: Vec<Film> = shown
+            .recordings
+            .iter()
+            .map(|entry| {
+                let gone = !entry.path.exists();
+                Film {
+                    name: entry.path.file_name().map_or_else(
+                        || entry.path.display().to_string(),
+                        |name| name.to_string_lossy().into_owned(),
+                    ),
+                    time: entry
+                        .started
+                        .to_zoned(zone.clone())
+                        .strftime("%H:%M")
+                        .to_string(),
+                    gone,
+                    // A film that's gone has no player to shape.
+                    aspect: if gone { 1.0 } else { aspect(&entry.path) },
+                    path: entry.path.clone(),
+                }
+            })
+            .collect();
+        rows.push(Row::Recording {
+            selected: selected.min(films.len() - 1),
+            films,
+        });
     }
     // A place that's only the call's link (or Graph's placeholder for a Teams call) isn't said
     // twice.
@@ -1483,19 +1795,24 @@ mod tests {
         let ev = event("2026-11-17T10:00", "2026-11-17T10:30", false);
         let now = ev.start.clone();
         let built_rows = |source: &CalendarEvent| {
-            rows(&Shown {
-                event: &ev,
-                source,
-                me: "maya@brightmoor.co",
-                calendar: None,
-                now: &now,
-                can_respond: false,
-                menu: &[],
-                editable: false,
-                rule: None,
-                guest: false,
-                online: true,
-            })
+            rows(
+                &Shown {
+                    event: &ev,
+                    source,
+                    me: "maya@brightmoor.co",
+                    calendar: None,
+                    now: &now,
+                    can_respond: false,
+                    menu: &[],
+                    editable: false,
+                    rule: None,
+                    guest: false,
+                    online: true,
+                    recordings: &[],
+                    covered: false,
+                },
+                0,
+            )
         };
         let teams_conf = exo_store::Conference {
             kind: exo_store::ConferenceKind::Teams,

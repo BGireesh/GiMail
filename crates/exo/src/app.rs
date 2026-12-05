@@ -163,6 +163,9 @@ impl Away {
 
 impl Drop for App {
     fn drop(&mut self) {
+        // A recording under way is closed into a film that plays, before anything else can hold
+        // the quit up.
+        crate::recording::shut_down();
         self.flush_open_accounts_for_quit();
     }
 }
@@ -346,6 +349,27 @@ impl App {
             .collect()
     }
 
+    /// Hands the recorder the open accounts, each once, so a recording started now is named
+    /// after the meeting under way in any of them. It's done every frame, hidden or not, since
+    /// accounts open, close and reopen in many places, and a source is only a handle on the
+    /// account's store.
+    fn share_recording_sources(&self) {
+        if !crate::recording::installed() {
+            return;
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        let sources = self
+            .handles()
+            .filter(|account| {
+                let new = !seen.contains(&account.key());
+                seen.push(account.key());
+                new
+            })
+            .map(crate::recording::sources::of)
+            .collect();
+        crate::recording::set_sources(sources);
+    }
+
     /// Gives every open account the notifier, when there is one.
     fn share_notifier(&self) {
         let Some(notifier) = &self.notifier else {
@@ -452,6 +476,9 @@ impl App {
         crate::desktop::drag::end(&ctx);
         // Titles the screen drew show as macOS's tooltips.
         crate::desktop::titles::end(&ctx);
+        // A film's player that no event's details asked for this frame goes.
+        #[cfg(target_os = "macos")]
+        crate::recording::macos::player::end(&ctx);
         // What the screen's strip showed and what was clicked in it.
         let (action, shown) = chrome::take(&ctx);
         if let Some(pill) = shown {
@@ -1456,6 +1483,7 @@ impl eframe::App for App {
     /// What goes on whatever state the window is in, hidden or minimized too: the window's
     /// closing and coming back, how often each account syncs, and the Dock badge.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.share_recording_sources();
         // Something kept panicking (`recovery`), so the crash dialog shows, then Exo quits.
         if let Some(gave_up) = recovery::gave_up() {
             match &self.desktop {
