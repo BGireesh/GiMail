@@ -717,6 +717,10 @@ fn a_new_message_at_inbox_zero_gets_the_panel_in_the_right_pane() {
     app.type_text(WRITTEN);
     app.press(Key::A, COMMAND);
     let before = body(&app);
+    assert!(
+        app.mail().inbox().at_inbox_zero(),
+        "at Inbox Zero with the message written"
+    );
 
     let sparkle = ai_button(&app);
     app.click(sparkle);
