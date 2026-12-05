@@ -14,6 +14,9 @@ pub mod run;
 pub mod settings;
 pub mod tools;
 
+pub use ai::{Ai, Config, Row, State, Tested};
+pub use api::Endpoints;
+pub use key::{KeyError, KeyStore, MemoryKeys};
 pub use settings::Saved;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
