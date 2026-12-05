@@ -130,6 +130,9 @@ struct Outcome {
     step: Option<Step>,
     /// Whether the box has the keyboard.
     typing: bool,
+    /// Whether the step is a click on a follow-up, which leaves the pointer where `Writing…`
+    /// pushes `Discard` to.
+    followed: bool,
 }
 
 /// Draws the panel for `rewrite` in `pane` (the right pane's inside), above the pane's footer.
@@ -155,6 +158,7 @@ fn show(
     let right = left + width;
     let mut step = None;
     let mut typing = false;
+    let mut followed = false;
     rewrite.buttons.clear();
 
     // The title, and the cross at its right with its icon's edge on the text's edge.
@@ -359,6 +363,7 @@ fn show(
                     .on_hover_cursor(CursorIcon::PointingHand);
                 if response.clicked() {
                     step = Some(Step::Ask(ask));
+                    followed = true;
                 }
                 rewrite.buttons.push((name, hit));
                 if response.hovered() {
@@ -413,6 +418,7 @@ fn show(
             && ui.input(|input| input.key_pressed(egui::Key::Enter))
         {
             step = Some(Step::Ask(Ask::Typed));
+            followed = false;
         }
         rewrite.buttons.push(("instruction", line));
         y += LINE.line_height + 1.0;
@@ -429,7 +435,11 @@ fn show(
         }
     }
 
-    Outcome { step, typing }
+    Outcome {
+        step,
+        typing,
+        followed,
+    }
 }
 
 impl crate::Mail {
@@ -455,7 +465,8 @@ impl crate::Mail {
         self.rewrite_tell_keys();
         if let Some(step) = outcome.step {
             self.rewrite_run(step, now);
-            if matches!(step, Step::Ask(_)) {
+            // Enter in the box moves nothing under the pointer, so `Discard` takes a click at once.
+            if outcome.followed {
                 let at = self.ctx.input(|input| input.time);
                 if let Some(rewrite) = self.rewrite.as_mut() {
                     rewrite.followed(at);

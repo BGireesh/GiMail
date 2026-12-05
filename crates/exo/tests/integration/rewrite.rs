@@ -682,6 +682,11 @@ fn a_follow_up_clicked_twice_runs_one_request_and_shows_its_answer() {
     );
     // `Writing…` pushed `Discard` down to where the follow-ups were, under the second click,
     // which it didn't take: the request is still in progress.
+    let discard = app.mail().rewrite_button("discard");
+    assert!(
+        discard.is_some_and(|discard| discard.contains(shorten)),
+        "`Discard` is where `Shorten` was clicked: {discard:?} {shorten:?}"
+    );
 
     tools.release();
     app.settle();
@@ -1085,6 +1090,35 @@ fn command_enter_in_the_box_sends_what_is_typed_and_accepts_when_it_is_empty() {
 }
 
 #[test]
+fn discard_takes_a_click_right_after_enter_in_the_box() {
+    let mut app = start("rewrite-box-enter-discard");
+    let tools = app.with_ai(Tool::Codex);
+    tools.answers(BETTER);
+    reply_selected(&mut app);
+    let before = body(&app);
+    let sparkle = ai_button(&app);
+    app.click(sparkle);
+    assert_eq!(app.mail().rewrite_text().as_deref(), Some(BETTER_TEXT));
+
+    tools.answers(WARMER);
+    tools.hold();
+    let instruction = panel(&app, "instruction");
+    app.click(instruction);
+    app.type_text("make it warmer");
+    press_now(&mut app, Key::Enter, Modifiers::NONE);
+    assert_eq!(app.mail().rewrite_state(), Some("running"));
+
+    // No pointer was on a follow-up, so nothing moved under one: the click is `Discard`'s.
+    let discard = panel(&app, "discard");
+    app.click_now(discard);
+    assert_eq!(app.mail().rewrite_state(), None, "the click discarded");
+    app.settle();
+    tools.wait_until_stopped();
+    assert!(!tools.is_held(), "the tool was stopped");
+    assert_eq!(body(&app), before);
+}
+
+#[test]
 fn an_instruction_typed_with_ai_switched_off_stays_in_the_box() {
     let mut app = start("rewrite-box-ai-off");
     let tools = app.with_ai(Tool::Codex);
@@ -1282,58 +1316,70 @@ fn nothing_written_answered_or_typed_reaches_the_log() {
     let mut app = start("rewrite-log");
     let tools = app.with_ai(Tool::Codex);
     // Words no other test uses, since every test's lines are kept together.
-    tools.answers(r#"<p id="b-0">Wombats knit zeppelins.</p>"#);
+    let first = r#"<p id="b-0">Zuqavimfirst wexlanswer plorbixone.</p>"#;
+    let second = r#"<p id="b-0">Zuqavimsecond drummelanswer plorbixtwo vantorqthree.</p>"#;
+    tools.answers(first);
     app.key(Key::Enter);
     app.key(Key::R);
-    app.type_text("Quokkas juggle marmalade");
+    app.type_text("Zuqavimdraft fennickwritten");
     app.press(Key::A, COMMAND);
     let from = support::logged::lines().len();
+    // A request's one line, by how many characters went in and came back.
+    let line_of = |sent: &str, answer: &str| {
+        format!(
+            ", {} in, {} out",
+            sent.trim_end_matches('\n').chars().count(),
+            answer.chars().count()
+        )
+    };
 
     // A whole rewrite: started, answered, changed by a typed instruction, accepted.
     app.press(Key::J, COMMAND);
     assert_eq!(app.mail().rewrite_state(), Some("ready"));
     assert_eq!(
         app.mail().rewrite_text().as_deref(),
-        Some("Wombats knit zeppelins.")
+        Some("Zuqavimfirst wexlanswer plorbixone.")
     );
-    tools.answers(r#"<p id="b-0">Narwhals varnish xylophones.</p>"#);
+    let first_line = line_of(&tools.text(), first);
+    tools.answers(second);
     let instruction = panel(&app, "instruction");
     app.click(instruction);
-    app.type_text("add the gazebo");
+    app.type_text("add the quelmortyped");
     app.key(Key::Enter);
     assert_eq!(app.mail().rewrite_state(), Some("ready"));
     assert_eq!(
         app.mail().rewrite_text().as_deref(),
-        Some("Narwhals varnish xylophones.")
+        Some("Zuqavimsecond drummelanswer plorbixtwo vantorqthree.")
     );
+    let second_line = line_of(&tools.text(), second);
+    assert!(tools.text().contains("quelmortyped"), "{}", tools.text());
+    assert_ne!(first_line, second_line);
     let accept = panel(&app, "accept");
     app.click(accept);
     assert_eq!(app.mail().rewrite_state(), None);
-    assert!(body(&app).contains("Narwhals varnish xylophones."));
+    assert!(body(&app).contains("Zuqavimsecond drummelanswer"));
     assert_eq!(tools.started(), 2);
     // The draft is saved with the rewrite in it, which is more to log about.
     app.wait(1.5);
 
     let logged = support::logged::lines();
-    let requests = logged[from..]
-        .iter()
-        .filter(|line| line.contains("exo_ai") && line.contains("ai: "))
-        .count();
-    assert!(
-        requests >= 2,
-        "each request has its one line in what was kept: {requests}"
-    );
+    // This test's two requests each have their one line in what was kept.
+    for ends in [first_line.as_str(), second_line.as_str()] {
+        let lines = logged[from..]
+            .iter()
+            .filter(|line| line.contains("ai: Tool(Codex) ok in "))
+            .filter(|line| line.ends_with(ends))
+            .count();
+        assert_eq!(lines, 1, "one line that ends `{ends}`");
+    }
     for word in [
-        "quokkas",
-        "juggle",
-        "marmalade",
-        "wombats",
-        "knit",
-        "zeppelins",
-        "narwhals",
-        "varnish",
-        "xylophones",
-        "gazebo",
+        "zuqavim",
+        "fennick",
+        "wexl",
+        "plorbix",
+        "drummel",
+        "vantorq",
+        "quelmor",
     ] {
         for line in &logged {
             assert!(
