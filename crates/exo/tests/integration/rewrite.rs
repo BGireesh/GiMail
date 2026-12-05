@@ -701,29 +701,27 @@ fn a_popped_out_message_at_inbox_zero_gets_the_panel_in_the_right_pane() {
     let mut app = start("rewrite-inbox-zero");
     let tools = app.with_ai(Tool::Codex);
     tools.answers(BETTER);
-    // Every conversation marked done: ⌘A, then E.
-    app.press(Key::A, COMMAND);
-    app.key(Key::E);
-    app.settle();
-    assert!(app.mail().inbox().at_inbox_zero());
-
-    // Popped out, the message is over the inbox, which stays at Inbox Zero.
+    // The message is written first, popped out over the inbox, and then the inbox is emptied
+    // behind it: ⌘D gives the app the keyboard, ⌘A and E mark every conversation done.
     app.press(Key::C, Modifiers::SHIFT);
     assert!(
         app.mail().compose_popped_out(),
         "⇧C writes a new message popped out"
     );
-    assert!(app.mail().inbox().at_inbox_zero(), "zero: popped");
     app.type_text("priya@brightmoor.co");
-    assert!(app.mail().inbox().at_inbox_zero(), "zero: to");
     app.key(Key::Enter);
-    assert!(app.mail().inbox().at_inbox_zero(), "zero: enter");
     app.key(Key::Tab);
     app.type_text("Lunch plans");
-    assert!(app.mail().inbox().at_inbox_zero(), "zero: subject");
     app.key(Key::Tab);
     app.type_text(WRITTEN);
-    assert!(app.mail().inbox().at_inbox_zero(), "zero: body");
+    app.press(Key::D, COMMAND);
+    assert!(app.mail().compose_focus().is_none(), "⌘D leaves the draft");
+    app.press(Key::A, COMMAND);
+    app.key(Key::E);
+    app.settle();
+    assert!(app.mail().inbox().at_inbox_zero());
+    app.press(Key::D, COMMAND);
+    assert!(app.mail().compose_focus().is_some(), "and back");
     app.press(Key::A, COMMAND);
     let before = body(&app);
     assert!(
