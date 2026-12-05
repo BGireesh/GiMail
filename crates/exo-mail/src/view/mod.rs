@@ -21,7 +21,7 @@ use std::{
 
 use anyrender::{AntiAliasing, ImageRenderer as _, PaintScene as _, recording::RenderCommand};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use blitz_dom::NodeData;
+use blitz_dom::{CopyStyleGetters, NodeData};
 use blitz_html::HtmlDocument;
 use peniko::{
     Color, Fill,
