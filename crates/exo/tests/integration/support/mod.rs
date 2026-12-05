@@ -7,6 +7,7 @@
 )]
 
 pub mod ai;
+pub mod logged;
 
 use std::{
     ops::{Deref, DerefMut},
