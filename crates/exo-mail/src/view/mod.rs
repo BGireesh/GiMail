@@ -21,7 +21,7 @@ use std::{
 
 use anyrender::{AntiAliasing, ImageRenderer as _, PaintScene as _, recording::RenderCommand};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use blitz_dom::NodeData;
+use blitz_dom::{CopyStyleGetters, NodeData};
 use blitz_html::HtmlDocument;
 use peniko::{
     Color, Fill,
@@ -246,7 +246,7 @@ impl BodyView {
     /// Shrinks a body that is a little too wide for the column, and measures what's left wider
     /// than it. It shrinks once, so the body isn't rescaled after the images have loaded.
     pub(in crate::view) fn shrink_to_fit(&mut self) {
-        let content = self.document_content_width();
+        let content = self.document_content_width(false);
         if self.zoom == 1.0
             && content > self.width
             && content <= self.width * MAX_SHRINK + SHRINK_AFFORDANCE
@@ -255,7 +255,10 @@ impl BodyView {
             self.set_document_width(content);
             self.resolve();
         }
-        self.content_width = self.document_content_width() * self.zoom;
+        // A body still wider than its column scrolls sideways, as far as there's something to
+        // see: what a box in it cuts off doesn't count.
+        let fits = self.document_content_width(false) <= self.width / self.zoom;
+        self.content_width = self.document_content_width(!fits) * self.zoom;
     }
 
     fn set_document_width(&mut self, width: f32) {
@@ -264,19 +267,30 @@ impl BodyView {
     }
 
     /// The content's width in the document's own CSS px: the right edge of the furthest box.
-    fn document_content_width(&self) -> f32 {
+    /// With `shown`, that's as far as the box shows: one that hides or scrolls what overflows it
+    /// sideways (`overflow-x` of `hidden`, `auto` or `scroll`) cuts its descendants off at its
+    /// own right edge, and what's past that edge isn't on screen.
+    fn document_content_width(&self, shown: bool) -> f32 {
         let mut right: f64 = 0.0;
-        let mut stack = vec![self.root];
-        while let Some(id) = stack.pop() {
+        let mut stack = vec![(self.root, f64::INFINITY)];
+        while let Some((id, mut cut)) = stack.pop() {
             let Some(node) = self.document.get_node(id) else {
                 continue;
             };
             if matches!(node.data, NodeData::Element(_))
                 && let Some(rect) = self.document.get_client_bounding_rect(id)
             {
-                right = right.max(rect.x + rect.width);
+                let edge = rect.x + rect.width;
+                right = right.max(edge.min(cut));
+                let cuts = shown
+                    && node
+                        .primary_styles()
+                        .is_some_and(|style| style.clone_overflow_x().is_scrollable());
+                if cuts {
+                    cut = cut.min(edge);
+                }
             }
-            stack.extend(node.children.iter().copied());
+            stack.extend(node.children.iter().map(|child| (*child, cut)));
         }
         (right as f32).max(self.width / self.zoom)
     }

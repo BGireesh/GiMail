@@ -158,6 +158,10 @@ span[style*=border]:has(> img[alt*="Image removed by sender."]:only-child),
 span[style*=border]:has(> img[alt*="Das Bild wurde vom Absender entfernt"]:only-child) { display: none; }
 
 :where(table:not(table[width])) { max-width: 100%; }
+/* A plain table after a floated table as wide as their container goes under it. Blitz puts it
+   beside the float, past the container's edge, when the container centres its content. A floated
+   table with a `max-width` is a column, which the next table may sit beside. */
+:where(table[align="left"][width="100%"], table[align="right"][width="100%"]):not([style*="max-width"]) + :where(table:not([align])) { clear: both; }
 :where(table) { word-break: initial; white-space: normal; }
 :where(table[style*="width:0in"], table[style*="width: 0in"]), :where(table[style*="width:0cm"], table[style*="width: 0cm"]) { width: unset !important; }
 .exo-external-warning-banner { float: none; }

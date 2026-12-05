@@ -239,6 +239,101 @@ fn shrinks_slightly_wide_mail_to_fit() {
 }
 
 #[test]
+fn a_spacer_after_a_full_width_aligned_table_stays_in_the_column() {
+    // GitHub's notifications: a header table as wide as its centred cell and aligned left, then
+    // an empty table for a gap. The gap goes under the header, not beside it.
+    let body = rendered(
+        "<table width=\"100%\" align=\"center\" style=\"max-width:544px\"><tr><td align=\"center\">\
+         <table align=\"left\" width=\"100%\"><tr><td>Head</td></tr></table>\
+         <table><tr><td height=\"16\">&nbsp;</td></tr></table>\
+         <table width=\"100%\"><tr><td>Body</td></tr></table>\
+         </td></tr></table>",
+    );
+    let mut view = BodyView::new(&body, ViewOptions::default(), &fonts(), None);
+    view.layout(640.0, 2.0);
+    assert!((view.zoom() - 1.0).abs() < f32::EPSILON, "{}", view.zoom());
+    assert!(
+        (view.content_width() - 640.0).abs() < 0.5,
+        "{}",
+        view.content_width()
+    );
+}
+
+#[test]
+fn columns_floated_side_by_side_stay_side_by_side() {
+    // Two half-width columns, each a left-aligned table of full width up to 250px, and a plain
+    // table after them. The columns share a row, so the mail is a row shorter than the same
+    // tables stacked.
+    let mail = |align: &str| {
+        let column = format!(
+            "<table {align} width=\"100%\" style=\"max-width:250px\"><tr><td>A</td></tr></table>"
+        );
+        rendered(&format!(
+            "<table width=\"600\"><tr><td>{column}{column}\
+             <table width=\"100%\"><tr><td>C</td></tr></table></td></tr></table>"
+        ))
+    };
+    let mut columns = BodyView::new(
+        &mail("align=\"left\""),
+        ViewOptions::default(),
+        &fonts(),
+        None,
+    );
+    let mut stacked = BodyView::new(&mail(""), ViewOptions::default(), &fonts(), None);
+    let (columns_height, stacked_height) = (columns.layout(640.0, 2.0), stacked.layout(640.0, 2.0));
+    assert!(
+        columns_height < stacked_height,
+        "{columns_height} against {stacked_height} stacked"
+    );
+    assert!((columns.content_width() - 640.0).abs() < 0.5);
+}
+
+#[test]
+fn a_slightly_wide_table_in_a_block_that_cuts_it_off_still_shrinks_to_fit() {
+    // The block would hide the table's last 60px. Shrunk like any slightly wide mail, all of it
+    // shows.
+    let body = rendered(
+        "<div style=\"overflow:hidden\"><table width=\"700\" style=\"height:70px\">\
+         <tr><td>x</td></tr></table></div>",
+    );
+    let mut view = BodyView::new(&body, ViewOptions::default(), &fonts(), None);
+    view.layout(640.0, 2.0);
+    assert!(
+        (view.zoom() - 640.0 / 700.0).abs() < 0.001,
+        "{}",
+        view.zoom()
+    );
+    assert!((view.content_width() - 640.0).abs() < 0.5);
+}
+
+#[test]
+fn text_a_block_cuts_off_does_not_widen_the_body() {
+    // Sentry's reports: one unwrapped line, cut off at its block's edge, with a link far along
+    // it. What's cut off isn't on screen, so it isn't part of the body's width.
+    let line = format!(
+        "<div style=\"width:300px;overflow:hidden;white-space:nowrap\">{} \
+         https://example.com/a/b</div>",
+        "word ".repeat(150)
+    );
+    let mut view = BodyView::new(&rendered(&line), ViewOptions::default(), &fonts(), None);
+    view.layout(640.0, 2.0);
+    assert!((view.zoom() - 1.0).abs() < f32::EPSILON, "{}", view.zoom());
+    assert!(
+        (view.content_width() - 640.0).abs() < 0.5,
+        "{}",
+        view.content_width()
+    );
+    // The same line with nothing cutting it off is as wide as it is long.
+    let line = format!(
+        "<div style=\"width:300px;white-space:nowrap\">{} https://example.com/a/b</div>",
+        "word ".repeat(150)
+    );
+    let mut view = BodyView::new(&rendered(&line), ViewOptions::default(), &fonts(), None);
+    view.layout(640.0, 2.0);
+    assert!(view.content_width() > 2000.0, "{}", view.content_width());
+}
+
+#[test]
 fn fetches_only_web_and_attachment_urls() {
     let body = rendered(
         "<div style=\"background:url(file:///etc/hosts)\">x</div>\
