@@ -212,8 +212,6 @@ pub(crate) struct AttachmentFiles {
     /// The last cards dragged out, kept because a drop may still call in their promises.
     #[cfg(target_os = "macos")]
     drags: std::collections::VecDeque<objc2::rc::Retained<drag::Source>>,
-    #[cfg(target_os = "macos")]
-    quick_look: quick_look::QuickLook,
 }
 
 impl AttachmentFiles {
@@ -229,8 +227,6 @@ impl AttachmentFiles {
             viewer: None,
             #[cfg(target_os = "macos")]
             drags: std::collections::VecDeque::new(),
-            #[cfg(target_os = "macos")]
-            quick_look: quick_look::QuickLook::default(),
         }
     }
 
@@ -464,7 +460,7 @@ impl AttachmentFiles {
         }
         #[cfg(target_os = "macos")]
         if let Some(mtm) = objc2::MainThreadMarker::new()
-            && let Some(wait) = self.quick_look.poll(mtm)
+            && let Some(wait) = quick_look::poll(mtm)
         {
             self.ctx.request_repaint_after(wait);
         }
@@ -534,7 +530,7 @@ impl AttachmentFiles {
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };
-        if let Some(wait) = self.quick_look.preview(mtm, path, title) {
+        if let Some(wait) = quick_look::preview(mtm, path, title) {
             self.ctx.request_repaint_after(wait);
         }
     }
