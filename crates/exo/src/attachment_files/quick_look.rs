@@ -31,7 +31,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[name = "ExoPreviewItem"]
     #[ivars = Item]
-    struct PreviewItem;
+    pub(super) struct PreviewItem;
 
     unsafe impl NSObjectProtocol for PreviewItem {}
 
@@ -77,7 +77,7 @@ define_class!(
         fn begin_preview_panel_control(&self, panel: Option<&QLPreviewPanel>) {
             if let Some(panel) = panel {
                 // SAFETY: the panel doesn't retain its data source, and the controller is never
-                // freed (see `QuickLook::controller`).
+                // freed (see `AppKit::install`).
                 unsafe { panel.setDataSource(Some(ProtocolObject::from_ref(self))) };
             }
         }
@@ -123,8 +123,9 @@ pub(super) trait Window {
     /// none to give while the app has no window.
     fn install(&mut self) -> Option<Self::Controller>;
 
-    /// Has `controller` supply the file at `path` under `title`, or nothing.
-    fn set_item(&mut self, controller: Self::Controller, item: Option<(&Path, &str)>);
+    /// Has `controller` supply the file at `path` under `title`, or nothing. Returns whether it
+    /// has a file to supply.
+    fn set_item(&mut self, controller: Self::Controller, item: Option<(&Path, &str)>) -> bool;
 
     /// Opens the panel, which asks the first controller in the responder chain for its file.
     fn open(&mut self);
@@ -161,14 +162,16 @@ impl Window for AppKit {
         Some(controller)
     }
 
-    fn set_item(&mut self, controller: Self::Controller, item: Option<(&Path, &str)>) {
+    fn set_item(&mut self, controller: Self::Controller, item: Option<(&Path, &str)>) -> bool {
         let item = item.and_then(|(path, title)| {
             Some(PreviewItem::new(Item {
                 url: NSURL::from_file_path(path)?,
                 title: NSString::from_str(title),
             }))
         });
+        let supplied = item.is_some();
         controller.ivars().replace(item);
+        supplied
     }
 
     fn open(&mut self) {
@@ -272,8 +275,9 @@ impl<W: Window> QuickLook<W> {
         let Some(controller) = self.controller else {
             return;
         };
-        window.set_item(controller, Some((path, title)));
-        window.open();
+        if window.set_item(controller, Some((path, title))) {
+            window.open();
+        }
     }
 }
 
@@ -306,8 +310,9 @@ mod tests {
             Some(self.items.len() - 1)
         }
 
-        fn set_item(&mut self, controller: usize, item: Option<(&Path, &str)>) {
+        fn set_item(&mut self, controller: usize, item: Option<(&Path, &str)>) -> bool {
             self.items[controller] = item.map(|(path, _)| path.to_owned());
+            self.items[controller].is_some()
         }
 
         fn open(&mut self) {
@@ -347,7 +352,11 @@ mod tests {
 
         preview(&mut app, &mut window, "work/report.pdf", &mut now);
         assert_eq!(window.shown(), Some(Path::new("work/report.pdf")));
-        assert_eq!(window.items.len(), 1, "one controller, however many previews");
+        assert_eq!(
+            window.items.len(),
+            1,
+            "one controller, however many previews"
+        );
     }
 
     #[test]
@@ -366,7 +375,10 @@ mod tests {
         let personal = PathBuf::from("personal/statement.pdf");
         app.preview(&mut window, personal, "statement".to_owned(), now);
         now += REOPEN_DELAY / 2;
-        assert!(app.poll(&mut window, now).is_some(), "the later file has its own pause");
+        assert!(
+            app.poll(&mut window, now).is_some(),
+            "the later file has its own pause"
+        );
         assert_eq!(window.shown(), None);
         now += REOPEN_DELAY / 2;
         assert_eq!(app.poll(&mut window, now), None);
@@ -382,7 +394,10 @@ mod tests {
 
         window.close();
         let again = PathBuf::from("work/report.pdf");
-        assert_eq!(app.preview(&mut window, again, "report".to_owned(), now), None);
+        assert_eq!(
+            app.preview(&mut window, again, "report".to_owned(), now),
+            None
+        );
         assert_eq!(window.shown(), Some(Path::new("work/report.pdf")));
     }
 }
