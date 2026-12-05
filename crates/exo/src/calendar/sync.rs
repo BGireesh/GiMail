@@ -1598,8 +1598,8 @@ impl Task {
 
     /// Starts fetching the window's days of each synced calendar that hasn't been fetched (or,
     /// when `refresh`, was fetched longer ago than its freshness allows) and isn't being fetched
-    /// already. They're fetched off the task, [`FETCHES`] at a time, the accounts' own calendars
-    /// first and then the shown ones. Each answer comes back as a request ([`Task::take_fetched`]),
+    /// already. They're fetched off the task, [`FETCHES`] at a time, in order: the accounts' own
+    /// calendars first and then the shown ones. Each answer comes back as a request ([`Task::take_fetched`]),
     /// counted busy until it's handled, so the task answers others meanwhile.
     fn start_fetch(&mut self, refresh: bool) {
         let Some(window) = self.window.clone() else {
@@ -1618,48 +1618,55 @@ impl Task {
         let own = self.own_calendars();
         let shown: HashSet<&str> = window.shown.iter().map(String::as_str).collect();
         due.sort_by_key(|calendar| (!own.contains(calendar), !shown.contains(calendar.as_str())));
+        // Each says how it went when dropped, so a fetch that's stopped or panics is answered too.
+        let mut answers = Vec::with_capacity(due.len());
         for calendar in due {
             self.in_flight
                 .insert((calendar.clone(), window.days.clone()));
             self.shared.busy.fetch_add(1, Ordering::SeqCst);
-            let (store, fetches) = (self.store.clone(), self.fetches.clone());
-            let tz = window.tz.clone();
-            // Says how it went when dropped, so a fetch that's stopped or panics is answered too.
-            let mut answer = Answer {
+            answers.push(Answer {
                 requests: self.requests.clone(),
                 shared: self.shared.clone(),
                 calendar,
                 days: window.days.clone(),
                 started: Instant::now(),
                 came: Some(false),
-            };
-            let fetch = async move {
-                // Never closed, so its turn always comes.
-                let _turn = fetches.acquire().await;
-                // Days left since aren't asked for. Those on screen have the turn.
-                let left = answer
-                    .shared
-                    .window
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                    .is_some_and(|on_screen| on_screen.days != answer.days);
-                if left {
-                    answer.came = None;
-                    return;
-                }
-                answer.started = Instant::now();
-                match store
-                    .sync_events(&answer.calendar, answer.days.clone(), &tz)
-                    .await
-                {
-                    Ok(()) => answer.came = Some(true),
-                    Err(error) => log::warn!("fetching a calendar's events: {error}"),
-                }
-            };
-            self.restarts
-                .spawn_task(&tokio::runtime::Handle::current(), fetch);
+            });
         }
+        let (store, fetches, tz) = (self.store.clone(), self.fetches.clone(), window.tz);
+        // One task takes them in order, so the first ones' turns come first.
+        let fetch = futures::stream::iter(answers)
+            .map(move |mut answer| {
+                let (store, fetches, tz) = (store.clone(), fetches.clone(), tz.clone());
+                async move {
+                    // Never closed, so its turn always comes.
+                    let _turn = fetches.acquire().await;
+                    // Days left since aren't asked for. Those on screen have the turn.
+                    let left = answer
+                        .shared
+                        .window
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        .is_some_and(|on_screen| on_screen.days != answer.days);
+                    if left {
+                        answer.set(None);
+                        return;
+                    }
+                    answer.started = Instant::now();
+                    match store
+                        .sync_events(&answer.calendar, answer.days.clone(), &tz)
+                        .await
+                    {
+                        Ok(()) => answer.set(Some(true)),
+                        Err(error) => log::warn!("fetching a calendar's events: {error}"),
+                    }
+                }
+            })
+            .buffer_unordered(FETCHES)
+            .for_each(|()| std::future::ready(()));
+        self.restarts
+            .spawn_task(&tokio::runtime::Handle::current(), fetch);
     }
 
     /// The accounts' own (primary) calendars, as last listed.
@@ -1810,6 +1817,13 @@ struct Answer {
     days: Range<Date>,
     started: Instant,
     came: Option<bool>,
+}
+
+impl Answer {
+    /// Says whether the days came (`None`: they weren't asked for).
+    fn set(&mut self, came: Option<bool>) {
+        self.came = came;
+    }
 }
 
 impl Drop for Answer {
