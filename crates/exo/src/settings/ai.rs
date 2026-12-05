@@ -157,6 +157,7 @@ impl KeyForm {
     }
 
     /// Whether the form shows.
+    #[cfg(test)]
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -852,7 +853,9 @@ mod tests {
         let path_errors = BTreeMap::new();
         let mut done = None;
         let mut painted = Vec::new();
-        for event in events {
+        // The dialog's first frame only measures it, so two still frames come first.
+        let still = vec![egui::Event::PointerMoved(Pos2::ZERO); 2];
+        for event in still.into_iter().chain(events) {
             let input = egui::RawInput {
                 screen_rect: Some(area),
                 events: vec![event],
