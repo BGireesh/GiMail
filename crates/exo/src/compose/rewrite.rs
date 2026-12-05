@@ -1312,7 +1312,10 @@ mod tests {
         assert!(rewrite.answered(number, Ok(answer)));
         assert_eq!(rewrite.state_name(), "ready");
         let shown = rewrite.shown_text().expect("a rewrite");
-        assert!(!shown.contains("REQUEST") && !shown.contains("warmer"), "{shown}");
+        assert!(
+            !shown.contains("REQUEST") && !shown.contains("warmer"),
+            "{shown}"
+        );
         let markup = rewrite.accepted().expect("a rewrite to accept");
         assert!(!markup.contains("REQUEST") && !markup.contains("warmer"));
     }

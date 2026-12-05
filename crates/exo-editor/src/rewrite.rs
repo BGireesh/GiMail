@@ -2074,7 +2074,8 @@ mod tests {
 
     #[test]
     fn the_drafts_own_wrote_line_above_the_gap_before_a_quote_is_text_to_rewrite() {
-        let quote = r#"<blockquote type="cite"><div>Heads up, the invoice is late.</div></blockquote>"#;
+        let quote =
+            r#"<blockquote type="cite"><div>Heads up, the invoice is late.</div></blockquote>"#;
         // The draft's last line, an empty line, and the quote.
         let prepared = prepare(&loaded(&format!(
             "<div>Here is what I wrote:</div><div><br></div>{quote}"
@@ -2117,11 +2118,7 @@ mod tests {
             ),
             reply = REPLY
         ));
-        assert_only_the_reply_is_sent(
-            &markup,
-            1,
-            &["Forwarded message", "Tom Becker", "Heads up"],
-        );
+        assert_only_the_reply_is_sent(&markup, 1, &["Forwarded message", "Tom Becker", "Heads up"]);
     }
 
     #[test]
@@ -2243,7 +2240,11 @@ mod tests {
         // Bold that text was in keeps its colour.
         let prepared = prepare(r##"<div>Due <b style="color:#c00">friday</b>, not monday</div>"##);
         assert_eq!(
-            restore(r#"<p id="b-0">Due <b>Friday</b>, not Monday</p>"#, &prepared).as_deref(),
+            restore(
+                r#"<p id="b-0">Due <b>Friday</b>, not Monday</p>"#,
+                &prepared
+            )
+            .as_deref(),
             Some(r##"<div>Due <b style="color:#c00">Friday</b>, not Monday</div>"##)
         );
     }
