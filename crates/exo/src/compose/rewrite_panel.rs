@@ -185,6 +185,8 @@ fn show(
     );
     let running = rewrite.is_running();
     let note = rewrite.is_note();
+    // `Writing…` has just pushed the buttons down, under a pointer that was on a follow-up.
+    let settling = rewrite.is_settling(ctx.input(|input| input.time));
     let follow_ups = [
         ("improve", IMPROVE, Ask::Improve),
         ("shorten", SHORTEN, Ask::Shorten),
@@ -298,7 +300,9 @@ fn show(
         }
     }
 
-    // `Accept` is off while a request is in progress and while there's no rewrite.
+    // `Accept` is off while a request is in progress and while there's no rewrite. For a moment
+    // after a follow-up starts its request, `Discard` takes no click either: it's now where the
+    // follow-ups were, and a second click meant for one would stop the request.
     y += PART_GAP;
     let actions = if note {
         vec![("close", CLOSE, ActionKind::Plain, Step::Discard, true)]
@@ -323,7 +327,7 @@ fn show(
             .show(&ui, exo_ui::id(&ctx, ("rewrite-action", name)), rect)
             .clicked();
         if enabled {
-            if clicked {
+            if clicked && !settling {
                 step = Some(then);
             }
             rewrite.buttons.push((name, rect));
@@ -451,6 +455,12 @@ impl crate::Mail {
         self.rewrite_tell_keys();
         if let Some(step) = outcome.step {
             self.rewrite_run(step, now);
+            if matches!(step, Step::Ask(_)) {
+                let at = self.ctx.input(|input| input.time);
+                if let Some(rewrite) = self.rewrite.as_mut() {
+                    rewrite.followed(at);
+                }
+            }
         }
     }
 }

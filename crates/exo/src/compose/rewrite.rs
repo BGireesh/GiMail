@@ -253,6 +253,8 @@ pub(crate) struct Rewrite {
     empties_box: bool,
     /// When the panel opened, on the window's clock.
     opened: f64,
+    /// When a request was last started from the panel, on the window's clock.
+    followed: f64,
     /// The editor the panel draws the rewrite in, until what is shown changes.
     preview: Option<Editor>,
     /// How far the panel's rewrite is scrolled.
@@ -311,6 +313,7 @@ impl Rewrite {
             instruction: String::new(),
             empties_box: false,
             opened,
+            followed: f64::NEG_INFINITY,
             preview: None,
             scroll: 0.0,
             bar: exo_ui::Scrollbar::default(),
@@ -469,6 +472,21 @@ impl Rewrite {
     /// Whether a request is in progress.
     pub(crate) fn is_running(&self) -> bool {
         matches!(self.phase, Phase::Running)
+    }
+
+    /// A click or Enter in the panel started the request in progress, at `now` on the window's
+    /// clock.
+    pub(super) fn followed(&mut self, now: f64) {
+        if self.is_running() {
+            self.followed = now;
+        }
+    }
+
+    /// Whether the panel's buttons have just moved under the pointer: a request started from
+    /// the panel puts `Writing…` over them, and for a moment ([`SETTLE`]) a click there is the
+    /// second of two meant for where a follow-up was, so it isn't `Discard`'s.
+    pub(super) fn is_settling(&self, now: f64) -> bool {
+        self.is_running() && now - self.followed < SETTLE
     }
 
     /// Whether the panel only says why nothing can be rewritten.
@@ -1447,12 +1465,28 @@ mod tests {
         assert!(request.text.contains("Thanks for the help."));
         assert_eq!(rewrite.state_name(), "running");
         assert_eq!(
-            rewrite.instruction,
-            "make it warmer",
+            rewrite.instruction, "make it warmer",
             "in the box until the request has started"
         );
         rewrite.started(Choice::Tool(Tool::Codex));
         assert!(rewrite.instruction.is_empty(), "and out of it once it has");
+    }
+
+    #[test]
+    fn the_panel_s_buttons_take_no_click_for_a_moment_after_a_follow_up_starts() {
+        let mut rewrite = answered();
+        assert!(!rewrite.is_settling(10.0), "nothing was started");
+        rewrite.followed(10.0);
+        assert!(!rewrite.is_settling(10.0), "nor is anything in progress");
+        let (number, _) = rewrite.ask(Ask::Shorten).expect("the follow-up");
+        assert!(!rewrite.is_settling(10.0), "the panel didn't start it");
+        rewrite.followed(10.0);
+        assert!(rewrite.is_settling(10.0));
+        assert!(rewrite.is_settling(10.0 + SETTLE / 2.0));
+        assert!(!rewrite.is_settling(10.0 + SETTLE), "the moment is over");
+        rewrite.followed(20.0);
+        assert!(rewrite.answered(number, Ok(LINE.to_owned())));
+        assert!(!rewrite.is_settling(20.0), "the answer is here");
     }
 
     #[test]

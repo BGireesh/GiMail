@@ -680,6 +680,8 @@ fn a_follow_up_clicked_twice_runs_one_request_and_shows_its_answer() {
         app.mail().rewrite_button("shorten").is_none(),
         "no follow-up takes a click while one runs"
     );
+    // `Writing…` pushed `Discard` down to where the follow-ups were, under the second click,
+    // which it didn't take: the request is still in progress.
 
     tools.release();
     app.settle();
@@ -1061,9 +1063,9 @@ fn command_enter_in_the_box_sends_what_is_typed_and_accepts_when_it_is_empty() {
     assert_eq!(app.mail().rewrite_text().as_deref(), Some(WARMER_TEXT));
     assert_eq!(tools.started(), 2);
     assert!(
-        tools
-            .text()
-            .starts_with(&format!("{REQUEST_STARTS}\nmake it warmer\n{REQUEST_ENDS}\n")),
+        tools.text().starts_with(&format!(
+            "{REQUEST_STARTS}\nmake it warmer\n{REQUEST_ENDS}\n"
+        )),
         "{}",
         tools.text()
     );
