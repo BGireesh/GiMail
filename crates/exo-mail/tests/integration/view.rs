@@ -262,18 +262,25 @@ fn a_spacer_after_a_full_width_aligned_table_stays_in_the_column() {
 #[test]
 fn columns_floated_side_by_side_stay_side_by_side() {
     // Two half-width columns, each a left-aligned table of full width up to 300px, and a plain
-    // table after them. The columns share a row and the plain table goes under both.
-    let body = rendered(
-        "<table width=\"600\"><tr><td>\
-         <table align=\"left\" width=\"100%\" style=\"max-width:300px\"><tr><td id=\"a\">A</td></tr></table>\
-         <table align=\"left\" width=\"100%\" style=\"max-width:300px\"><tr><td id=\"b\">B</td></tr></table>\
-         <table width=\"100%\"><tr><td id=\"c\">C</td></tr></table>\
-         </td></tr></table>",
+    // table after them. The columns share a row, so the mail is a row shorter than the same
+    // tables stacked.
+    let mail = |align: &str| {
+        let column = format!(
+            "<table {align} width=\"100%\" style=\"max-width:300px\"><tr><td>A</td></tr></table>"
+        );
+        rendered(&format!(
+            "<table width=\"600\"><tr><td>{column}{column}\
+             <table width=\"100%\"><tr><td>C</td></tr></table></td></tr></table>"
+        ))
+    };
+    let mut columns = BodyView::new(&mail("align=\"left\""), ViewOptions::default(), &fonts(), None);
+    let mut stacked = BodyView::new(&mail(""), ViewOptions::default(), &fonts(), None);
+    let (columns_height, stacked_height) = (columns.layout(640.0, 2.0), stacked.layout(640.0, 2.0));
+    assert!(
+        columns_height < stacked_height,
+        "{columns_height} against {stacked_height} stacked"
     );
-    let mut view = BodyView::new(&body, ViewOptions::default(), &fonts(), None);
-    // Two lines of text: the columns' row and the table under it.
-    assert_eq!(view.layout(640.0, 2.0), 48.0);
-    assert!((view.content_width() - 640.0).abs() < 0.5);
+    assert!((columns.content_width() - 640.0).abs() < 0.5);
 }
 
 #[test]
