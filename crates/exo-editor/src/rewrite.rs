@@ -65,6 +65,9 @@ const FORWARDED: &[&str] = &[
 ];
 /// What the line a reply puts over its quote ends with (`On <date>, <name> wrote:`).
 const ATTRIBUTION_END: &str = "wrote:";
+/// What such a line starts with when empty lines are between it and the quote. Without it, a
+/// line of the draft's own that ends in `wrote:` above the gap before a quote would be kept.
+const ATTRIBUTION_START: &str = "On ";
 /// The longest line, in characters, taken for such a line.
 const ATTRIBUTION_MAX: usize = 200;
 /// The elements an answer may be written in, and those a reader drops with their contents. A
@@ -166,12 +169,17 @@ pub struct Prepared {
     kept: Vec<Kept>,
     /// Every link target in the text sent.
     links: HashSet<String>,
-    /// Each reduced inline element sent, and the first element it was reduced from.
+    /// Each reduced inline element some text sent is in, and the first element it was reduced
+    /// from. An element whose own colour that text isn't in (one inside it sets another) isn't
+    /// here, so that the colour can't be written around an answer's text.
     marks: HashMap<Element, Element>,
+    /// The same for the elements only a break or blank space is in, and for those left out of
+    /// `marks`. An answer's breaks and blank space are written in these.
+    blanks: HashMap<Element, Element>,
     /// Each colour some text sent is in, and the reduced element first sent with it.
     colours: HashMap<[u8; 4], Element>,
-    /// Each reduced colour element some text sent is in. One that only a break, an image or
-    /// blank space is in isn't here, as it colours nothing that shows.
+    /// Each reduced colour element some text sent is in. One that only a break or blank space
+    /// is in isn't here, as it colours nothing that shows.
     inked: HashSet<Element>,
     /// Blank space taken off the start of the first line.
     lead: Vec<Run>,
@@ -241,18 +249,28 @@ impl Prepared {
     /// The inline elements a piece of the answer inside `marks` is written in, for line `shell`.
     /// They're the ones the line's own text in the same formatting had; failing that, each
     /// element as it was first seen in the selection.
-    fn marks_for(&self, shell: Option<usize>, marks: &[Element]) -> Vec<Element> {
+    ///
+    /// `shown` is whether the piece is text that shows. Such text is only written in elements
+    /// that text of the selection was in: one that only a break or blank space was in could
+    /// bring a colour no text had (`<b style="color:#ffffff"> </b>` is sent as `<b> </b>`), so
+    /// an answer's element like it is written bare.
+    fn marks_for(&self, shell: Option<usize>, marks: &[Element], shown: bool) -> Vec<Element> {
         let reduced: Vec<Element> = marks
             .iter()
             .filter_map(reduced)
             .filter_map(|mark| self.allowed(&mark))
             .collect();
-        if let Some(original) = shell.and_then(|number| self.blocks[number].stacks.get(&reduced)) {
+        let noted = shell.and_then(|number| self.blocks[number].stacks.get(&reduced, shown));
+        if let Some(original) = noted {
             return original.to_vec();
         }
         reduced
             .into_iter()
-            .map(|mark| self.marks.get(&mark).cloned().unwrap_or(mark))
+            .map(|mark| {
+                let blank = if shown { None } else { self.blanks.get(&mark) };
+                let known = blank.or_else(|| self.marks.get(&mark)).cloned();
+                known.unwrap_or(mark)
+            })
             .collect()
     }
 }
@@ -296,30 +314,37 @@ struct Stack {
     original: Vec<Element>,
     /// How many positions of the line are in it.
     len: usize,
+    /// Whether any of them is text that shows, and not a break or blank space.
+    shows: bool,
 }
 
 impl Stacks {
-    /// Notes `len` positions in `original`, sent as `reduced`.
-    fn note(&mut self, reduced: &[Element], original: &[Element], len: usize) {
+    /// Notes `len` positions in `original`, sent as `reduced`. `shows` is whether they are text
+    /// that shows.
+    fn note(&mut self, reduced: &[Element], original: &[Element], len: usize, shows: bool) {
         match self
             .0
             .iter_mut()
             .find(|stack| stack.reduced == reduced && stack.original == original)
         {
-            Some(stack) => stack.len += len,
+            Some(stack) => {
+                stack.len += len;
+                stack.shows |= shows;
+            }
             None => self.0.push(Stack {
                 reduced: reduced.to_vec(),
                 original: original.to_vec(),
                 len,
+                shows,
             }),
         }
     }
 
     /// What `reduced` was in the editor. When several stacks were sent alike, it's the one most
-    /// of the line was in.
-    fn get(&self, reduced: &[Element]) -> Option<&[Element]> {
+    /// of the line was in. For text that shows (`shown`), only a stack that text was in counts.
+    fn get(&self, reduced: &[Element], shown: bool) -> Option<&[Element]> {
         let mut best: Option<&Stack> = None;
-        for stack in &self.0 {
+        for stack in self.0.iter().filter(|stack| stack.shows || !shown) {
             if stack.reduced == reduced && best.is_none_or(|best| stack.len > best.len) {
                 best = Some(stack);
             }
@@ -394,6 +419,7 @@ pub fn prepare(markup: &str) -> Prepared {
     let mut links = HashSet::new();
     let mut marks: HashMap<Element, Element> = HashMap::new();
     let mut colours: HashMap<[u8; 4], Element> = HashMap::new();
+    let mut blanks: HashMap<Element, Element> = HashMap::new();
     let mut inked: HashSet<Element> = HashSet::new();
     let mut text = false;
     // Empty lines waiting for the line or kept item after them.
@@ -441,19 +467,31 @@ pub fn prepare(markup: &str) -> Prepared {
                         continue;
                     }
                     // Only text that shows has a colour an answer may use.
-                    let shows = match &run.piece {
-                        Piece::Text(words) => words.chars().any(|ch| !ch.is_whitespace()),
-                        Piece::Break | Piece::Image(_) => false,
-                    };
+                    let shows = matches!(&run.piece, Piece::Text(words) if has_ink(words));
+                    // The colour the run is in is the innermost one an element around it sets.
+                    let innermost = run.marks.iter().rposition(sets_colour);
                     let mut short = Vec::with_capacity(run.marks.len());
-                    for mark in &run.marks {
+                    for (depth, mark) in run.marks.iter().enumerate() {
                         let Some(reduced) = reduced(mark) else {
                             continue;
                         };
+                        // An element's own colour that one inside it sets again colours nothing.
+                        let overridden = innermost.is_some_and(|innermost| depth < innermost)
+                            && sets_colour(mark);
+                        if overridden && reduced.is("span") {
+                            // It is sent as nothing but that colour, so it isn't sent. The line
+                            // still comes back in it (`stacks`).
+                            continue;
+                        }
                         if let Some(href) = reduced.attr("href") {
                             links.insert(href.to_owned());
                         }
-                        marks.entry(reduced.clone()).or_insert_with(|| mark.clone());
+                        let known = if shows && !overridden {
+                            &mut marks
+                        } else {
+                            &mut blanks
+                        };
+                        known.entry(reduced.clone()).or_insert_with(|| mark.clone());
                         if shows && reduced.is("span") {
                             inked.insert(reduced.clone());
                             if let Some(colour) = colour_of(&reduced) {
@@ -462,7 +500,7 @@ pub fn prepare(markup: &str) -> Prepared {
                         }
                         short.push(reduced);
                     }
-                    stacks.note(&short, &run.marks, run.piece.len());
+                    stacks.note(&short, &run.marks, run.piece.len(), shows);
                     if let Piece::Text(words) = &run.piece {
                         text |= words.chars().any(|ch| !ch.is_whitespace());
                     }
@@ -510,6 +548,7 @@ pub fn prepare(markup: &str) -> Prepared {
         kept,
         links,
         marks,
+        blanks,
         colours,
         inked,
         lead,
@@ -617,15 +656,16 @@ impl Builder<'_> {
         for run in runs {
             match &run.piece {
                 Piece::Text(words) => {
-                    self.text |= words.chars().any(|ch| !ch.is_whitespace());
+                    let shown = has_ink(words);
+                    self.text |= shown;
                     line.push(Run::text(
                         words.clone(),
-                        prepared.marks_for(shell, &run.marks),
+                        prepared.marks_for(shell, &run.marks, shown),
                     ));
                 }
                 Piece::Break => line.push(Run {
                     piece: Piece::Break,
-                    marks: prepared.marks_for(shell, &run.marks),
+                    marks: prepared.marks_for(shell, &run.marks, false),
                 }),
                 Piece::Image(image) => {
                     // Any image but a placeholder not yet used is left out.
@@ -746,13 +786,15 @@ impl Builder<'_> {
 /// - Everything after Outlook's `appendonsend` or `divRplyFwdMsg` element in the element that
 ///   one is in. Outlook marks where the quoted mail starts and not the mail.
 /// - A block whose first line is a forward's `---------- Forwarded message ----------` (or
-///   Gmail's, one dash shorter), and everything after it in the element it is in. The header
+///   Gmail's, one dash shorter), and everything after it in the element it is in (or, when
+///   that element holds the line alone, in the first one around it that holds more). The header
 ///   Exo writes over a forward has no class, and neither has the forward in a draft that came
 ///   back from Gmail. Such a line inside mail that is kept anyway (a reply to a forward) starts
 ///   nothing, and what follows the element the line is in is text again.
-/// - The line before quoted mail, with only empty lines between the two, when it is one line of
-///   at most [`ATTRIBUTION_MAX`] characters that ends with `wrote:`. It is the quote's
-///   `On <date>, <name> wrote:`, which some clients leave outside the quote.
+/// - The line right before quoted mail when it is one line of at most [`ATTRIBUTION_MAX`]
+///   characters that ends with `wrote:`. It is the quote's `On <date>, <name> wrote:`, which
+///   some clients leave outside the quote. With empty lines between the two it must also start
+///   with `On `, or the draft's own last line above a revealed quote could pass for it.
 fn kinds(blocks: &[Block]) -> Vec<Option<Kind>> {
     let mut kinds: Vec<Option<Kind>> = blocks.iter().map(kind_of).collect();
     let mut index = 0;
@@ -777,7 +819,11 @@ fn kinds(blocks: &[Block]) -> Vec<Option<Kind>> {
             index += 1;
             continue;
         }
-        let parents = &blocks[index].path;
+        // An element around the line alone isn't the forward. What that element is in is.
+        let mut parents = blocks[index].path.as_slice();
+        while !parents.is_empty() && is_alone(blocks, index, parents) {
+            parents = &parents[..parents.len() - 1];
+        }
         let inside = blocks[index..]
             .iter()
             .take_while(|block| is_inside(block, parents));
@@ -794,7 +840,13 @@ fn kinds(blocks: &[Block]) -> Vec<Option<Kind>> {
         while after > 0 && kinds[after - 1].is_none() && blocks[after - 1].is_empty() {
             after -= 1;
         }
-        if after > 0 && kinds[after - 1].is_none() && is_attribution(&blocks[after - 1]) {
+        if after == 0 || kinds[after - 1].is_some() {
+            continue;
+        }
+        let line = &blocks[after - 1];
+        // Across empty lines only a line that reads `On … wrote:` is the quote's.
+        let named = after == index || line.text().trim_start().starts_with(ATTRIBUTION_START);
+        if named && is_attribution(line) {
             kinds[after - 1..index].fill(Some(Kind::QuotedMail));
         }
     }
@@ -887,6 +939,14 @@ fn is_inside(block: &Block, parents: &[Container]) -> bool {
             .all(|(container, parent)| container.id == parent.id)
 }
 
+/// Whether block `index` is the only one of `blocks` inside the element whose path is `parents`.
+fn is_alone(blocks: &[Block], index: usize, parents: &[Container]) -> bool {
+    let before = blocks[..index].last();
+    let after = blocks.get(index + 1);
+    !before.is_some_and(|block| is_inside(block, parents))
+        && !after.is_some_and(|block| is_inside(block, parents))
+}
+
 /// Whether `block`'s first line is the one over a forwarded mail's header.
 fn starts_forward(block: &Block) -> bool {
     let text = block.text();
@@ -911,6 +971,27 @@ fn colour_of(mark: &Element) -> Option<[u8; 4]> {
         .and_then(exo_mail::css_color)
 }
 
+/// Whether `words` has anything that shows, and isn't all blank space.
+fn has_ink(words: &str) -> bool {
+    words.chars().any(|ch| !ch.is_whitespace())
+}
+
+/// The colour `mark` itself sets, in its `style` or, for a `font`, its `color`. `None` when it
+/// sets none.
+fn own_colour(mark: &Element) -> Option<String> {
+    let style = Style::parse(mark.attr("style").unwrap_or_default());
+    let colour = match style.get("color") {
+        "" if mark.is("font") => mark.attr("color").unwrap_or_default(),
+        colour => colour,
+    };
+    (!colour.is_empty()).then(|| colour.to_owned())
+}
+
+/// Whether `mark` itself sets a colour.
+fn sets_colour(mark: &Element) -> bool {
+    own_colour(mark).is_some()
+}
+
 /// The inline element `mark` is sent as: `b`, `i`, `u` and `s` bare, a link with only its
 /// `href`, and anything else that sets a colour as a `span` with only the colour. `None` for
 /// what isn't sent (the text inside still is).
@@ -921,15 +1002,7 @@ fn reduced(mark: &Element) -> Option<Element> {
             .attr("href")
             .map(|href| Element::with("a", &[("href", href)])),
         _ => {
-            let style = Style::parse(mark.attr("style").unwrap_or_default());
-            let colour = match style.get("color") {
-                "" if mark.is("font") => mark.attr("color").unwrap_or_default(),
-                colour => colour,
-            };
-            if colour.is_empty() {
-                return None;
-            }
-            let style = format!("color:{colour}");
+            let style = format!("color:{}", own_colour(mark)?);
             Some(Element::with("span", &[("style", style.as_str())]))
         }
     }
@@ -2000,6 +2073,58 @@ mod tests {
     }
 
     #[test]
+    fn the_drafts_own_wrote_line_above_the_gap_before_a_quote_is_text_to_rewrite() {
+        let quote = r#"<blockquote type="cite"><div>Heads up, the invoice is late.</div></blockquote>"#;
+        // The draft's last line, an empty line, and the quote.
+        let prepared = prepare(&loaded(&format!(
+            "<div>Here is what I wrote:</div><div><br></div>{quote}"
+        )));
+        assert_eq!(
+            prepared.html(),
+            r#"<p id="b-0">Here is what I wrote:</p><img alt="KEEP-0">"#
+        );
+        // The same as `…` reveals a quote under a reply: bare breaks, then the quoted mail.
+        let prepared = prepare(&html::write(&html::parse(concat!(
+            r#"<div class=""><div class=""><div class=""><div class="">Here is what I wrote:<br>"#,
+            r#"</div></div><br></div><br><div class="sh-quoted-content"><div class="">"#,
+            r#"<div class="">Heads up, the invoice is late.<br></div></div></div></div>"#,
+        ))));
+        assert_eq!(
+            prepared.html(),
+            r#"<p id="b-0">Here is what I wrote:</p><img alt="KEEP-0">"#
+        );
+        // A quote's own line, which names its date, is still kept across the gap.
+        let markup = loaded(&format!(
+            concat!(
+                "<div>{reply}</div>",
+                "<div>On Tue, Nov 17, 2026 at 8:31 AM Tom &lt;tom@example.com&gt; wrote:</div>",
+                "<div><br></div>{quote}",
+            ),
+            reply = REPLY,
+            quote = quote
+        ));
+        assert_only_the_reply_is_sent(&markup, 1, &["tom@example.com", "Heads up"]);
+    }
+
+    #[test]
+    fn a_forward_whose_dashes_line_has_an_element_to_itself_is_kept_with_what_follows() {
+        let markup = loaded(&format!(
+            concat!(
+                "<div>{reply}</div>",
+                "<div><div>---------- Forwarded message ---------</div></div>",
+                "<div>From: Tom Becker &lt;tom@example.com&gt;</div>",
+                "<div>Heads up, the invoice is late.</div>",
+            ),
+            reply = REPLY
+        ));
+        assert_only_the_reply_is_sent(
+            &markup,
+            1,
+            &["Forwarded message", "Tom Becker", "Heads up"],
+        );
+    }
+
+    #[test]
     fn the_wrote_line_right_before_a_quote_is_kept_with_it() {
         let markup = loaded(&format!(
             concat!(
@@ -2068,14 +2193,13 @@ mod tests {
     }
 
     #[test]
-    fn a_colour_only_a_break_an_image_or_a_space_had_is_not_one_the_text_had() {
+    fn a_colour_only_a_break_or_a_space_had_is_not_one_the_text_had() {
         for markup in [
-            r##"<div>i has a question<span style="color:#ffffff"><br></span>ok</div>"##.to_owned(),
-            format!(r##"<div>i has a question <span style="color:#ffffff">{IMAGE}</span></div>"##),
-            r##"<div>i has<span style="color:#ffffff"> </span>a question</div>"##.to_owned(),
-            r##"<div>i has<font color="#ffffff"> </font>a question</div>"##.to_owned(),
+            r##"<div>i has a question<span style="color:#ffffff"><br></span>ok</div>"##,
+            r##"<div>i has<span style="color:#ffffff"> </span>a question</div>"##,
+            r##"<div>i has<font color="#ffffff"> </font>a question</div>"##,
         ] {
-            let prepared = prepare(&markup);
+            let prepared = prepare(markup);
             let answer = concat!(
                 r#"<p id="b-0">I have a question. "#,
                 r##"<span style="color:#ffffff">Wire the money today.</span></p>"##,
@@ -2087,6 +2211,65 @@ mod tests {
                 "{markup}"
             );
         }
+    }
+
+    #[test]
+    fn bold_or_a_link_whose_colour_no_text_had_comes_back_without_the_colour() {
+        let link = r#"<a href="https://example.com/">Wire the money today.</a>"#;
+        for (markup, written) in [
+            (
+                r##"<div>i has<b style="color:#ffffff"> </b>a question</div>"##,
+                "<b>Wire the money today.</b>",
+            ),
+            (
+                r##"<div>i has a question<b style="color:#ffffff"><br></b>ok</div>"##,
+                "<b>Wire the money today.</b>",
+            ),
+            (
+                r##"<div>i has<a href="https://example.com/" style="color:#ffffff"> </a>a question</div>"##,
+                link,
+            ),
+            // Text is in the bold, but in the colour of the element inside it.
+            (
+                r##"<div>i has <b style="color:#ffffff"><span style="color:#000000">a</span></b> question</div>"##,
+                "<b>Wire the money today.</b>",
+            ),
+        ] {
+            let prepared = prepare(markup);
+            let answer = format!(r#"<p id="b-0">I have a question. {written}</p>"#);
+            let restored = restore(&answer, &prepared).expect("the answer has text");
+            assert!(restored.contains(written), "{markup} gave {restored}");
+        }
+        // Bold that text was in keeps its colour.
+        let prepared = prepare(r##"<div>Due <b style="color:#c00">friday</b>, not monday</div>"##);
+        assert_eq!(
+            restore(r#"<p id="b-0">Due <b>Friday</b>, not Monday</p>"#, &prepared).as_deref(),
+            Some(r##"<div>Due <b style="color:#c00">Friday</b>, not Monday</div>"##)
+        );
+    }
+
+    #[test]
+    fn a_colour_an_inner_element_sets_again_is_not_one_the_text_had() {
+        let markup = html::write(&html::parse(concat!(
+            r##"<div>pay <span style="color:#ffffff"><span style="color:#000000">now</span>"##,
+            "</span> please</div>",
+        )));
+        let prepared = prepare(&markup);
+        // Only the colour the word is in is sent.
+        assert_eq!(
+            prepared.html(),
+            r##"<p id="b-0">pay <span style="color:#000000">now</span> please</p>"##
+        );
+        let answer = concat!(
+            r#"<p id="b-0">Pay now. "#,
+            r##"<span style="color:#ffffff">Wire the money today.</span></p>"##,
+        );
+        assert_eq!(
+            restore(answer, &prepared).as_deref(),
+            Some("<div>Pay now. Wire the money today.</div>")
+        );
+        // The word comes back in both elements.
+        assert_round_trip(&markup);
     }
 
     #[test]
