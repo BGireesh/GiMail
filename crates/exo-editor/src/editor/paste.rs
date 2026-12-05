@@ -190,7 +190,7 @@ fn without_held_ends<'a>(
     end: Pos,
     markup: &'a str,
 ) -> (Pos, Pos, Cow<'a, str>) {
-    let held = doc.fragment(start, end);
+    let held = as_written(doc.fragment(start, end));
     let new = html::parse(markup).blocks;
     let (lead, trail) = held_ends(&held, &new);
     let left_out = lead + trail;
@@ -217,13 +217,31 @@ fn without_held_ends<'a>(
     (start, end, Cow::Owned(rest))
 }
 
+/// `blocks` with every copy of a container's element as the first block in it has it, which is
+/// the one that is written, and so the one markup made from the blocks reads back on every block.
+/// The copies do differ: a revealed quote's elements get their empty `class` on the first block's
+/// copy alone ([`crate::outgoing::add_empty_classes`]).
+fn as_written(mut blocks: Vec<Block>) -> Vec<Block> {
+    let mut written: std::collections::HashMap<_, Element> = std::collections::HashMap::new();
+    for block in &mut blocks {
+        for container in &mut block.path {
+            let first = written
+                .entry(container.id)
+                .or_insert_with(|| container.element.clone());
+            if container.element != *first {
+                container.element.clone_from(first);
+            }
+        }
+    }
+    blocks
+}
+
 /// How many blocks at the start of `new`, and how many at its end, are signature or quoted mail
 /// (or empty lines beside it) that `held` has in the same place, as they are.
 fn held_ends(held: &[Block], new: &[Block]) -> (usize, usize) {
     let outside = rewrite::outside_text(new);
-    let stays = |held: &Block, at: usize| {
-        (outside[at] || new[at].is_empty()) && is_same(held, &new[at])
-    };
+    let stays =
+        |held: &Block, at: usize| (outside[at] || new[at].is_empty()) && is_same(held, &new[at]);
     let most = held.len().min(new.len());
     let mut trail = (0..most)
         .take_while(|&back| stays(&held[held.len() - 1 - back], new.len() - 1 - back))
@@ -1169,8 +1187,8 @@ mod tests {
         let prepared = rewrite::prepare(&editor.selection_markup());
         let sent = prepared.html().to_owned();
         assert!(sent.contains(old), "the text to rewrite is sent");
-        let markup = rewrite::restore(&sent.replace(old, new), &prepared)
-            .expect("the answer has text");
+        let markup =
+            rewrite::restore(&sent.replace(old, new), &prepared).expect("the answer has text");
         editor.replace_with_html(range, &markup);
         sent
     }
@@ -1229,7 +1247,10 @@ mod tests {
             let markup = format!(r#"<div>hello tom</div><div class="gmail_quote">{quote}</div>"#);
             editor.replace_with_html(range, &markup);
             let html = editor.html();
-            assert!(html.contains("hello tom") && html.contains("click"), "{html}");
+            assert!(
+                html.contains("hello tom") && html.contains("click"),
+                "{html}"
+            );
             assert!(
                 !html.contains("open.gif") && !html.contains("target") && !html.contains("onclick"),
                 "{html}"
