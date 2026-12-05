@@ -350,6 +350,7 @@ impl CalendarSync {
         let handle = store.clone();
         recovery::spawn(restarts, {
             let (requests, shared) = (requests.clone(), shared.clone());
+            let restarts = restarts.clone();
             move || {
                 if std::mem::replace(&mut resumed, true) {
                     shared.busy.fetch_add(1, Ordering::SeqCst);
@@ -366,6 +367,8 @@ impl CalendarSync {
                     fetched: Vec::new(),
                     in_flight: HashSet::new(),
                     fetches: Arc::new(Semaphore::new(FETCHES)),
+                    restarts: restarts.clone(),
+                    read_due: false,
                     quiet: HashSet::new(),
                     read_at: None,
                     loading: false,
@@ -650,6 +653,10 @@ struct Task {
     in_flight: HashSet<(String, Range<Date>)>,
     /// Lets [`FETCHES`] fetches run at a time.
     fetches: Arc<Semaphore>,
+    /// Stops the fetches with the account's loops, before its store goes.
+    restarts: Arc<Restarts>,
+    /// A shown calendar came since the events on screen were last read.
+    read_due: bool,
     /// The synced calendars with nothing on the window's days, as last looked ([`QUIET`]).
     quiet: HashSet<String>,
     /// When the events on screen were last read because a calendar came.
@@ -1094,11 +1101,14 @@ impl Task {
         match request {
             Request::Show(window) => {
                 self.window = Some(window);
-                // What the store has shows at once, and what's fetched as it comes.
-                self.read().await;
                 let before = self.in_flight.len();
                 self.start_fetch(false);
-                self.loading = self.in_flight.len() > before;
+                // Loading while the days are fetched for the first time: started now, or still
+                // under way from when they were last on screen.
+                self.loading = self.in_flight.len() > before || (self.loading && self.fetching());
+                // What the store has shows at once, and what's fetched as it comes.
+                self.note_quiet().await;
+                self.read().await;
                 self.set_loading(self.loading);
             }
             Request::Queue {
@@ -1612,46 +1622,43 @@ impl Task {
             self.in_flight
                 .insert((calendar.clone(), window.days.clone()));
             self.shared.busy.fetch_add(1, Ordering::SeqCst);
-            let (store, requests, shared, fetches) = (
-                self.store.clone(),
-                self.requests.clone(),
-                self.shared.clone(),
-                self.fetches.clone(),
-            );
-            let (days, tz) = (window.days.clone(), window.tz.clone());
-            tokio::spawn(async move {
+            let (store, fetches) = (self.store.clone(), self.fetches.clone());
+            let tz = window.tz.clone();
+            // Says how it went when dropped, so a fetch that's stopped or panics is answered too.
+            let mut answer = Answer {
+                requests: self.requests.clone(),
+                shared: self.shared.clone(),
+                calendar,
+                days: window.days.clone(),
+                started: Instant::now(),
+                came: Some(false),
+            };
+            let fetch = async move {
                 // Never closed, so its turn always comes.
-                let turn = fetches.acquire().await;
+                let _turn = fetches.acquire().await;
                 // Days left since aren't asked for. Those on screen have the turn.
-                let left = shared
+                let left = answer
+                    .shared
                     .window
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
-                    .is_some_and(|on_screen| on_screen.days != days);
-                let started = Instant::now();
-                let came = if left {
-                    None
-                } else {
-                    match store.sync_events(&calendar, days.clone(), &tz).await {
-                        Ok(()) => Some(true),
-                        Err(error) => {
-                            log::warn!("fetching a calendar's events: {error}");
-                            Some(false)
-                        }
-                    }
-                };
-                drop(turn);
-                let answer = Request::Fetched {
-                    calendar,
-                    days,
-                    started,
-                    came,
-                };
-                if requests.send(answer).is_err() {
-                    shared.busy.fetch_sub(1, Ordering::SeqCst);
+                    .is_some_and(|on_screen| on_screen.days != answer.days);
+                if left {
+                    answer.came = None;
+                    return;
                 }
-            });
+                answer.started = Instant::now();
+                match store
+                    .sync_events(&answer.calendar, answer.days.clone(), &tz)
+                    .await
+                {
+                    Ok(()) => answer.came = Some(true),
+                    Err(error) => log::warn!("fetching a calendar's events: {error}"),
+                }
+            };
+            self.restarts
+                .spawn_task(&tokio::runtime::Handle::current(), fetch);
         }
     }
 
@@ -1676,8 +1683,9 @@ impl Task {
     }
 
     /// Takes a fetch's answer ([`Task::start_fetch`]). When it's for the days on screen, the
-    /// events are read again: after a shown calendar came, [`READ_EVERY`] at most, and after the
-    /// last one, which also ends the window's loading and notes which calendars are quiet.
+    /// events are read again: once a shown calendar came, [`READ_EVERY`] at most (a later answer
+    /// reads what an earlier one left), and after the last one, which also ends the window's
+    /// loading and notes which calendars are quiet.
     async fn take_fetched(
         &mut self,
         calendar: String,
@@ -1690,36 +1698,40 @@ impl Task {
             .window
             .as_ref()
             .is_some_and(|window| window.days == days);
+        let shown = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.shown.contains(&calendar));
         if came == Some(true) {
-            self.note_fetched(&calendar, &days);
-            // A change sent since it was asked for may be missing from it.
+            // A change sent since it was asked for may be missing from it, and what it wrote
+            // may cover days on screen. So it doesn't count, and the calendar is fetched again.
             let missed = self
                 .sent_at
                 .get(&calendar)
                 .is_some_and(|sent| started < *sent);
-            if missed && on_screen {
+            if missed {
+                self.fetched.retain(|(id, ..)| id != &calendar);
                 self.fetch_now(std::slice::from_ref(&calendar)).await;
+                self.read().await;
+            } else {
+                self.note_fetched(&calendar, &days);
+                self.read_due |= on_screen && shown;
             }
         }
         if !on_screen {
             return;
         }
         if !self.fetching() {
-            self.note_quiet().await;
-            self.read().await;
-            self.read_at = None;
             self.loading = false;
-            self.set_loading(false);
+            self.note_quiet().await;
+        } else if !self.read_due || self.read_at.is_some_and(|at| at.elapsed() < READ_EVERY) {
+            // Nothing new to show, or it was read a moment ago: a later answer reads it.
             return;
         }
-        let shown = self
-            .window
-            .as_ref()
-            .is_some_and(|window| window.shown.contains(&calendar));
-        if came == Some(true) && shown && self.read_at.is_none_or(|at| at.elapsed() >= READ_EVERY) {
-            self.read().await;
-            self.read_at = Some(Instant::now());
-        }
+        self.read().await;
+        self.read_due = false;
+        self.read_at = self.fetching().then(Instant::now);
+        self.set_loading(self.loading);
     }
 
     /// Records that `calendar`'s `days` were fetched just now.
@@ -1780,10 +1792,36 @@ impl Task {
                 let mut data = Data::clone(&self.shared.data.borrow());
                 data.window = Some(window.clone());
                 data.events = events;
+                data.loading = self.loading;
                 self.shared.data.send_replace(Arc::new(data));
                 self.repaint.request();
             }
             Err(error) => log::error!("reading events: {error}"),
+        }
+    }
+}
+
+/// A fetch's answer to the task, sent when it's dropped: at the fetch's end, or when the fetch is
+/// stopped or panics, so the task never waits for one that's gone.
+struct Answer {
+    requests: mpsc::UnboundedSender<Request>,
+    shared: Arc<Shared>,
+    calendar: String,
+    days: Range<Date>,
+    started: Instant,
+    came: Option<bool>,
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        let answer = Request::Fetched {
+            calendar: std::mem::take(&mut self.calendar),
+            days: self.days.clone(),
+            started: self.started,
+            came: self.came,
+        };
+        if self.requests.send(answer).is_err() {
+            self.shared.busy.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -2179,7 +2217,7 @@ mod tests {
             day(Date::constant(2026, 11, 17)),
             day(Date::constant(2026, 11, 18)),
         );
-        let came = soon(calendar, Duration::from_secs(3), |data| {
+        let came = soon(calendar, Duration::from_secs(2), |data| {
             data.guests.get(LENA).is_some_and(|guest| !guest.loading)
         });
         let loading = calendar.data().loading;
@@ -2221,6 +2259,32 @@ mod tests {
         assert!(
             shown,
             "this week's stored events show without waiting for spring"
+        );
+    }
+
+    #[test]
+    fn shown_calendars_show_as_they_come_not_after_the_last_one() {
+        const TEAM: &str = "c_8f3b2a1d9e7c4b6a5f01@group.calendar.google.com";
+        let (_runtime, _server, dir, account) = busy_account("calendar-busy-shown");
+        let calendar = account.calendar();
+        assert!(idle(calendar), "the calendars are listed");
+        let mut window = busy_window(Date::constant(2026, 11, 16)..Date::constant(2026, 11, 23));
+        window.shown.push(TEAM.into());
+        window.synced.push(TEAM.into());
+        calendar.show(window);
+        // Mine and the team's are fetched first and come together, long before the last one.
+        let has = |data: &Data, id: &str| data.events.iter().any(|stored| stored.calendar_id == id);
+        let both = soon(calendar, Duration::from_millis(1500), |data| {
+            has(data, ME) && has(data, TEAM)
+        });
+        let loading = calendar.data().loading;
+        assert!(idle(calendar));
+        drop(account);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(both, "my events and the team's show");
+        assert!(
+            loading,
+            "while the other calendars were still being fetched"
         );
     }
 
