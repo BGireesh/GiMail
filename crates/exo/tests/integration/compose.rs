@@ -666,6 +666,81 @@ fn a_reply_taller_than_the_window_scrolls_its_body_and_keeps_its_top_in_view() {
 }
 
 #[test]
+fn the_wheel_scrolls_a_long_thread_while_the_reply_under_it_has_the_keyboard() {
+    let mut app = start("compose-reply-wheel");
+    let paragraphs: String = (1..=80)
+        .map(|line| format!("<p>Line {line} of the chain.</p>"))
+        .collect();
+    let deliver = app.mock_url().join("__mock/deliver").expect("a URL");
+    let message = serde_json::json!({
+        "from": "Ann Lee <ann@example.com>",
+        "subject": "Long chain",
+        "html": format!("<div>{paragraphs}</div>"),
+    });
+    app.block_on(async {
+        reqwest::Client::new()
+            .post(deliver)
+            .json(&message)
+            .send()
+            .await?
+            .error_for_status()
+    })
+    .expect("delivered");
+    app.sync();
+    while app.cursor() != "Long chain" {
+        let before = app.cursor();
+        app.key(Key::K);
+        assert_ne!(app.cursor(), before, "the new conversation is at the top");
+    }
+    app.key(Key::Enter);
+    app.wait(0.5);
+    app.key(Key::R);
+    app.type_text("Thanks");
+    // Opening the reply scrolls the thread down to it, under the long message.
+    app.wait(1.0);
+    let scroll = |app: &Fixture| app.mail().thread().expect("open").scroll();
+    let at_reply = scroll(&app);
+    assert!(at_reply > 1000.0, "down at the reply: {at_reply}");
+
+    // The wheel over the message scrolls the thread up to reread it, and the thread stays there
+    // though the reply still has the keyboard.
+    let messages = app.mail().thread().expect("open").messages_rect();
+    app.hover(egui::pos2(messages.center().x, messages.top() + 40.0));
+    app.harness
+        .input_mut()
+        .events
+        .push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 800.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+    app.wait(0.5);
+    let read = scroll(&app);
+    assert!(
+        read < at_reply - 500.0,
+        "the thread scrolled up from {at_reply} and stayed: {read}"
+    );
+    assert!(
+        app.mail().compose_focus().is_some(),
+        "the reply kept the keyboard"
+    );
+    // The reply went out of view, so the hint offers to pop it out.
+    assert!(
+        app.mail()
+            .hint_text()
+            .is_some_and(|hint| hint.contains("to pop out your draft!")),
+        "the hint: {:?}",
+        app.mail().hint_text()
+    );
+
+    // Typing brings the reply back.
+    app.type_text("!");
+    app.wait(0.5);
+    assert_eq!(scroll(&app), at_reply, "back at the reply");
+}
+
+#[test]
 fn a_header_past_300px_scrolls_its_recipients_and_leaves_room_for_the_body() {
     let mut app = start("compose-many-recipients");
     app.press(Key::C, Modifiers::SHIFT);
