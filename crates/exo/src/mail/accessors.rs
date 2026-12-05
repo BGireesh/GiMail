@@ -168,8 +168,9 @@ impl Mail {
     /// keystrokes of its open drafts are saved and go to Gmail now, not at their pace, and it asks
     /// for no more frames.
     pub(crate) fn leave_screen(&mut self) {
-        // A rewrite isn't kept off screen: its request is stopped and its panel closes.
-        self.rewrite_close(false);
+        // A rewrite isn't kept off screen: its request is stopped, its panel closes, and its
+        // text is selected in the draft again.
+        self.rewrite_close(true);
         self.save_drafts();
         self.notes_keep();
         self.account.write_drafts_now();

@@ -368,7 +368,9 @@ fn show(
         y += under.follow_height();
 
         // The box, over a rule that takes the active color while the box has the keyboard. Enter
-        // sends what is typed. Nothing gives the box the keyboard but a click in it.
+        // sends what is typed, and so does ⌘Enter, which is a command of the panel's
+        // (`rewrite::register`). What is typed stays in the box until its request has started.
+        // Nothing gives the box the keyboard but a click in it.
         y += PART_GAP;
         let line = Rect::from_min_size(pos2(left, y), vec2(width, LINE.line_height));
         if rewrite.instruction.is_empty() {
@@ -445,6 +447,8 @@ impl crate::Mail {
         let outcome = show(ui, pane, rem, now, &mut rewrite, default);
         self.rewrite = Some(rewrite);
         self.compose.rewrite_typing = outcome.typing;
+        // What was typed in the box this frame changes what ⌘Enter does.
+        self.rewrite_tell_keys();
         if let Some(step) = outcome.step {
             self.rewrite_run(step, now);
         }

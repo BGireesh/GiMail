@@ -447,8 +447,9 @@ pub(crate) struct Compose {
     pub(crate) palette_open: bool,
     /// Share Availability's `You can now hit ⌘ shift A…` may show on a reply this frame.
     availability_tip: bool,
-    /// The Improve writing panel is open, so ⌘Enter and Escape are its keys ([`rewrite`]).
-    rewrite_open: bool,
+    /// What the Improve writing panel's keys go by while it's open. ⌘Enter and Escape are its
+    /// keys where [`Compose::rewrite_keys_here`] says ([`rewrite`]).
+    rewrite_keys: Option<rewrite::PanelKeys>,
     /// The panel's box has the keyboard, so no draft takes it back and a draft's keys are off.
     rewrite_typing: bool,
     next_tag: u64,

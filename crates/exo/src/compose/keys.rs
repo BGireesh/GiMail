@@ -122,12 +122,19 @@ impl Compose {
                 );
             }
         }
-        // After the form's, so that ⌘Enter and Escape are the panel's while it's open.
+        // After the form's, so that ⌘Enter and Escape are the panel's while it's open, where
+        // the keyboard is in the rewrite's draft body, in the panel's box, or nowhere.
         if self.can_start_rewrite() {
             rewrite::register_start(commands);
         }
-        if self.rewrite_open {
-            rewrite::register(commands, self.rewrite_typing, self.backtick_escape);
+        if let Some((keys, here)) = self.rewrite_keys_here() {
+            rewrite::register(
+                commands,
+                keys,
+                here,
+                self.rewrite_typing,
+                self.backtick_escape,
+            );
         }
     }
 }
