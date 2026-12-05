@@ -77,7 +77,7 @@ pub(crate) enum Failure {
     Screen,
     /// macOS doesn't let Exo use the microphone.
     Microphone,
-    /// The display to record isn't there.
+    /// There's no display to record.
     NoDisplay,
     /// The recordings folder isn't there and can't be made.
     Folder(PathBuf),
@@ -91,7 +91,7 @@ impl Failure {
         match self {
             Self::Screen => "Exo isn't allowed to record the screen".to_owned(),
             Self::Microphone => "Exo isn't allowed to use the microphone".to_owned(),
-            Self::NoDisplay => "The display to record isn't connected".to_owned(),
+            Self::NoDisplay => "There's no display to record".to_owned(),
             Self::Folder(folder) => format!("Can't save to {}", folder.display()),
             Self::Other(message) => message.clone(),
         }
@@ -118,7 +118,8 @@ pub(crate) trait Engine {
     fn displays(&self) -> Vec<Display>;
     /// Starts recording. [`EngineEvent::Started`] or [`EngineEvent::Failed`] follows.
     fn start(&mut self, start: Start);
-    /// Stops recording. [`EngineEvent::Ended`] follows.
+    /// Stops recording, or gives up a start not yet answered. [`EngineEvent::Ended`] follows, or
+    /// [`EngineEvent::Failed`] for a start that hadn't been answered.
     fn stop(&mut self);
     /// What has happened since the last call, on the main thread.
     fn poll(&mut self) -> Vec<EngineEvent>;
@@ -150,6 +151,27 @@ pub(crate) struct Source {
     pub account: String,
     /// The events on the account's own calendars around a moment.
     pub events: Events,
+}
+
+/// The event a recording started at `at` belongs to: the one [`pick::pick`] takes of all the
+/// `sources`' events, as the list of recordings names it. `None` when no meeting is under way.
+pub(crate) fn event_at(sources: &[Source], at: Timestamp) -> Option<library::Linked> {
+    let mut candidates: Vec<pick::Candidate> = sources
+        .iter()
+        .flat_map(|source| {
+            // An event is its source's account's, whatever the source says of it.
+            (source.events)(at).into_iter().map(|mut candidate| {
+                candidate.account.clone_from(&source.account);
+                candidate
+            })
+        })
+        .collect();
+    let picked = candidates.swap_remove(pick::pick(&candidates, at)?);
+    Some(library::Linked {
+        account: picked.account,
+        key: picked.key,
+        title: picked.title,
+    })
 }
 
 /// Why the last recording didn't start or ended by itself, as the menu tells it. It's
@@ -200,17 +222,29 @@ pub(crate) struct View {
 /// What an event with no title is called in the menu, as the calendar calls it.
 const NO_TITLE: &str = "(No title)";
 
+/// How long the engine has to answer a start before the recorder gives up on it.
+const START_LIMIT: Duration = Duration::from_secs(60);
+
+/// What the menu says of a start the engine never answered.
+const NEVER_STARTED: &str = "Recording didn't start";
+
 /// Where the recorder is.
 #[derive(Debug)]
 enum State {
     /// Nothing is recorded.
     Idle,
-    /// The engine was asked to record this and hasn't answered.
+    /// The engine was asked to record this and hasn't answered. It was asked at the entry's
+    /// `started`.
     Starting(library::Entry),
     /// This is being recorded.
-    Recording(library::Entry),
-    /// The engine was asked to stop and hasn't said the movie is closed.
-    Stopping,
+    Recording {
+        /// The recording, as it's listed.
+        entry: library::Entry,
+        /// When the engine said it was under way, which the time shown counts from.
+        began: Timestamp,
+    },
+    /// The engine was asked to stop and hasn't said the movie at this path is closed.
+    Stopping(PathBuf),
 }
 
 /// The app's recorder: it starts and stops the engine, names each recording after the meeting
@@ -230,6 +264,9 @@ pub(crate) struct Recorder<E: Engine> {
     state: State,
     /// Why the last recording didn't start or ended by itself, until the next one starts.
     problem: Option<Problem>,
+    /// Whether the engine has yet to say that a start the recorder gave up on is over. Until it
+    /// does, what it reports is about that start and not about one asked for since.
+    abandoned: bool,
 }
 
 impl<E: Engine> Recorder<E> {
@@ -249,6 +286,7 @@ impl<E: Engine> Recorder<E> {
             sources: Vec::new(),
             state: State::Idle,
             problem: None,
+            abandoned: false,
         }
     }
 
@@ -259,15 +297,16 @@ impl<E: Engine> Recorder<E> {
 
     /// The menu's `Start Recording` / `Stop Recording`, and the hot key. Idle, it starts a
     /// recording named after the meeting under way. Recording, it stops it. While one is
-    /// starting or being closed, it's ignored.
+    /// starting or being closed, it's ignored (a start that's never answered is given up on by
+    /// [`Recorder::tick`]).
     pub(crate) fn toggle(&mut self) {
-        match self.state {
+        match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => self.start(),
-            State::Recording(_) => {
+            State::Recording { entry, .. } => {
                 self.engine.stop();
-                self.state = State::Stopping;
+                self.state = State::Stopping(entry.path);
             }
-            State::Starting(_) | State::Stopping => {}
+            state @ (State::Starting(_) | State::Stopping(_)) => self.state = state,
         }
     }
 
@@ -276,25 +315,7 @@ impl<E: Engine> Recorder<E> {
     fn start(&mut self) {
         let now = self.clock.now();
         let started = now.timestamp();
-        let mut candidates: Vec<pick::Candidate> = self
-            .sources
-            .iter()
-            .flat_map(|source| {
-                // An event is its source's account's, whatever the source says of it.
-                (source.events)(started).into_iter().map(|mut candidate| {
-                    candidate.account.clone_from(&source.account);
-                    candidate
-                })
-            })
-            .collect();
-        let event = pick::pick(&candidates, started).map(|index| {
-            let picked = candidates.swap_remove(index);
-            library::Linked {
-                account: picked.account,
-                key: picked.key,
-                title: picked.title,
-            }
-        });
+        let event = event_at(&self.sources, started);
         let name = naming::file_name(&now, event.as_ref().map(|event| event.title.as_str()));
         let path = naming::available(&self.settings.folder(), &name, |path| path.exists());
         self.problem = None;
@@ -310,23 +331,51 @@ impl<E: Engine> Recorder<E> {
         });
     }
 
-    /// Takes in what the engine did since the last call, and returns what to show. The menu bar
-    /// item's timer calls it once a second, and the engine's wake after each thing it reports.
+    /// Takes in what the engine did since the last call, gives up on a start it hasn't answered
+    /// for [`START_LIMIT`], and returns what to show. The menu bar item's timer calls it once a
+    /// second, and the engine's wake after each thing it reports.
     pub(crate) fn tick(&mut self) -> View {
         for event in self.engine.poll() {
             self.take(event);
         }
+        self.give_up_on_a_start_never_answered();
         self.view()
+    }
+
+    /// A start the engine hasn't answered for [`START_LIMIT`] is over: the engine is told to
+    /// stop, the menu says the recording didn't start, and the next press starts another.
+    fn give_up_on_a_start_never_answered(&mut self) {
+        let State::Starting(entry) = &self.state else {
+            return;
+        };
+        let waited = self.clock.now().timestamp().duration_since(entry.started);
+        if Duration::try_from(waited).unwrap_or_default() < START_LIMIT {
+            return;
+        }
+        log::warn!("gave up on a recording the engine never started");
+        self.engine.stop();
+        self.state = State::Idle;
+        self.abandoned = true;
+        self.problem = Some(Problem::of(&Failure::Other(NEVER_STARTED.to_owned())));
     }
 
     /// Takes in one thing the engine did.
     fn take(&mut self, event: EngineEvent) {
+        if self.abandoned {
+            // It's about the start given up on. That one is over once the engine says it failed
+            // or ended, and nothing it says changes where the recorder is now.
+            self.abandoned = matches!(event, EngineEvent::Started);
+            return;
+        }
         match event {
             EngineEvent::Started => match std::mem::replace(&mut self.state, State::Idle) {
                 State::Starting(entry) => {
                     // Listed at once, so a crash still leaves the film linked to its event.
                     self.library.add(entry.clone());
-                    self.state = State::Recording(entry);
+                    self.state = State::Recording {
+                        entry,
+                        began: self.clock.now().timestamp(),
+                    };
                 }
                 state => {
                     log::warn!("a recording started that wasn't asked for");
@@ -338,7 +387,11 @@ impl<E: Engine> Recorder<E> {
                 self.problem = Some(Problem::of(&failure));
             }
             EngineEvent::Ended { error } => {
-                self.state = State::Idle;
+                match std::mem::replace(&mut self.state, State::Idle) {
+                    State::Recording { entry, .. } => self.unlist_if_no_movie(&entry.path),
+                    State::Stopping(path) => self.unlist_if_no_movie(&path),
+                    State::Idle | State::Starting(_) => {}
+                }
                 if let Some(error) = error {
                     self.problem = Some(Problem::Other(error));
                 }
@@ -346,22 +399,30 @@ impl<E: Engine> Recorder<E> {
         }
     }
 
+    /// A recording that's over and left no movie at `path` is taken off the list, so its event
+    /// doesn't offer a film that never was.
+    fn unlist_if_no_movie(&self, path: &Path) {
+        if !path.exists() {
+            self.library.remove(path);
+        }
+    }
+
     /// What to show now.
     fn view(&self) -> View {
         let entry = match &self.state {
-            State::Starting(entry) | State::Recording(entry) => Some(entry),
-            State::Idle | State::Stopping => None,
+            State::Starting(entry) | State::Recording { entry, .. } => Some(entry),
+            State::Idle | State::Stopping(_) => None,
         };
         let recording = match &self.state {
-            State::Recording(entry) => {
-                let run = self.clock.now().timestamp().duration_since(entry.started);
+            State::Recording { began, .. } => {
+                let run = self.clock.now().timestamp().duration_since(*began);
                 Some(Duration::try_from(run).unwrap_or_default())
             }
-            State::Idle | State::Starting(_) | State::Stopping => None,
+            State::Idle | State::Starting(_) | State::Stopping(_) => None,
         };
         View {
             recording,
-            starting: matches!(self.state, State::Starting(_) | State::Stopping),
+            starting: matches!(self.state, State::Starting(_) | State::Stopping(_)),
             event: entry.and_then(|entry| entry.event.as_ref()).map(|event| {
                 if event.title.is_empty() {
                     NO_TITLE.to_owned()
@@ -382,7 +443,7 @@ impl<E: Engine> Recorder<E> {
 
     /// Whether a recording is under way.
     pub(crate) fn recording(&self) -> bool {
-        matches!(self.state, State::Recording(_))
+        matches!(self.state, State::Recording { .. })
     }
 
     /// Exo is quitting: what the engine did is taken in, so a recording that just started is
@@ -390,9 +451,12 @@ impl<E: Engine> Recorder<E> {
     /// it's dropped (`Capture` waits for that), which is what the caller does next.
     pub(crate) fn shut_down(&mut self) {
         drop(self.tick());
-        if matches!(self.state, State::Starting(_) | State::Recording(_)) {
-            self.engine.stop();
-            self.state = State::Stopping;
+        match std::mem::replace(&mut self.state, State::Idle) {
+            State::Starting(entry) | State::Recording { entry, .. } => {
+                self.engine.stop();
+                self.state = State::Stopping(entry.path);
+            }
+            state @ (State::Idle | State::Stopping(_)) => self.state = state,
         }
     }
 }
@@ -661,8 +725,9 @@ mod native {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::Mutex;
 
-    use jiff::Zoned;
+    use jiff::{ToSpan, Zoned};
 
     use super::*;
 
@@ -721,7 +786,8 @@ mod tests {
     /// The account in these tests.
     const ACCOUNT: &str = "me@example.com";
 
-    /// A recorder on a fake engine, at nine on 17 November 2026, with its own folders.
+    /// A recorder on a fake engine, at nine on 17 November 2026 until the test says it's later,
+    /// with its own folders.
     struct Fixture {
         /// The test's scratch folder, removed by [`Fixture::clean_up`].
         dir: PathBuf,
@@ -731,6 +797,8 @@ mod tests {
         engine: Fake,
         /// Its list of recordings.
         library: Library,
+        /// What its clock says.
+        time: Arc<Mutex<Zoned>>,
         /// The recorder.
         recorder: Recorder<Fake>,
     }
@@ -749,19 +817,41 @@ mod tests {
             settings::choose(&ctx, folder.clone()).expect("a folder outside the app");
             let engine = Fake::default();
             let library = Library::load(&dir);
+            let time = Arc::new(Mutex::new(now()));
+            let read = Arc::clone(&time);
             let recorder = Recorder::new(
                 engine.clone(),
                 library.clone(),
                 settings::shared(&ctx),
-                Clock::fixed(now()),
+                Clock::new(move || read.lock().expect("the time").clone()),
             );
             Self {
                 dir,
                 folder,
                 engine,
                 library,
+                time,
                 recorder,
             }
+        }
+
+        /// Makes it `seconds` after nine.
+        fn after(&self, seconds: i64) {
+            let later = now().checked_add(seconds.seconds()).expect("a time");
+            *self.time.lock().expect("the time") = later;
+        }
+
+        /// A recorder whose start the engine never answered, a minute after the press, with the
+        /// account's `Eng Review` under way.
+        fn gave_up(test: &str) -> Self {
+            let mut fixture = Self::new(test);
+            fixture
+                .recorder
+                .set_sources(vec![source(vec![meeting("event-1", "Eng Review")])]);
+            fixture.recorder.toggle();
+            fixture.after(60);
+            assert_eq!(fixture.recorder.tick().problem, Some(never_started()));
+            fixture
         }
 
         /// What `recordings.json` holds, or `None` when nothing was listed.
@@ -779,6 +869,11 @@ mod tests {
     /// When the recordings in these tests start.
     fn now() -> Zoned {
         "2026-11-17T09:00:00[UTC]".parse().expect("a time")
+    }
+
+    /// What the menu says of a start that was never answered.
+    fn never_started() -> Problem {
+        Problem::Other("Recording didn't start".to_owned())
     }
 
     /// A time on the morning of 17 November 2026, UTC.
@@ -987,6 +1082,7 @@ mod tests {
         fixture.recorder.toggle();
         fixture.engine.report(EngineEvent::Started);
         drop(fixture.recorder.tick());
+        std::fs::write(&fixture.engine.starts()[0].path, b"a film").expect("a movie");
         fixture.engine.report(EngineEvent::Ended {
             error: Some("no sound from the microphone".to_owned()),
         });
@@ -1002,6 +1098,224 @@ mod tests {
             fixture.library.of(ACCOUNT, "event-1").len(),
             1,
             "what was recorded stays listed"
+        );
+        fixture.clean_up();
+    }
+
+    #[test]
+    fn a_start_that_never_answers_gives_up_after_a_minute() {
+        let mut fixture = Fixture::new("gives-up");
+        fixture
+            .recorder
+            .set_sources(vec![source(vec![meeting("event-1", "Eng Review")])]);
+        fixture.recorder.toggle();
+        fixture.after(59);
+        let view = fixture.recorder.tick();
+        assert!(view.starting, "still starting at 59 seconds");
+        assert_eq!(view.problem, None);
+        assert_eq!(fixture.engine.stops(), 0);
+
+        fixture.after(60);
+        let view = fixture.recorder.tick();
+        assert_eq!(view.problem, Some(never_started()));
+        assert!(
+            !view.starting && view.recording.is_none() && view.event.is_none(),
+            "idle, so the menu offers starting again"
+        );
+        assert!(!fixture.recorder.recording());
+        assert_eq!(
+            fixture.engine.stops(),
+            1,
+            "the engine is told to give up too"
+        );
+        assert_eq!(fixture.listed(), None, "nothing is listed");
+
+        // A later press starts again, and that start has a minute of its own.
+        fixture.after(90);
+        fixture.recorder.toggle();
+        assert_eq!(fixture.engine.starts().len(), 2);
+        let view = fixture.recorder.tick();
+        assert!(view.starting);
+        assert_eq!(view.problem, None, "gone once the next one starts");
+        fixture.after(149);
+        assert!(fixture.recorder.tick().starting);
+        fixture.after(150);
+        let view = fixture.recorder.tick();
+        assert!(!view.starting);
+        assert_eq!(view.problem, Some(never_started()));
+        assert_eq!(fixture.engine.stops(), 2);
+        fixture.clean_up();
+    }
+
+    #[test]
+    fn a_start_answered_within_the_minute_is_not_given_up_on() {
+        let mut fixture = Fixture::new("answered-in-time");
+        fixture.recorder.toggle();
+        fixture.after(59);
+        fixture.engine.report(EngineEvent::Started);
+        drop(fixture.recorder.tick());
+        // The answer and the minute's end found by the same tick: the answer counts.
+        let mut slow = Fixture::new("answered-at-the-minute");
+        slow.recorder.toggle();
+        slow.after(60);
+        slow.engine.report(EngineEvent::Started);
+        let view = slow.recorder.tick();
+        assert!(slow.recorder.recording());
+        assert_eq!((view.problem, slow.engine.stops()), (None, 0));
+        slow.clean_up();
+
+        // A recording under way is never given up on, however long it runs.
+        fixture.after(3600);
+        let view = fixture.recorder.tick();
+        assert!(fixture.recorder.recording());
+        assert_eq!(view.problem, None);
+        assert_eq!(fixture.engine.stops(), 0);
+        fixture.clean_up();
+    }
+
+    #[test]
+    fn a_late_answer_to_a_start_given_up_on_changes_nothing() {
+        // The engine says, late, that it started after all, and then that it stopped as told.
+        let mut fixture = Fixture::gave_up("late-started");
+        fixture.engine.report(EngineEvent::Started);
+        let view = fixture.recorder.tick();
+        assert!(!fixture.recorder.recording(), "nothing is recorded");
+        assert!(!view.starting && view.recording.is_none());
+        assert_eq!(view.problem, Some(never_started()));
+        assert_eq!(fixture.listed(), None, "and nothing is listed");
+
+        // Its end comes after the next press: it isn't taken for the new recording's.
+        fixture.after(70);
+        fixture.recorder.toggle();
+        fixture.engine.report(EngineEvent::Ended { error: None });
+        let view = fixture.recorder.tick();
+        assert!(view.starting, "the new start is still awaited");
+        assert_eq!(view.problem, None);
+
+        // What the engine says next is about the new one.
+        fixture.after(75);
+        fixture.engine.report(EngineEvent::Started);
+        let view = fixture.recorder.tick();
+        assert!(fixture.recorder.recording());
+        assert_eq!(view.recording, Some(Duration::ZERO));
+        assert_eq!(fixture.library.of(ACCOUNT, "event-1").len(), 1);
+        std::fs::write(&fixture.engine.starts()[1].path, b"a film").expect("a movie");
+        fixture.engine.report(EngineEvent::Ended { error: None });
+        let view = fixture.recorder.tick();
+        assert!(!fixture.recorder.recording(), "and its end is its own");
+        assert!(!view.starting);
+        assert_eq!(fixture.library.of(ACCOUNT, "event-1").len(), 1);
+        fixture.clean_up();
+
+        // The engine says, late, that it failed: the menu keeps what it said.
+        let mut fixture = Fixture::gave_up("late-failed");
+        fixture
+            .engine
+            .report(EngineEvent::Failed(Failure::Microphone));
+        let view = fixture.recorder.tick();
+        assert_eq!(view.problem, Some(never_started()));
+        assert!(!view.starting && !fixture.recorder.recording());
+        // The next start's own failure is told.
+        fixture.recorder.toggle();
+        fixture.engine.report(EngineEvent::Failed(Failure::Screen));
+        let view = fixture.recorder.tick();
+        assert_eq!(view.problem, Some(Problem::Screen));
+        assert!(!view.starting);
+        assert_eq!(fixture.listed(), None);
+        fixture.clean_up();
+    }
+
+    #[test]
+    fn a_recording_that_wrote_no_file_is_not_listed() {
+        let mut fixture = Fixture::new("no-file");
+        fixture
+            .recorder
+            .set_sources(vec![source(vec![meeting("event-1", "Eng Review")])]);
+        // Stopped by a press, and the engine closed no movie.
+        fixture.recorder.toggle();
+        fixture.engine.report(EngineEvent::Started);
+        drop(fixture.recorder.tick());
+        assert_eq!(fixture.library.of(ACCOUNT, "event-1").len(), 1);
+        fixture.recorder.toggle();
+        assert_eq!(
+            fixture.library.of(ACCOUNT, "event-1").len(),
+            1,
+            "listed until the engine says it's over"
+        );
+        fixture.engine.report(EngineEvent::Ended {
+            error: Some("nothing was recorded".to_owned()),
+        });
+        let view = fixture.recorder.tick();
+        assert_eq!(
+            view.problem,
+            Some(Problem::Other("nothing was recorded".to_owned()))
+        );
+        assert!(fixture.library.of(ACCOUNT, "event-1").is_empty());
+        let listed = fixture.listed().expect("the list was written");
+        assert_eq!(
+            listed["recordings"].as_array().map(Vec::len),
+            Some(0),
+            "and the file holds none"
+        );
+
+        // Ended by itself with no movie: the same.
+        fixture.recorder.toggle();
+        fixture.engine.report(EngineEvent::Started);
+        drop(fixture.recorder.tick());
+        assert_eq!(fixture.library.of(ACCOUNT, "event-1").len(), 1);
+        fixture.engine.report(EngineEvent::Ended { error: None });
+        drop(fixture.recorder.tick());
+        assert!(fixture.library.of(ACCOUNT, "event-1").is_empty());
+        fixture.clean_up();
+    }
+
+    #[test]
+    fn a_recording_whose_file_is_there_stays_listed() {
+        let mut fixture = Fixture::new("has-file");
+        fixture
+            .recorder
+            .set_sources(vec![source(vec![meeting("event-1", "Eng Review")])]);
+        fixture.recorder.toggle();
+        let path = fixture.engine.starts()[0].path.clone();
+        fixture.engine.report(EngineEvent::Started);
+        drop(fixture.recorder.tick());
+        std::fs::write(&path, b"a film").expect("a movie");
+        fixture.recorder.toggle();
+        fixture.engine.report(EngineEvent::Ended { error: None });
+        drop(fixture.recorder.tick());
+        let listed = fixture.library.of(ACCOUNT, "event-1");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, path);
+        assert_eq!(
+            Library::load(&fixture.dir).of(ACCOUNT, "event-1"),
+            listed,
+            "and after a relaunch"
+        );
+        fixture.clean_up();
+    }
+
+    #[test]
+    fn the_time_shown_counts_from_when_recording_began() {
+        let mut fixture = Fixture::new("counts-from-began");
+        fixture.recorder.toggle();
+        // The engine takes seven seconds to start (a permission's prompt, say).
+        fixture.after(7);
+        assert_eq!(fixture.recorder.tick().recording, None);
+        fixture.engine.report(EngineEvent::Started);
+        assert_eq!(
+            fixture.recorder.tick().recording,
+            Some(Duration::ZERO),
+            "nothing was recorded while it was starting"
+        );
+        fixture.after(12);
+        assert_eq!(
+            fixture.recorder.tick().recording,
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            fixture.engine.starts()[0].path,
+            fixture.folder.join("2026-11-17 09.00 Recording.mov"),
+            "the name was chosen at the press"
         );
         fixture.clean_up();
     }

@@ -453,7 +453,7 @@ impl crate::Mail {
             guest,
             online: self.snapshot.connection.is_online(),
             recordings: &recordings,
-            covered: self.calendar.prompt.is_some(),
+            covered: self.calendar_details_covered(),
         };
         let Some(details) = self.calendar.details.as_mut() else {
             return;

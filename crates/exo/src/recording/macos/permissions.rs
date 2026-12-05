@@ -2,6 +2,7 @@
 //!
 //! Recording the screen is also what lets Exo record the computer's audio. macOS asks for each
 //! permission once. After a refusal only System Settings can grant it, so each has a pane to open.
+//! A screen permission granted there while Exo runs is found by trying to record again.
 
 use std::{
     cell::Cell,
@@ -33,15 +34,19 @@ const MICROPHONE_SETTINGS: &str =
 /// Whether Exo has asked to record the screen since it launched.
 static ASKED_FOR_SCREEN: AtomicBool = AtomicBool::new(false);
 
-/// Whether Exo may record the screen and the computer's audio. The first time it may not, macOS is
-/// asked, which shows its prompt if it never has.
+/// Whether a recording of the screen and the computer's audio is worth trying. It is when macOS
+/// says Exo may. The first time macOS says it may not, macOS is asked, which shows its prompt if
+/// it never has, and the answer is that request's.
+///
+/// After that first time the answer is always yes: macOS's own answer stays what it was when Exo
+/// launched, even once the permission is granted in System Settings, so it can't be trusted to
+/// refuse. ScreenCaptureKit is left to decide, and it refuses with an error that `capture` reports
+/// as the screen's permission.
 pub(crate) fn screen() -> bool {
     // SAFETY: takes no arguments and only reads Exo's permission.
-    if unsafe { CGPreflightScreenCaptureAccess() } {
+    if unsafe { CGPreflightScreenCaptureAccess() } || ASKED_FOR_SCREEN.swap(true, Ordering::Relaxed)
+    {
         return true;
-    }
-    if ASKED_FOR_SCREEN.swap(true, Ordering::Relaxed) {
-        return false;
     }
     // SAFETY: takes no arguments. At most it shows macOS's prompt.
     unsafe { CGRequestScreenCaptureAccess() }

@@ -247,7 +247,8 @@ pub struct Shown<'a> {
     pub online: bool,
     /// The event's recordings, oldest first ([`recordings_of`]).
     pub recordings: &'a [Entry],
-    /// Something of the app's is drawn over the popover (a prompt), so a film's player hides.
+    /// Something of the app's is drawn over the popover (a prompt, the palette, a dialog: see
+    /// `Mail::calendar_details_covered`), so a film's player hides.
     pub covered: bool,
 }
 

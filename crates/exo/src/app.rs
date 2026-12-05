@@ -1513,15 +1513,21 @@ impl eframe::App for App {
             }
             desktop.is_hidden()
         });
-        let presence = ctx.input(|input| {
-            if hidden || input.viewport().minimized == Some(true) {
-                Presence::Background
-            } else if input.focused {
-                Presence::Focused
-            } else {
-                Presence::Visible
-            }
+        let (away, focused) = ctx.input(|input| {
+            let minimized = input.viewport().minimized == Some(true);
+            (hidden || minimized, input.focused)
         });
+        // A film playing in an event's details stops as the window goes: no frame will draw to
+        // take its player away.
+        #[cfg(target_os = "macos")]
+        crate::recording::macos::player::window_away(away);
+        let presence = if away {
+            Presence::Background
+        } else if focused {
+            Presence::Focused
+        } else {
+            Presence::Visible
+        };
         if let Some(mail) = mail {
             mail.account().set_presence(presence);
         }

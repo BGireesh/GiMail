@@ -4,17 +4,21 @@
 //! view that sits on the view egui draws in. The container covers the part of the film's box that
 //! is in sight and cuts off the rest, so the player scrolls under the edges of whatever holds it.
 //! egui asks for it every frame ([`show`], or [`cover`] while something is drawn over it), and
-//! [`end`] takes away a player no frame asked for.
+//! [`end`] takes away a player no frame asked for. A window that's closed or in the Dock draws no
+//! frames, so [`window_away`] takes the player away then.
+//!
+//! A click on the player gives it the keyboard. Whenever it hides or goes, the keyboard goes back
+//! to the view egui draws in, or the app's keys would reach nothing.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::AnyClass};
-use objc2_app_kit::{NSApplication, NSView};
+use objc2_app_kit::{NSApplication, NSResponder, NSView};
 use objc2_av_foundation::{AVMediaTypeVideo, AVPlayer, AVPlayerItem, AVURLAsset};
 use objc2_av_kit::{AVPlayerView, AVPlayerViewControlsStyle};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSURL};
@@ -177,10 +181,39 @@ impl Player {
         self.placed = Some(frames);
     }
 
+    /// Gives the keyboard back to the view egui draws in, when the player's view or one inside it
+    /// has it (a click on the player takes it). Call before the player hides or goes: AppKit
+    /// hands the keyboard of a view that left to the window itself, where the app's keys are
+    /// lost.
+    fn yield_keyboard(&self) {
+        let Some(window) = self.container.window() else {
+            return;
+        };
+        let Some(responder) = window.firstResponder() else {
+            return;
+        };
+        let Some(holder) = responder.downcast_ref::<NSView>() else {
+            return;
+        };
+        if holder.isDescendantOf(&self.container) {
+            let parent: &NSResponder = &self.parent;
+            if !window.makeFirstResponder(Some(parent)) {
+                log::warn!("the film's player kept the keyboard");
+            }
+        }
+    }
+
+    /// Hides the player where it is, its film kept at its place.
+    fn hide(&self) {
+        self.yield_keyboard();
+        self.container.setHidden(true);
+    }
+
     /// Stops the film and takes the player off the window.
     fn remove(self) {
         // SAFETY: the player was made on the main thread, where its only owner (`PLAYER`) is.
         unsafe { self.player.pause() };
+        self.yield_keyboard();
         self.container.removeFromSuperview();
     }
 }
@@ -199,6 +232,8 @@ thread_local! {
     static PLAYER: RefCell<Option<Player>> = const { RefCell::new(None) };
     /// The shapes of the films [`aspect`] has read.
     static ASPECTS: RefCell<HashMap<PathBuf, Measured>> = RefCell::default();
+    /// Whether the window is out of sight, as [`window_away`] was last told.
+    static AWAY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The view egui draws in, whichever window is key (a Quick Look panel, say).
@@ -217,6 +252,10 @@ pub(crate) fn show(ctx: &egui::Context, file: &Path, rect: egui::Rect, clip: egu
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    // The frame in which the window goes still draws: it gets no player back.
+    if AWAY.get() {
+        return;
+    }
     let Some(parent) = content_view(mtm) else {
         return;
     };
@@ -231,7 +270,7 @@ pub(crate) fn show(ctx: &egui::Context, file: &Path, rect: egui::Rect, clip: egu
         let Some(place) = place else {
             // Scrolled out of sight: hidden, and kept so the film goes on from where it was.
             if let Some(player) = slot {
-                player.container.setHidden(true);
+                player.hide();
                 player.shown = true;
             }
             return;
@@ -264,10 +303,28 @@ pub(crate) fn cover(_ctx: &egui::Context) {
     }
     PLAYER.with_borrow_mut(|slot| {
         if let Some(player) = slot {
-            player.container.setHidden(true);
+            player.hide();
             player.shown = true;
         }
     });
+}
+
+/// Says whether the window is out of sight: closed, or in the Dock. No frame is drawn then, so
+/// [`end`] wouldn't run and a film would play on unseen. While it's away the film stops, its
+/// player goes, and [`show`] makes none. Back in sight, the next frame's [`show`] makes a new
+/// player, paused at the film's start.
+pub(crate) fn window_away(away: bool) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    AWAY.set(away);
+    if away {
+        PLAYER.with_borrow_mut(|slot| {
+            if let Some(player) = slot.take() {
+                player.remove();
+            }
+        });
+    }
 }
 
 /// Call at the end of every frame: removes a player nothing showed this frame.

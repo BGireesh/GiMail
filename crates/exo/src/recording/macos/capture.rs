@@ -8,7 +8,12 @@
 //!
 //! The movie's time starts at the first whole frame of the screen, and sound from before it is
 //! dropped. However a recording ends (it was stopped, the stream stopped by itself, a sound never
-//! came), it ends once, with the movie closed before [`EngineEvent::Ended`] is reported.
+//! came, the writer failed), it ends once, with the movie closed before [`EngineEvent::Ended`] is
+//! reported.
+//!
+//! ScreenCaptureKit only sends a frame when the screen changes, so the last frame is written once
+//! more as the movie is closed, at the latest time anything came. A recording that ends on a still
+//! screen then has a picture for as long as it has sound.
 
 use std::{
     path::Path,
@@ -26,12 +31,15 @@ use objc2::{
 };
 use objc2_app_kit::NSScreen;
 use objc2_av_foundation::{
-    AVAssetWriter, AVAssetWriterInput, AVAssetWriterStatus, AVFileTypeQuickTimeMovie,
+    AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterStatus,
+    AVFileTypeQuickTimeMovie,
     AVMediaTypeAudio, AVMediaTypeVideo, AVVideoAverageBitRateKey, AVVideoCodecKey,
     AVVideoCodecTypeHEVC, AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey,
     AVVideoHeightKey, AVVideoMaxKeyFrameIntervalKey, AVVideoWidthKey,
 };
+use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
+use objc2_core_video::CVPixelBuffer;
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL,
     ns_string,
@@ -135,10 +143,18 @@ impl Engine for Capture {
     }
 
     /// Checks the folder and the screen permission at once, then asks for the microphone and the
-    /// displays without waiting. A start while the last recording isn't over yet is ignored.
+    /// displays without waiting. A start while the last recording isn't over yet fails at once,
+    /// and leaves that recording alone.
     fn start(&mut self, start: Start) {
         if self.session.as_ref().is_some_and(|session| !session.over()) {
             log::warn!("asked to record while a recording is under way");
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(EngineEvent::Failed(Failure::Other(
+                    "The last recording is still finishing".to_owned(),
+                )));
+            (self.wake)();
             return;
         }
         let session = Session::new(Arc::clone(&self.events), Arc::clone(&self.wake));
@@ -230,8 +246,15 @@ struct Movie {
     computer: Retained<AVAssetWriterInput>,
     /// The microphone's track.
     microphone: Retained<AVAssetWriterInput>,
+    /// Writes a picture to the screen's track at a time of its own, which is how the last frame
+    /// is repeated as the movie is closed.
+    frames: Retained<AVAssetWriterInputPixelBufferAdaptor>,
     /// The time of the first whole frame, where the movie starts. `None` until that frame.
     began: Option<CMTime>,
+    /// The picture of the last frame written and its time. `None` until a frame is written.
+    last: Option<(CFRetained<CVPixelBuffer>, CMTime)>,
+    /// The latest time of anything any track was given since the movie began.
+    latest: Option<CMTime>,
 }
 
 impl Movie {
@@ -292,6 +315,15 @@ impl Movie {
             (compression_key, any(compression)),
         ]);
         let video = input(&writer, video, &picture)?;
+        // SAFETY: `video` is a video input of a writer that hasn't started and has no adaptor
+        // yet, which is when one may be attached. Without attributes there's no buffer pool, and
+        // none is needed for buffers that come from the stream.
+        let frames = unsafe {
+            AVAssetWriterInputPixelBufferAdaptor::assetWriterInputPixelBufferAdaptorWithAssetWriterInput_sourcePixelBufferAttributes(
+                &video,
+                None,
+            )
+        };
         let computer = input(
             &writer,
             audio,
@@ -307,8 +339,56 @@ impl Movie {
             video,
             computer,
             microphone,
+            frames,
             began: None,
+            last: None,
+            latest: None,
         })
+    }
+
+    /// Whether the writer is still writing. Once it isn't (it failed, say), nothing more can be
+    /// given to it.
+    fn writing(&self) -> bool {
+        // SAFETY: reading the writer's status is allowed at any time.
+        unsafe { self.writer.status() == AVAssetWriterStatus::Writing }
+    }
+
+    /// Notes that something timed `time` came for a track, at or after the movie's start.
+    fn saw(&mut self, time: CMTime) {
+        // SAFETY: `CMTimeCompare` only reads its two values.
+        if self
+            .latest
+            .is_none_or(|latest| unsafe { time.compare(latest) } > 0)
+        {
+            self.latest = Some(time);
+        }
+    }
+
+    /// Writes the last frame once more, at the latest time anything came, so the picture lasts
+    /// as long as the sound when the screen stood still at the end. Nothing is written when no
+    /// frame was, when nothing came after the last one, or when the track is busy. `false` is
+    /// the writer failing. The writer must be writing, on the session's queue.
+    fn repeat_last_frame(&self) -> bool {
+        let (Some((picture, shown)), Some(latest)) = (&self.last, self.latest) else {
+            return true;
+        };
+        let flags = latest.flags;
+        let numeric = flags.intersection(CMTimeFlags::Valid | CMTimeFlags::ImpliedValueFlagsMask)
+            == CMTimeFlags::Valid;
+        // SAFETY: `CMTimeCompare` only reads its two values.
+        if !numeric || unsafe { latest.compare(*shown) } <= 0 {
+            return true;
+        }
+        // SAFETY: the writer is writing with its session started (a frame was written) and not
+        // ended, the input is the adaptor's own and is asked first whether it's ready, the time
+        // is numeric, the picture is a buffer the stream delivered in the input's size and
+        // format, kept alive by `last`, and this is the only thread using the writer.
+        unsafe {
+            !self.video.isReadyForMoreMediaData()
+                || self
+                    .frames
+                    .appendPixelBuffer_withPresentationTime(picture, latest)
+        }
     }
 
     /// Why the writer failed, in macOS's words.
@@ -339,15 +419,16 @@ struct State {
     closed: bool,
 }
 
-// SAFETY: the stream, its output and the writer are thread-safe to hold and release, and they're
-// only messaged with the session's lock held or on the session's serial queue after being taken
-// out of the state, so never from two threads at once.
+// SAFETY: the stream, its output, the writer and the last frame's picture are thread-safe to hold
+// and release, and they're only used with the session's lock held or on the session's serial
+// queue after being taken out of the state, so never from two threads at once.
 unsafe impl Send for State {}
 
 impl State {
     /// Writes a buffer of `kind` to its track. A screen buffer that isn't a whole frame, sound
     /// from before the first frame, and anything a busy track can't take are dropped. The error
-    /// is the writer's when it fails.
+    /// is the writer's when it fails, or when a track can't take the buffer because the writer
+    /// has stopped writing.
     fn write(&mut self, sample: &CMSampleBuffer, kind: SCStreamOutputType) -> Result<(), String> {
         if kind == SCStreamOutputType::Audio {
             self.heard_computer = true;
@@ -368,7 +449,8 @@ impl State {
         if !ready || !flags.contains(CMTimeFlags::Valid) {
             return Ok(());
         }
-        let input = if kind == SCStreamOutputType::Screen {
+        let screen = kind == SCStreamOutputType::Screen;
+        let input = if screen {
             if !complete(sample) {
                 return Ok(());
             }
@@ -377,6 +459,7 @@ impl State {
                 unsafe { movie.writer.startSessionAtSourceTime(time) };
                 movie.began = Some(time);
             }
+            movie.saw(time);
             &movie.video
         } else {
             let Some(began) = movie.began else {
@@ -386,6 +469,7 @@ impl State {
             if unsafe { time.compare(began) } < 0 {
                 return Ok(());
             }
+            movie.saw(time);
             if kind == SCStreamOutputType::Audio {
                 &movie.computer
             } else if kind == SCStreamOutputType::Microphone {
@@ -394,11 +478,27 @@ impl State {
                 return Ok(());
             }
         };
-        // SAFETY: the input belongs to a writer that's writing, the buffer is of the input's
-        // media type, and this is the only thread using the writer.
-        let written =
-            unsafe { !input.isReadyForMoreMediaData() || input.appendSampleBuffer(sample) };
-        if written { Ok(()) } else { Err(movie.error()) }
+        // SAFETY: asking an input whether it's ready is allowed at any time, and this is the
+        // only thread using the writer.
+        if !unsafe { input.isReadyForMoreMediaData() } {
+            // A busy track drops the buffer. A track of a writer that has stopped writing is
+            // never ready again, so that ends the recording instead of hiding it.
+            return if movie.writing() {
+                Ok(())
+            } else {
+                Err(movie.error())
+            };
+        }
+        // SAFETY: the input is ready and belongs to a writer that's writing, the buffer is of
+        // the input's media type, and this is the only thread using the writer.
+        if !unsafe { input.appendSampleBuffer(sample) } {
+            return Err(movie.error());
+        }
+        // SAFETY: `sample` is a live buffer, and its picture is retained before it's kept.
+        if screen && let Some(picture) = unsafe { sample.image_buffer() } {
+            movie.last = Some((picture, time));
+        }
+        Ok(())
     }
 }
 
@@ -465,11 +565,12 @@ impl Session {
         (self.wake)();
     }
 
-    /// Reports the session's last event.
+    /// Reports the session's last event. The session is over before the event is queued, so
+    /// whoever the event wakes can start the next recording at once.
     fn settle(&self, event: EngineEvent) {
-        self.report(event);
         *self.over.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.settled.notify_all();
+        self.report(event);
     }
 
     /// Asks macOS for the displays, then starts capturing the one `start` names.
@@ -492,7 +593,8 @@ impl Session {
         unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&found) };
     }
 
-    /// Picks the display out of `content` and starts capturing it.
+    /// Picks the display out of `content` and starts capturing it: the one `start` names, or the
+    /// main one when it names none or names one that isn't there any more.
     fn begin(self: &Arc<Self>, content: &SCShareableContent, start: &Start) {
         // SAFETY: `content` is live for the block's call, and so are its displays.
         let displays = unsafe { content.displays() }.to_vec();
@@ -502,11 +604,13 @@ impl Session {
                 .iter()
                 .find(|display| unsafe { display.displayID() } == id)
         };
-        let display = match start.display {
-            Some(id) => has(id),
+        // A chosen display that's gone (unplugged, say) gives way to the main one.
+        let display = start
+            .display
+            .and_then(&has)
             // SAFETY: takes no arguments and only reads the display list.
-            None => has(unsafe { CGMainDisplayID() }).or(displays.first()),
-        };
+            .or_else(|| has(unsafe { CGMainDisplayID() }))
+            .or(displays.first());
         let Some(display) = display else {
             self.fail(Failure::NoDisplay);
             return;
@@ -696,8 +800,9 @@ impl Session {
         self.queue.exec_async(move || session.close(error));
     }
 
-    /// What every ending goes through, once: stops the stream, finishes the movie's tracks,
-    /// closes the movie and then reports that the recording is over. On the session's queue.
+    /// What every ending goes through, once: stops the stream, writes the last frame once more
+    /// if sound came after it, finishes the movie's tracks, closes the movie and then reports
+    /// that the recording is over. On the session's queue.
     fn close(self: &Arc<Self>, error: Option<String>) {
         let (stream, output, movie, recording) = {
             let mut state = self.state();
@@ -719,9 +824,7 @@ impl Session {
             self.settle(outcome(recording, false, error));
             return;
         };
-        // SAFETY: on the session's queue, where nothing else uses the writer.
-        let writing = unsafe { movie.writer.status() } == AVAssetWriterStatus::Writing;
-        if !writing {
+        if !movie.writing() {
             let error = error.unwrap_or_else(|| movie.error());
             self.settle(outcome(recording, true, Some(error)));
             return;
@@ -732,6 +835,13 @@ impl Session {
             // file.
             unsafe { movie.writer.cancelWriting() };
             self.settle(outcome(recording, false, error));
+            return;
+        }
+        if !movie.repeat_last_frame() && !movie.writing() {
+            // The writer failed on the repeated frame, and a writer that isn't writing can't be
+            // finished.
+            let error = error.unwrap_or_else(|| movie.error());
+            self.settle(outcome(recording, true, Some(error)));
             return;
         }
         let session = Arc::clone(self);

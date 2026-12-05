@@ -1,8 +1,9 @@
 //! The list of recordings and the events they belong to, in `recordings.json`.
 //!
 //! It's one list for the whole app, kept in the state folder beside `downloads.json`, so it
-//! outlives Clear Cache and signing out. The recorder adds to it when a recording starts, and an
-//! event's details read it to find that event's recordings.
+//! outlives Clear Cache and signing out. The recorder adds to it when a recording starts and takes
+//! off it a recording that left no movie, and an event's details read it to find that event's
+//! recordings.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -126,6 +127,17 @@ impl Library {
         let mut inner = self.lock();
         inner.entries.push(entry);
         inner.save();
+    }
+
+    /// Takes the recording whose movie is at `path` off the list, and saves the list. Nothing
+    /// changes when no recording is there.
+    pub(crate) fn remove(&self, path: &Path) {
+        let mut inner = self.lock();
+        let listed = inner.entries.len();
+        inner.entries.retain(|entry| entry.path != path);
+        if inner.entries.len() != listed {
+            inner.save();
+        }
     }
 
     /// The recordings of the event `key` in `account`, oldest first.
@@ -308,6 +320,55 @@ mod tests {
             broken,
             "what couldn't be read is kept beside it"
         );
+        std::fs::remove_dir_all(dir).expect("cleans up");
+    }
+
+    #[test]
+    fn a_recording_removed_is_gone_from_the_list_and_its_file() {
+        let dir = state("remove");
+        let library = Library::load(&dir);
+        library.remove(Path::new("/nowhere.mov"));
+        assert!(
+            !dir.join(FILE_NAME).exists(),
+            "removing what isn't listed writes nothing"
+        );
+
+        let empty = entry(
+            "2026-11-17 09.00 Eng Review.mov",
+            "2026-11-17T09:00:00Z",
+            Some(("me@example.com", "event-1")),
+        );
+        let kept = entry(
+            "2026-11-17 09.30 Eng Review.mov",
+            "2026-11-17T09:30:00Z",
+            Some(("me@example.com", "event-1")),
+        );
+        let unlinked = entry(
+            "2026-11-17 11.00 Recording.mov",
+            "2026-11-17T11:00:00Z",
+            None,
+        );
+        library.add(empty.clone());
+        library.add(kept.clone());
+        library.add(unlinked.clone());
+        library.remove(&empty.path);
+        assert_eq!(
+            library.of("me@example.com", "event-1"),
+            vec![kept.clone()],
+            "only the one at that path goes"
+        );
+        let relaunched = Library::load(&dir);
+        assert_eq!(
+            relaunched.lock().entries,
+            vec![kept.clone(), unlinked],
+            "and that's what the file holds"
+        );
+
+        // One with no event goes the same way.
+        relaunched.remove(Path::new(
+            "/Users/me/Movies/Exo Recordings/2026-11-17 11.00 Recording.mov",
+        ));
+        assert_eq!(Library::load(&dir).lock().entries, vec![kept]);
         std::fs::remove_dir_all(dir).expect("cleans up");
     }
 

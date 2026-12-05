@@ -656,6 +656,27 @@ impl crate::Mail {
         details::link_recording_for_test(&self.ctx, entry);
     }
 
+    /// Links the film at `path` to the event this account has under way at `at`, found as the
+    /// recorder finds it for a recording started then (`recording::sources`, read from the
+    /// account's store), and returns the account and the event's key it was linked by. `None`,
+    /// with nothing linked, when no meeting is under way then (for tests, where nothing records).
+    pub fn calendar_record_for_test(
+        &self,
+        path: std::path::PathBuf,
+        at: jiff::Timestamp,
+    ) -> Option<(String, String)> {
+        let source = crate::recording::sources::of(&self.account);
+        let event = crate::recording::event_at(&[source], at)?;
+        let linked = (event.account.clone(), event.key.clone());
+        let entry = crate::recording::library::Entry {
+            path,
+            started: at,
+            event: Some(event),
+        };
+        details::link_recording_for_test(&self.ctx, entry);
+        Some(linked)
+    }
+
     /// Has Calendar Settings offer its `Recordings folder` row whatever the Mac (for tests,
     /// whose Mac may be too old to record).
     pub fn calendar_offer_recordings_for_test(&self) {

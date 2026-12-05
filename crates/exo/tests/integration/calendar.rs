@@ -1850,6 +1850,81 @@ fn a_recording_whose_file_is_gone_says_so_and_offers_to_locate_it() {
     assert!(!drawn(&app, RECORDING_LOCATE));
 }
 
+/// The title of the event whose details are open.
+fn details_title(app: &Fixture) -> Option<String> {
+    app.mail().calendar_details_event().map(|(title, _)| title)
+}
+
+#[test]
+fn a_recording_started_in_a_meeting_shows_in_that_meetings_details() {
+    let mut app = start("calendar-recording-linked");
+    // Monday's `Weekly product sync`, one meeting of a weekly series.
+    let series = details_with_room(&mut app);
+    assert_eq!(details_title(&app).as_deref(), Some("Weekly product sync"));
+
+    // Nothing is under way at three in the morning, so a recording belongs to no event.
+    let night = film(&app, "2026-11-16 03.00 Recording.mov");
+    let nothing = app.record_at(&night, "2026-11-16T03:00:00-05:00".parse().expect("a time"));
+    assert_eq!(nothing, None);
+    assert!(app.mail().calendar_details_recordings().is_empty());
+
+    // Five minutes into Monday's meeting, the recorder's event is the one the details show.
+    let synced = film(&app, "2026-11-16 10.05 Weekly product sync.mov");
+    let linked = app.record_at(
+        &synced,
+        "2026-11-16T10:05:00-05:00".parse().expect("a time"),
+    );
+    assert_eq!(
+        linked,
+        Some(("maya@brightmoor.co".to_owned(), series.clone())),
+        "the account and the key the details look recordings up by"
+    );
+    assert_eq!(
+        app.mail().calendar_details_recordings(),
+        ["2026-11-16 10.05 Weekly product sync.mov"]
+    );
+    assert!(drawn(&app, RECORDING_REVEAL), "and its film shows");
+
+    // Tuesday's 1:1 is another event, and its recording isn't Monday's.
+    let one_on_one = film(&app, "2026-11-17 11.05 Priya Maya 1-1.mov");
+    let other = app
+        .record_at(
+            &one_on_one,
+            "2026-11-17T11:05:00-05:00".parse().expect("a time"),
+        )
+        .expect("the 1:1 is under way");
+    assert_ne!(other.1, series);
+    assert_eq!(
+        app.mail().calendar_details_recordings(),
+        ["2026-11-16 10.05 Weekly product sync.mov"]
+    );
+
+    // Thursday's call, which is no series: the same holds.
+    app.key(Key::Escape);
+    assert_eq!(app.mail().calendar_details(), None);
+    app.click(CALLOWAY);
+    app.wait(0.5);
+    assert_eq!(
+        details_title(&app).as_deref(),
+        Some("Calloway: Atlas feedback call")
+    );
+    let call = app
+        .mail()
+        .calendar_details_key()
+        .expect("the open details' event");
+    assert!(app.mail().calendar_details_recordings().is_empty());
+    let called = film(&app, "2026-11-19 14.05 Calloway Atlas feedback call.mov");
+    let linked = app.record_at(
+        &called,
+        "2026-11-19T14:05:00-05:00".parse().expect("a time"),
+    );
+    assert_eq!(linked, Some(("maya@brightmoor.co".to_owned(), call)));
+    assert_eq!(
+        app.mail().calendar_details_recordings(),
+        ["2026-11-19 14.05 Calloway Atlas feedback call.mov"]
+    );
+}
+
 #[test]
 fn two_recordings_of_one_event_are_listed_in_order() {
     let mut app = start("calendar-recordings");
@@ -2699,6 +2774,8 @@ fn calendar_settings_say_when_each_colleague_was_synced_and_resync_one_on_demand
         &cache_on(&[PRIYA, LENA]),
         std::time::Duration::from_millis(300),
     );
+    // Tall enough for both colleagues' rows under the `Recordings folder` row.
+    app.harness.set_size(egui::vec2(1280.0, 900.0));
     let nine = new_york("2026-11-17T09:00").timestamp();
     assert_eq!(
         synced(&app, PRIYA),
@@ -2793,6 +2870,8 @@ fn calendar_settings_say_when_each_colleague_was_synced_and_resync_one_on_demand
 fn a_resync_in_calendar_settings_shows_its_new_time_without_another_touch() {
     let mut app =
         support::start_with_settings("calendar-cached-resync-label", &cache_on(&[PRIYA, LENA]));
+    // Tall enough for both colleagues' rows under the `Recordings folder` row.
+    app.harness.set_size(egui::vec2(1280.0, 900.0));
     app.key(Key::Num2);
     app.settle();
     palette(&mut app, "Calendar Settings");

@@ -62,6 +62,29 @@ impl Mail {
         }
     }
 
+    /// Whether something of the app's is drawn over an event's details and has the keyboard: the
+    /// calendar's prompt, the palette, the shortcuts, a dialog, an alert or a dropdown, a
+    /// calendar's colours, the first run's setup, an attachment's preview, a message's source or
+    /// the folders' drawer. A film's native player would sit on top of it, so the player hides.
+    pub(crate) fn calendar_details_covered(&self) -> bool {
+        // The palette and the shortcuts as they are now, then whatever else takes the keyboard
+        // this frame.
+        self.calendar.prompt.is_some()
+            || [self.commands.region(), self.resolve_region()]
+                .into_iter()
+                .any(|region| {
+                    region.is_overlay()
+                        || matches!(
+                            region,
+                            Region::AccountSetup
+                                | Region::AttachmentPreview
+                                | Region::ThreadSourceViewer
+                                | Region::CalendarColorPicker
+                                | Region::LabelSwitcher
+                        )
+                })
+    }
+
     /// Registers this frame's commands across settings, navigation, thread/list actions, compose,
     /// snippets, calendar, and overlays. Registration order is significant for tie-breaking.
     pub(super) fn register_commands(&mut self, ctx: &egui::Context, region: Region) {
@@ -408,6 +431,46 @@ mod tests {
         // First-run setup takes top priority over notices.
         mail.open_account_setup();
         assert_eq!(mail.resolve_region(), Region::AccountSetup);
+
+        mail.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_takes_the_keyboard_over_an_events_details_covers_them() {
+        let (mut mail, dir) = test_mail("details-covered");
+        mail.welcome = None;
+        mail.first_run = crate::first_run::State::default();
+        assert!(
+            !mail.calendar_details_covered(),
+            "the list is under the details"
+        );
+        // The week view is under them too.
+        mail.run(Action::Calendar(crate::calendar::Action::OpenWeek), 0.0);
+        assert!(mail.calendar_week().is_some());
+        assert!(!mail.calendar_details_covered());
+
+        // The palette is drawn over them, from the moment it opens.
+        mail.commands.open_palette(None);
+        assert!(mail.calendar_details_covered());
+        mail.commands.close_palette();
+        assert!(!mail.calendar_details_covered());
+
+        // So is the folders' drawer, over the list beside the day view.
+        mail.run(Action::Calendar(crate::calendar::Action::CloseWeek), 0.0);
+        mail.run(Action::ToggleFolders, 0.0);
+        assert_eq!(mail.resolve_region(), Region::LabelSwitcher);
+        assert!(mail.calendar_details_covered());
+
+        // A dialog the palette opened, and an alert over that.
+        mail.run(
+            Action::Settings(settings::Action::Open(settings::Dialog::Theme)),
+            0.0,
+        );
+        assert!(mail.calendar_details_covered());
+        mail.notice = Some(notice::Notice::VersionInfo);
+        assert_eq!(mail.resolve_region(), Region::Alert);
+        assert!(mail.calendar_details_covered());
 
         mail.discard();
         let _ = std::fs::remove_dir_all(&dir);
