@@ -225,6 +225,8 @@ pub(crate) struct Inner {
     /// [`Options::draft_pace`] and [`Options::draft_files_pace`].
     pub draft_pace: Duration,
     pub draft_files_pace: Duration,
+    /// [`Options::backfill_now`].
+    pub backfill_now: Option<jiff::Timestamp>,
 }
 
 /// Tuning knobs. The defaults are what the app runs with on Gmail: the backoff, Gmail's quota, the
@@ -248,6 +250,11 @@ pub struct Options {
     /// How long after a note change the notes' backup is written, so a burst of changes is one
     /// write.
     pub notes_backup_pace: Duration,
+    /// The time the All Mail pass measures how far back it goes from. `None` (the default) is
+    /// the system's clock. Tests set it to the mock's "now", since mock-servers' mail is dated
+    /// relative to the mock's clock (`Config::now`) and would otherwise leave the pass's reach a
+    /// day at a time.
+    pub backfill_now: Option<jiff::Timestamp>,
 }
 
 impl Default for Options {
@@ -259,6 +266,7 @@ impl Default for Options {
             draft_pace: Duration::from_secs(5),
             draft_files_pace: Duration::from_secs(30),
             notes_backup_pace: crate::notes::BACKUP_PACE,
+            backfill_now: None,
         }
     }
 }
@@ -413,6 +421,7 @@ impl Store {
                 backoff: options.backoff,
                 draft_pace: options.draft_pace,
                 draft_files_pace: options.draft_files_pace,
+                backfill_now: options.backfill_now,
             }),
         };
         store.inner.route_if_stale().await?;

@@ -61,13 +61,22 @@ pub const DEBOUNCE: exo_store::Debounce = exo_store::Debounce {
     bounce: Duration::from_millis(1800),
 };
 
+/// The mock's "now" ([`Config::default`]'s), which its mail is dated back from. The stores take
+/// it for the time too when they work out how far back All Mail's pass goes, so they hold the
+/// same mail whatever day the tests run on.
+pub fn now() -> jiff::Timestamp {
+    Config::default().now.timestamp()
+}
+
 /// A short backoff, no pacing under a quota (the mock enforces none unless a test asks it to),
-/// a short offline debounce, and drafts written at their real pace.
+/// a short offline debounce, drafts written at their real pace, and All Mail's pass measured
+/// back from the mock's [`now`].
 pub fn options() -> Options {
     Options {
         backoff: Duration::from_millis(5),
         quota: None,
         debounce: DEBOUNCE,
+        backfill_now: Some(now()),
         ..Options::default()
     }
 }
