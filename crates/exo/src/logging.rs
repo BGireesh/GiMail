@@ -21,8 +21,10 @@ use fastframe_log::redact;
 const APP: &str = "Exo";
 
 /// The filter without `RUST_LOG`: Exo's own warnings (why a download, a sync or a send failed),
-/// every crate's errors, and the start line. Other crates' warnings (wgpu's, winit's) are noise.
-const FILTER: &str = "error,Exo=info,exo=warn,exo_auth=warn,exo_commands=warn,exo_editor=warn,exo_mail=warn,exo_store=warn,exo_ui=warn,gmail=warn";
+/// every crate's errors, the start line, and `exo_ai`'s one line per request (what answered, how
+/// it ended and how long it took, which is an info line). Other crates' warnings (wgpu's,
+/// winit's) are noise.
+const FILTER: &str = "error,Exo=info,exo=warn,exo_ai=info,exo_auth=warn,exo_commands=warn,exo_editor=warn,exo_mail=warn,exo_store=warn,exo_ui=warn,gmail=warn";
 
 /// The most `Exo.log` grows to before it starts afresh, so the two files hold twice this at most.
 const MAX_LOG: u64 = 10 << 20;
@@ -235,5 +237,22 @@ mod tests {
         assert!(enabled(log::Level::Warn, "exo::account"));
         assert!(!enabled(log::Level::Info, "exo::account"));
         assert!(!enabled(log::Level::Warn, "wgpu_core"));
+    }
+
+    #[test]
+    fn each_ai_request_s_line_is_kept() {
+        use log::Log as _;
+        let logger = env_logger::Builder::new().parse_filters(FILTER).build();
+        let enabled = |level, target| {
+            logger.enabled(&log::Metadata::builder().level(level).target(target).build())
+        };
+        assert!(
+            enabled(log::Level::Info, "exo_ai::ai"),
+            "the one line per request is an info line"
+        );
+        assert!(enabled(log::Level::Warn, "exo_ai::settings"));
+        assert!(!enabled(log::Level::Debug, "exo_ai::ai"));
+        // The longer name wins, so the rest of Exo stays at warnings.
+        assert!(!enabled(log::Level::Info, "exo::account"));
     }
 }

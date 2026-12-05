@@ -137,7 +137,7 @@ fn markdown(ui: &mut Ui, body: Rect, folder: &Folder<'_>) -> Option<Action> {
 }
 
 /// `folder` with the home folder shown as `~`.
-fn shown_path(folder: &str) -> String {
+pub(super) fn shown_path(folder: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     match folder.strip_prefix(home.as_str()) {
         Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
@@ -148,7 +148,7 @@ fn shown_path(folder: &str) -> String {
 }
 
 /// `text`, or as much of its end as `fits` with `…` before it.
-fn elide_start(text: &str, fits: impl Fn(&str) -> bool) -> String {
+pub(super) fn elide_start(text: &str, fits: impl Fn(&str) -> bool) -> String {
     if fits(text) {
         return text.to_owned();
     }
