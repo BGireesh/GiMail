@@ -105,7 +105,11 @@ impl Mail {
         self.calendar_show_week(ui, beside_rail);
         self.agent_show(ui, beside_rail);
         self.calendar_show_details(ui, main, page);
-        self.calendar_show_form(ui, main);
+        // The event form is part of the page, so its card isn't drawn over the Agent view. The
+        // calendar's prompt and its settings are, and have the keyboard there.
+        if !self.agent_open() {
+            self.calendar_show_form(ui, main);
+        }
         self.calendar_show_prompt(ui, page);
 
         let title = self.tab_title();

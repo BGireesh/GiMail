@@ -167,7 +167,8 @@ fn place(segments: &[String], params: &str) -> Option<To> {
             thread_rest(rest.get(1..).unwrap_or_default(), |_| To::Week(day))
         }
         // An event's key is whatever the calendar made it, so only its length is checked here,
-        // and the calendar says so when it has no such event. A day that isn't one is left out.
+        // and the calendar says so when it has no such event. A day that isn't one is left out:
+        // it is read by the week link's parser, and is a day its month has.
         [calendar, event, key]
             if calendar == "calendar"
                 && event == "event"
@@ -176,7 +177,7 @@ fn place(segments: &[String], params: &str) -> Option<To> {
         {
             Some(To::Event {
                 key: key.clone(),
-                day: query_param(params, "day").and_then(|day| day.parse().ok()),
+                day: query_param(params, "day").and_then(|day| event_day(&day)),
             })
         }
         [agent] if agent == "agent" => Some(To::Agent(None)),
@@ -227,20 +228,37 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
-/// A week link's day, `{year}-{month}-{day}`, where a month or day past its end runs into the
-/// next, as JavaScript's `Date` has it.
-fn week_day(text: &str) -> Option<Date> {
+/// The year, month and day a link writes a day with, `{year}-{month}-{day}`: a year of four
+/// digits (0000 to 9999) and a month and a day of one or two, as numbers. Nothing else is read
+/// as a day, so no link names a year with a sign or a fifth digit, or a time.
+fn day_parts(text: &str) -> Option<(i16, i64, i64)> {
     static DATE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(\d{4})-(\d{1,2})-(\d{1,2})$").expect("valid regex"));
     let parts = DATE.captures(text)?;
+    // A digit that isn't ASCII's is no number.
     let number = |at: usize| parts[at].parse::<i64>().ok();
     let year = i16::try_from(number(1)?).ok()?;
+    Some((year, number(2)?, number(3)?))
+}
+
+/// A week link's day, `{year}-{month}-{day}`, where a month or day past its end runs into the
+/// next, as JavaScript's `Date` has it.
+fn week_day(text: &str) -> Option<Date> {
+    let (year, month, day) = day_parts(text)?;
     Date::new(year, 1, 1)
         .ok()?
-        .checked_add((number(2)? - 1).months())
+        .checked_add((month - 1).months())
         .ok()?
-        .checked_add((number(3)? - 1).days())
+        .checked_add((day - 1).days())
         .ok()
+}
+
+/// An event link's day (`?day=`), written as a week link's is. It is a day the calendar has:
+/// Exo writes these links itself ([`event_url`]), so one that runs past its month's end isn't a
+/// day at all, and the event is looked for without it.
+fn event_day(text: &str) -> Option<Date> {
+    let (year, month, day) = day_parts(text)?;
+    Date::new(year, i8::try_from(month).ok()?, i8::try_from(day).ok()?).ok()
 }
 
 /// `segment` with its `%XX` escapes decoded. A malformed one stays.
@@ -767,6 +785,49 @@ mod tests {
             link(MAYA, To::home()),
             "a key no calendar would make"
         );
+    }
+
+    #[test]
+    fn an_event_links_day_is_written_as_a_weeks_is_and_is_a_real_day() {
+        let parsed = |day: &str| {
+            parse(&format!(
+                "exo://maya@brightmoor.co/calendar/event/maya%40brightmoor.co_4k2j9?day={day}"
+            ))
+        };
+        let event = |day: Option<Date>| {
+            link(
+                MAYA,
+                To::Event {
+                    key: "maya@brightmoor.co_4k2j9".into(),
+                    day,
+                },
+            )
+        };
+        // A month and a day of one digit, as a week link takes them, and the first year.
+        assert_eq!(parsed("2026-12-8"), event(Date::new(2026, 12, 8).ok()));
+        assert_eq!(parsed("2026-2-03"), event(Date::new(2026, 2, 3).ok()));
+        assert_eq!(parsed("0001-01-01"), event(Date::new(1, 1, 1).ok()));
+        // A year before year 0 or past 9999, another way of writing a day, a time after it,
+        // digits that aren't ASCII's, and a day its month doesn't have: each is left out, and
+        // the event is looked for.
+        for day in [
+            "-002026-12-08",
+            "-2026-12-08",
+            "%2B002026-12-08",
+            "12026-12-08",
+            "20261208",
+            "2026-342",
+            "2026-W50-2",
+            "2026-12-08T09:00",
+            "2026-12-08T09:00:00Z",
+            "2026-12-08%20",
+            "\u{662}\u{660}\u{662}\u{666}-12-08",
+            "2026-02-30",
+            "2026-00-10",
+            "2026-12-00",
+        ] {
+            assert_eq!(parsed(day), event(None), "{day:?}");
+        }
     }
 
     #[test]

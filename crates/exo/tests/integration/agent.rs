@@ -1,11 +1,12 @@
 //! The Agent view end to end, as far as getting to it and away from it goes: `3`, `1`, `2` and
-//! Escape, the rail's third row, the palette's `Open Agent`, the page under it staying as it
-//! was, what it says while the agent can't run, its link (`exo://…/agent`) after a relaunch, and
-//! an event's link (`exo://…/calendar/event/…`) opening the event in the calendar.
+//! Escape, the rail's third row and its back area, the palette's `Open Agent`, the page under it
+//! staying as it was, the calendar's dialogs over it, what it says while the agent can't run, its
+//! link (`exo://…/agent`) after a relaunch, and an event's link (`exo://…/calendar/event/…`)
+//! opening the event in the calendar, or saying the event is gone.
 
 use crate::support;
 
-use egui::{Key, Modifiers, Pos2};
+use egui::{CursorIcon, Key, Modifiers, Pos2};
 use jiff::civil::date;
 use support::{Fixture, start};
 
@@ -13,6 +14,8 @@ use support::{Fixture, start};
 const RAIL_MAIL: Pos2 = Pos2::new(20.0, 83.0);
 const RAIL_CALENDAR: Pos2 = Pos2::new(20.0, 112.0);
 const RAIL_AGENT: Pos2 = Pos2::new(20.0, 140.0);
+/// The rail under its three rows, which goes back.
+const RAIL_BACK: Pos2 = Pos2::new(20.0, 400.0);
 /// In the week view at 1280×800: Thursday's 2pm `Calloway: Atlas feedback call`.
 const CALLOWAY: Pos2 = Pos2::new(660.0, 520.0);
 
@@ -113,6 +116,102 @@ fn the_rail_s_third_row_opens_the_agent() {
     app.click(RAIL_AGENT);
     assert!(app.mail().agent_open());
     assert_eq!(app.mail().calendar_week(), None);
+}
+
+#[test]
+fn the_rail_s_back_area_closes_the_agent_and_leaves_the_page_under_it() {
+    let mut app = start("agent-rail-back");
+    // On the home list with nothing open, the view is all there is to go back from.
+    assert_ne!(app.hover(RAIL_BACK), CursorIcon::PointingHand);
+    app.key(Key::Num3);
+    assert!(app.mail().agent_open());
+    assert_eq!(app.hover(RAIL_BACK), CursorIcon::PointingHand);
+    app.click(RAIL_BACK);
+    assert!(!app.mail().agent_open(), "back from the view over the list");
+    assert_ne!(app.hover(RAIL_BACK), CursorIcon::PointingHand);
+
+    // Over a conversation, back closes the view and only the view.
+    app.key(Key::G);
+    app.key(Key::T);
+    app.key(Key::Enter);
+    let opened = open_thread(&app).expect("a conversation opens");
+    let list = app.mail().list().clone();
+    app.key(Key::Num3);
+    assert!(app.mail().agent_open());
+    app.click(RAIL_BACK);
+    assert!(!app.mail().agent_open(), "back from the view");
+    assert_eq!(
+        (app.mail().list(), open_thread(&app)),
+        (&list, Some(opened)),
+        "the conversation under the view is still open"
+    );
+    // And back again goes on from there, out of the conversation.
+    app.click(RAIL_BACK);
+    assert_eq!(open_thread(&app), None);
+    assert_eq!(app.mail().list(), &list);
+}
+
+#[test]
+fn calendar_settings_over_the_agent_has_the_keyboard() {
+    let mut app = start("agent-calendar-settings");
+    app.key(Key::Num3);
+    app.press(Key::K, COMMAND);
+    app.type_text("Calendar Settings");
+    app.key(Key::Enter);
+    assert!(app.mail().calendar_settings_open());
+    assert!(app.mail().agent_open(), "the view is up under the dialog");
+    // Escape is the dialog's: it closes, and the keyboard is still in the view's box.
+    app.key(Key::Escape);
+    assert!(!app.mail().calendar_settings_open(), "Escape closes it");
+    assert!(app.mail().agent_open());
+    app.key(Key::Escape);
+    assert!(app.mail().agent_open(), "Escape leaves the box");
+    app.key(Key::Escape);
+    assert!(!app.mail().agent_open(), "and then closes the view");
+}
+
+#[test]
+fn the_calendar_s_prompt_over_the_agent_has_the_keyboard_and_the_form_waits_under_it() {
+    let mut app = start("agent-calendar-prompt");
+    // A new event in the right pane, with a title, so that discarding it asks first.
+    app.key(Key::B);
+    app.type_text("Lunch with Lena");
+    assert_eq!(app.mail().calendar_form(), Some(true));
+    // The view opens over it by its link, as it does from history: the form has the keyboard,
+    // so `3` would type in it.
+    follow(&mut app, "exo://maya@brightmoor.co/agent");
+    assert!(app.mail().agent_open());
+    assert_eq!(
+        app.mail().calendar_form(),
+        Some(true),
+        "the form is kept under the view"
+    );
+    app.press(Key::K, COMMAND);
+    app.type_text("Discard Event");
+    app.key(Key::Enter);
+    assert_eq!(app.mail().calendar_prompt(), Some("Discard this event?"));
+    assert!(app.mail().agent_open(), "the prompt is over the view");
+    // Escape is the prompt's Cancel, and nothing else's.
+    app.key(Key::Escape);
+    assert_eq!(
+        app.mail().calendar_prompt(),
+        None,
+        "Escape answers the prompt"
+    );
+    assert_eq!(
+        app.mail().calendar_form(),
+        Some(true),
+        "Cancel keeps the event"
+    );
+    assert!(app.mail().agent_open());
+    // The keyboard is back in the view's box, where it was.
+    app.key(Key::Escape);
+    assert!(app.mail().agent_open(), "Escape leaves the box");
+    app.key(Key::Escape);
+    assert!(!app.mail().agent_open(), "and then closes the view");
+    // The form is as it was left.
+    let (title, _) = app.mail().calendar_form_values().expect("the form");
+    assert_eq!(title, "Lunch with Lena");
 }
 
 #[test]
@@ -277,4 +376,88 @@ fn a_link_to_an_event_that_is_gone_says_so() {
         "the week on today"
     );
     assert_eq!(app.mail().calendar_details(), None);
+}
+
+#[test]
+fn a_link_to_an_event_that_is_gone_says_so_whatever_day_it_names() {
+    let mut app = start("agent-event-link-gone-day");
+    let url = exo::links::event_url(
+        "maya@brightmoor.co",
+        "maya@brightmoor.co_retired-offsite-2019",
+        date(2026, 11, 19),
+    );
+    let link = exo::links::parse(&url).expect("a link");
+    app.mail_mut().open_link(&link);
+    app.run_until("the toast", |app| app.mail().toast_text().is_some());
+    assert_eq!(
+        app.mail().toast_text(),
+        Some("That event isn't on the calendar any more.")
+    );
+    assert_eq!(
+        app.mail().calendar_week(),
+        Some(date(2026, 11, 17)),
+        "the week on today, not on the day of an event that isn't there"
+    );
+    assert_eq!(app.mail().calendar_details(), None);
+    // Nothing is left waiting for the event: the week it was said to be in shows no details.
+    follow(
+        &mut app,
+        "exo://maya@brightmoor.co/calendar/week/2026-11-19",
+    );
+    assert_eq!(app.mail().calendar_week(), Some(date(2026, 11, 19)));
+    assert_eq!(app.mail().calendar_details(), None);
+}
+
+#[test]
+fn an_event_s_link_with_a_day_the_event_has_left_finds_the_event() {
+    let mut app = start("agent-event-link-moved");
+    let key = calloway_key(&mut app);
+    // The link was written when the call was a week later.
+    let url = exo::links::event_url("maya@brightmoor.co", &key, date(2026, 11, 26));
+    let link = exo::links::parse(&url).expect("a link");
+    app.mail_mut().open_link(&link);
+    app.run_until("the event's details", |app| {
+        app.mail().calendar_details_key().is_some()
+    });
+    assert_eq!(
+        app.mail().calendar_week(),
+        Some(date(2026, 11, 19)),
+        "the day the event is on"
+    );
+    assert_eq!(app.mail().calendar_details_key(), Some(key));
+    assert_ne!(
+        app.mail().toast_text(),
+        Some("That event isn't on the calendar any more."),
+        "the event is on the calendar"
+    );
+}
+
+#[test]
+fn an_event_s_link_with_a_day_that_is_not_one_looks_for_the_event() {
+    let mut app = start("agent-event-link-bad-day");
+    let key = calloway_key(&mut app);
+    let url = exo::links::event_url("maya@brightmoor.co", &key, date(2026, 11, 19));
+    let path = url.split('?').next().expect("a path");
+    // A year no calendar has, a year before year 0, and words.
+    for day in ["12026-11-19", "-002026-11-19", "next thursday"] {
+        let link = exo::links::parse(&format!("{path}?day={day}")).expect("a link");
+        app.mail_mut().open_link(&link);
+        app.run_until("the event's details", |app| {
+            app.mail().calendar_details_key().is_some()
+        });
+        assert_eq!(
+            app.mail().calendar_week(),
+            Some(date(2026, 11, 19)),
+            "{day:?}"
+        );
+        assert_eq!(
+            app.mail().calendar_details_key(),
+            Some(key.clone()),
+            "{day:?}"
+        );
+        // Back to Mail for the next one.
+        app.key(Key::Escape);
+        app.key(Key::Num1);
+        assert_eq!(app.mail().calendar_week(), None, "{day:?}");
+    }
 }

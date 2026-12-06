@@ -593,19 +593,32 @@ pub(crate) fn title(name: &str, count: Option<&str>, who: &str) -> String {
     }
 }
 
-/// What a tab on the Agent view is called.
+/// What a tab on the Agent view is called while it has no chat's title to go by.
 const AGENT_TITLE: &str = "Agent";
 
+/// The title of a tab on the Agent view: `{chat} - {who}` for the chat it shows, by the chat's
+/// title, and `Agent - {who}` for a new chat, a chat the store hasn't listed yet and a chat
+/// without a title.
+fn agent_tab_title(chat: Option<&str>, who: &str) -> String {
+    let name = chat
+        .map(str::trim)
+        .filter(|chat| !chat.is_empty())
+        .unwrap_or(AGENT_TITLE);
+    title(name, None, who)
+}
+
 /// The title of a tab not on screen at `route` in `account`, from the account's latest labels
-/// and counts, as its page would keep it. `who` is what it ends with. None for the week view,
-/// which keeps the title it had.
+/// and counts, as its page would keep it. `who` is what it ends with. None for the week view
+/// and for the Agent view on a chat, whose title only its page knows: they keep the title they
+/// had.
 pub(crate) fn parked_title(account: &Account, route: &Route, who: &str) -> Option<String> {
     let name = match &route.view {
         View::Week(_) => return None,
         View::Search(Some(query)) => return Some(title(&format!("Search: {query}"), None, who)),
         View::Search(None) => return Some(title("Search", None, who)),
         View::Snippets => return Some(title("Snippets", None, who)),
-        View::Agent(_) => return Some(title(AGENT_TITLE, None, who)),
+        View::Agent(Some(_)) => return None,
+        View::Agent(None) => return Some(agent_tab_title(None, who)),
         View::List => route
             .list
             .clone()
@@ -746,7 +759,8 @@ impl crate::Mail {
 
     /// What the tab says. With several accounts it names the account, and with one, Exo. While
     /// searching, the search names it, without a count. See Your Week names the week
-    /// (`📆 {week} - {who}`), with no count, and the Agent view is `Agent - {who}`.
+    /// (`📆 {week} - {who}`), with no count, and the Agent view names the chat it shows
+    /// (`{chat} - {who}`), or is `Agent - {who}` on a new chat.
     pub(crate) fn tab_title(&self) -> String {
         let name = match (&self.search, self.search_query()) {
             (Some(_), Some(query)) => format!("Search: {query}"),
@@ -767,7 +781,7 @@ impl crate::Mail {
         };
         // The Agent view names the tab, over whatever list is under it.
         if self.agent.open {
-            return title(AGENT_TITLE, None, who);
+            return agent_tab_title(self.agent_title().as_deref(), who);
         }
         let count = if self.search.is_some() {
             None
@@ -930,6 +944,21 @@ mod tests {
         assert_eq!(restored.route(3), Some(week));
         assert!(matches!(parked, Parked::Route(route) if route == on_screen));
         assert!(restored.find("b") == Some(1) && restored.shows("b") && !restored.shows("a"));
+    }
+
+    #[test]
+    fn a_tab_on_the_agent_view_is_named_for_the_chat_it_shows() {
+        assert_eq!(
+            agent_tab_title(Some("Figma renewals since 2023"), "Exo"),
+            "Figma renewals since 2023 - Exo"
+        );
+        assert_eq!(
+            agent_tab_title(Some("Who is waiting on me?"), "maya@brightmoor.co"),
+            "Who is waiting on me? - maya@brightmoor.co"
+        );
+        // A new chat, or one the store hasn't listed yet, and a chat without a title.
+        assert_eq!(agent_tab_title(None, "Exo"), "Agent - Exo");
+        assert_eq!(agent_tab_title(Some(" \n"), "Exo"), "Agent - Exo");
     }
 
     #[test]

@@ -325,6 +325,29 @@ impl crate::Mail {
         }
     }
 
+    /// What of the calendar's has the keyboard over the Agent view while that is up: its prompt,
+    /// Calendar Settings and the form's Custom repeat dialog, which are drawn over the view as
+    /// they are over the week. The event form itself is part of the page under the view: it
+    /// isn't drawn while the view is up, and has the keyboard again when the view closes.
+    pub(crate) fn calendar_region_over_agent(&self) -> Option<Region> {
+        if !self.agent_open() {
+            None
+        } else if self.calendar.prompt.is_some() {
+            Some(Region::Alert)
+        } else if self.calendar.options_open {
+            Some(Region::Dialog)
+        } else if self
+            .calendar
+            .form
+            .as_ref()
+            .is_some_and(|form| form.custom.is_some())
+        {
+            Some(Region::CalendarCreate)
+        } else {
+            None
+        }
+    }
+
     /// `CopyTooltip`'s copy: `text` on the clipboard, and its confirmation with the text cut at
     /// 80 characters.
     pub(super) fn calendar_copy(&mut self, ctx: &egui::Context, text: String) {
@@ -753,27 +776,26 @@ impl crate::Mail {
     }
 
     /// Opens the event an event link names (`exo://{email}/calendar/event/{key}`): the week view
-    /// on its day, with its details up once the event shows. With `day`, the link's own, that's
-    /// the day. Without one the event is looked for among the events on screen and then in the
-    /// store, 60 days either side of today. An event that isn't found opens the week on today
-    /// and says so.
+    /// on its day, with its details up once the event shows. The event is looked for among the
+    /// events on screen, and then in the store: on `day`, the link's own, when it has one, and
+    /// 60 days either side of today. The link's day is the day the week opens on only while the
+    /// event is on it, since the event may have moved since the link was written. An event that
+    /// isn't found opens the week on today and says so, whatever day the link names.
     pub(crate) fn calendar_open_event_link(&mut self, key: &str, day: Option<Date>) {
         let now = self.now.clone();
-        // What's on screen says when the event ends, to scroll its end into view.
         let shown = self
             .calendar_events(&now, None)
             .into_iter()
             .find(|event| event.key == key);
-        if let Some(day) = day {
-            let end_hour = shown.map_or(0, |event| event.end.hour());
-            return self.calendar_open_event(key.to_owned(), day, end_hour);
-        }
         if let Some(event) = shown {
-            return self.calendar_open_event(key.to_owned(), event.start.date(), event.end.hour());
+            let found = (event.start.date(), last_day(&event), event.end.hour());
+            return self.calendar_event_link_found(key.to_owned(), day, Some(found));
         }
         let today = now.date();
-        let days = today.saturating_sub(EVENT_LINK_DAYS.days())
+        let around = today.saturating_sub(EVENT_LINK_DAYS.days())
             ..today.saturating_add((EVENT_LINK_DAYS + 1).days());
+        // The link's day first: it may be further off than the days around today.
+        let on_day = day.map(|day| day..day.saturating_add(1.days()));
         let calendars = self
             .account
             .settings()
@@ -782,26 +804,46 @@ impl crate::Mail {
         let (email, tz) = (self.account.email().to_owned(), now.time_zone().clone());
         let (key, ui) = (key.to_owned(), self.ui_sender());
         self.account.runtime().spawn(async move {
-            let found = match store.events(&calendars, days, &tz).await {
-                Ok(events) => events
-                    .iter()
-                    .filter_map(|stored| Event::new(stored, None, &BTreeMap::new(), &email, &tz))
-                    .find(|event| event.key == key)
-                    .map(|event| (event.start.date(), event.end.hour())),
-                Err(error) => {
-                    log::warn!("reading the events an event link might name: {error}");
-                    None
+            let mut found = None;
+            for days in on_day.into_iter().chain(std::iter::once(around)) {
+                match store.events(&calendars, days, &tz).await {
+                    Ok(events) => {
+                        found = events
+                            .iter()
+                            .filter_map(|stored| {
+                                Event::new(stored, None, &BTreeMap::new(), &email, &tz)
+                            })
+                            .find(|event| event.key == key)
+                            .map(|event| (event.start.date(), last_day(&event), event.end.hour()));
+                    }
+                    Err(error) => {
+                        log::warn!("reading the events an event link might name: {error}");
+                    }
                 }
-            };
-            ui.send(move |mail| mail.calendar_event_link_found(key, found));
+                if found.is_some() {
+                    break;
+                }
+            }
+            ui.send(move |mail| mail.calendar_event_link_found(key, day, found));
         });
     }
 
-    /// What the store said of an event link without a day: the event `key`'s day and the hour
-    /// it ends at, or nothing when it has no such event.
-    fn calendar_event_link_found(&mut self, key: String, found: Option<(Date, i8)>) {
+    /// What was found of the event `key` an event link names: its first and last days and the
+    /// hour it ends at, or nothing when the calendar has no such event. The week opens
+    /// on `day`, the link's own, while the event is on that day, and else on the day it starts.
+    fn calendar_event_link_found(
+        &mut self,
+        key: String,
+        day: Option<Date>,
+        found: Option<(Date, Date, i8)>,
+    ) {
         match found {
-            Some((day, end_hour)) => self.calendar_open_event(key, day, end_hour),
+            Some((start, end, end_hour)) => {
+                let on = day
+                    .filter(|day| (start..=end).contains(day))
+                    .unwrap_or(start);
+                self.calendar_open_event(key, on, end_hour);
+            }
             None => {
                 let today = self.now.date();
                 self.calendar_open_week(today);
@@ -1340,6 +1382,17 @@ impl crate::Mail {
             }
             None => form.give_up_keyboard(&ctx),
         }
+    }
+}
+
+/// The last day `event` is on: the day before its end when it ends as a day starts, as an
+/// all-day event does.
+fn last_day(event: &Event) -> Date {
+    let end = event.end.date();
+    if event.end > event.start && event.end.time() == jiff::civil::Time::midnight() {
+        end.yesterday().unwrap_or(end)
+    } else {
+        end
     }
 }
 

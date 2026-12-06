@@ -2,12 +2,27 @@
 //!
 //! [`parse`] reads an answer's text (what [`cite::split`](super::cite::split) left between the
 //! citations) into [`Block`]s of [`Inline`]s: paragraphs, one level of lists, fenced code, bold,
-//! italics, inline code and links to `http`, `https`, `mailto` and `exo` addresses. A heading is
-//! a bold paragraph. Everything else (tables, images, HTML, a link anywhere else) is shown as
-//! its plain text, and a marker that is never closed is shown as written.
+//! italics, inline code and links to `http`, `https` and `mailto` addresses. A heading is a bold
+//! paragraph. Everything else (tables, images, HTML, a link anywhere else) is shown as its plain
+//! text, and a marker that is never closed is shown as written.
 //!
 //! Nothing here interprets what it reads beyond those marks, and no input makes it panic: the
-//! text is the model's, written after reading the user's mail.
+//! text is the model's, written after reading the user's mail, so a mail's sender may have had
+//! a hand in it. Three things follow.
+//!
+//! - **A link is held to what it shows.** None goes into Exo itself (`exo:`): a link there
+//!   switches account or opens a setting when it is clicked, and the cards are how an answer
+//!   points into the app. A link to the web goes to a host written in ASCII letters, digits,
+//!   dots and hyphens, with no user name before it, so no look-alike letter and no
+//!   `google.com@…` passes. A link whose text names one place while its address is another says
+//!   its address, and every link carries its `host` for the view to show.
+//! - **Nothing unseen is kept.** The characters that turn the direction text runs in, and those
+//!   of no width, are removed before anything is read ([`clean`]).
+//! - **Reading takes time in proportion to the text's length**, whatever it holds: an answer may
+//!   be a megabyte of opening marks that are never closed. Where a closing mark stands is found
+//!   once and remembered (`Marks`).
+
+use std::borrow::Cow;
 
 /// A run of an answer's text within a block.
 #[derive(Clone, PartialEq, Eq)]
@@ -22,10 +37,15 @@ pub(crate) enum Inline {
     Code(String),
     /// `[text](url)`, to an address that may be opened.
     Link {
-        /// What the link says.
+        /// What the link says. Where that names a place other than the one the link goes to, it
+        /// is the address itself.
         text: String,
-        /// Where it goes: an `http`, `https`, `mailto` or `exo` address.
+        /// Where it goes: an `http`, `https` or `mailto` address.
         url: String,
+        /// The place it goes to, in lower case, for the view to show beside what it says: the
+        /// host of an `http` or `https` address, without its port, or whom a `mailto` one
+        /// writes to.
+        host: String,
     },
 }
 
@@ -94,6 +114,7 @@ enum Open {
 
 /// `text` as blocks, in order.
 pub(crate) fn parse(text: &str) -> Vec<Block> {
+    let text = clean(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut blocks = Vec::new();
     let mut open = Open::Nothing;
@@ -155,6 +176,28 @@ pub(crate) fn parse(text: &str) -> Vec<Block> {
     }
     close(&mut open, &mut blocks);
     blocks
+}
+
+/// `text` without the characters that are never seen and change what is: those that turn the
+/// direction text runs in (U+202A to U+202E and U+2066 to U+2069), with which a file named
+/// `lease` + U+202E + `fdp.exe` reads as `leaseexe.pdf`, and those of no width (U+200B to
+/// U+200D, and U+FEFF), with which one word passes for another. Text in a script that runs
+/// right to left is kept as it is. For everything shown that someone else wrote: an answer, and
+/// a card's sender, subject and title.
+pub(crate) fn clean(text: &str) -> Cow<'_, str> {
+    if text.contains(is_unseen) {
+        Cow::Owned(text.chars().filter(|c| !is_unseen(*c)).collect())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Whether `c` is one of the characters [`clean`] removes.
+fn is_unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200D}' | '\u{FEFF}'
+    )
 }
 
 /// The text of `blocks` without its marks, a block or a list's item to a line. For tests, and
@@ -261,16 +304,18 @@ fn list_item(line: &str) -> Option<(bool, &str)> {
 
 /// `text` as inlines.
 fn inlines(text: &str) -> Vec<Inline> {
+    let mut marks = Marks::of(text);
     let mut out = Vec::new();
     let mut plain = String::new();
-    let mut rest = text;
-    // The character before `rest`, which says whether a `_` is inside a word.
+    // How far `text` has been read.
+    let mut at = 0;
+    // The character before `at`, which says whether a `_` is inside a word.
     let mut before = None;
-    while let Some(next) = rest.chars().next() {
-        let Some((inline, taken)) = marked(rest, before) else {
+    while let Some(next) = text[at..].chars().next() {
+        let Some((inline, taken)) = marks.marked(at, before) else {
             plain.push(next);
             before = Some(next);
-            rest = &rest[next.len_utf8()..];
+            at += next.len_utf8();
             continue;
         };
         match inline {
@@ -282,8 +327,8 @@ fn inlines(text: &str) -> Vec<Inline> {
                 out.push(other);
             }
         }
-        before = rest[..taken].chars().next_back();
-        rest = &rest[taken..];
+        before = text[at..at + taken].chars().next_back();
+        at += taken;
     }
     if !plain.is_empty() {
         out.push(Inline::Text(plain));
@@ -291,54 +336,197 @@ fn inlines(text: &str) -> Vec<Inline> {
     out
 }
 
-/// What `rest` starts with, if it starts with something marked, and how many bytes of `rest` it
-/// takes. `before` is the character before `rest`.
-fn marked(rest: &str, before: Option<char>) -> Option<(Inline, usize)> {
-    match rest.chars().next()? {
-        // An escaped mark is the mark, as text.
-        '\\' => {
-            let escaped = rest[1..]
-                .chars()
-                .next()
-                .filter(char::is_ascii_punctuation)?;
-            Some((Inline::Text(escaped.to_string()), 1 + escaped.len_utf8()))
+/// Where a character next stands in a text, remembered from one search to the next. The
+/// searches start further and further on, so each stretch of the text is read once for all of
+/// them: a thousand `[` before one `]` find it once, and a thousand with none after them learn
+/// that once.
+struct Next {
+    /// The character.
+    mark: char,
+    /// Where the last search started, and what it found.
+    known: Option<(usize, Option<usize>)>,
+}
+
+impl Next {
+    /// Nothing known yet of where `mark` stands.
+    const fn of(mark: char) -> Self {
+        Self { mark, known: None }
+    }
+
+    /// Where the mark first stands in `text` at or after `from`.
+    fn after(&mut self, text: &str, from: usize) -> Option<usize> {
+        if let Some((asked, found)) = self.known
+            && asked <= from
+        {
+            match found {
+                // None from there on, so none from here on.
+                None => return None,
+                Some(found) if found >= from => return Some(found),
+                Some(_) => {}
+            }
         }
-        '`' => code(rest),
-        '*' => starred(rest),
-        '_' => underlined(rest, before),
-        '[' => {
-            let (text, url, taken) = bracketed(rest)?;
-            let inline = if may_open(url) {
-                Inline::Link {
-                    text,
-                    url: url.to_owned(),
-                }
-            } else {
-                Inline::Text(text)
-            };
-            Some((inline, taken))
-        }
-        // An image is what it is called.
-        '!' => {
-            let (text, _, taken) = bracketed(&rest[1..])?;
-            Some((Inline::Text(text), 1 + taken))
-        }
-        _ => None,
+        let found = text[from..].find(self.mark).map(|found| from + found);
+        self.known = Some((from, found));
+        found
     }
 }
 
-/// Inline code at the start of `rest`: a run of backticks, the code, and the same run again.
-fn code(rest: &str) -> Option<(Inline, usize)> {
-    let body = rest.trim_start_matches('`');
-    let ticks = rest.len() - body.len();
-    let end = body.find(&rest[..ticks])?;
-    let inside = &body[..end];
-    if inside.trim().is_empty() {
-        return None;
+/// The runs of backticks in a text.
+struct Ticks {
+    /// Where each run starts and ends, in order.
+    runs: Vec<(usize, usize)>,
+    /// For each run, the length of the longest run after it.
+    longest_after: Vec<usize>,
+    /// The first run that ends after where the text was last read from.
+    cursor: usize,
+}
+
+impl Ticks {
+    /// The runs of backticks in `text`.
+    fn of(text: &str) -> Self {
+        let mut runs = Vec::new();
+        let mut at = 0;
+        while let Some(found) = text[at..].find('`') {
+            let start = at + found;
+            let length = text[start..]
+                .bytes()
+                .take_while(|byte| *byte == b'`')
+                .count();
+            runs.push((start, start + length));
+            at = start + length;
+        }
+        let mut longest_after = vec![0; runs.len()];
+        let mut longest = 0;
+        for (index, (start, end)) in runs.iter().enumerate().rev() {
+            longest_after[index] = longest;
+            longest = longest.max(end - start);
+        }
+        Self {
+            runs,
+            longest_after,
+            cursor: 0,
+        }
     }
-    // Between longer runs the code is padded, so that it may start or end with a backtick.
-    let inside = if ticks > 1 { inside.trim() } else { inside };
-    Some((Inline::Code(inside.to_owned()), ticks + end + ticks))
+}
+
+/// A text being read as inlines, and what is known so far of where its closing marks stand.
+/// Every search for one goes through here, so that reading the text takes time in proportion to
+/// its length however many of its marks are never closed.
+struct Marks<'a> {
+    /// The text.
+    text: &'a str,
+    /// Where a `]` next stands.
+    bracket: Next,
+    /// Where a `)` next stands.
+    parenthesis: Next,
+    /// The text's runs of backticks, once it is known to have one.
+    ticks: Option<Ticks>,
+}
+
+impl<'a> Marks<'a> {
+    /// `text`, with nothing known of its marks yet.
+    const fn of(text: &'a str) -> Self {
+        Self {
+            text,
+            bracket: Next::of(']'),
+            parenthesis: Next::of(')'),
+            ticks: None,
+        }
+    }
+
+    /// What the text has at `at`, if something marked starts there, and how many bytes it
+    /// takes. `before` is the character before `at`.
+    fn marked(&mut self, at: usize, before: Option<char>) -> Option<(Inline, usize)> {
+        let text = self.text;
+        let rest = &text[at..];
+        match rest.chars().next()? {
+            // An escaped mark is the mark, as text.
+            '\\' => {
+                let escaped = rest[1..]
+                    .chars()
+                    .next()
+                    .filter(char::is_ascii_punctuation)?;
+                Some((Inline::Text(escaped.to_string()), 1 + escaped.len_utf8()))
+            }
+            '`' => self.code(at),
+            '*' => starred(rest),
+            '_' => underlined(rest, before),
+            '[' => {
+                let (said, url, taken) = self.bracketed(at)?;
+                Some((link(said, url), taken))
+            }
+            // An image is what it is called.
+            '!' => {
+                let (said, _, taken) = self.bracketed(at + 1)?;
+                Some((Inline::Text(said), 1 + taken))
+            }
+            _ => None,
+        }
+    }
+
+    /// Inline code at `at`, where a backtick stands: the backticks from there to the end of
+    /// their run, the code, and as many backticks again. Backticks that are closed with nothing
+    /// between them but white space are text, the whole run of them.
+    fn code(&mut self, at: usize) -> Option<(Inline, usize)> {
+        let text = self.text;
+        let ticks = self.ticks.get_or_insert_with(|| Ticks::of(text));
+        while ticks
+            .runs
+            .get(ticks.cursor)
+            .is_some_and(|(_, end)| *end <= at)
+        {
+            ticks.cursor += 1;
+        }
+        let (_, opened_end) = *ticks.runs.get(ticks.cursor)?;
+        let count = opened_end.checked_sub(at)?;
+        // No run after this one is as long, so nothing closes it.
+        if *ticks.longest_after.get(ticks.cursor)? < count {
+            return None;
+        }
+        let (close, _) = *ticks
+            .runs
+            .get(ticks.cursor + 1..)?
+            .iter()
+            .find(|(start, end)| end - start >= count)?;
+        let inside = text.get(opened_end..close)?;
+        if inside.trim().is_empty() {
+            return Some((Inline::Text(text.get(at..opened_end)?.to_owned()), count));
+        }
+        // Between longer runs the code is padded, so that it may start or end with a backtick.
+        let inside = if count > 1 { inside.trim() } else { inside };
+        Some((Inline::Code(inside.to_owned()), close + count - at))
+    }
+
+    /// `[text](address)` at `at`: what it says without its marks (its address, if it says
+    /// nothing), its address without a title, and how many bytes it takes.
+    fn bracketed(&mut self, at: usize) -> Option<(String, &'a str, usize)> {
+        let text = self.text;
+        if !text.get(at..)?.starts_with('[') {
+            return None;
+        }
+        let label_from = at + 1;
+        let label_end = self.bracket.after(text, label_from)?;
+        let target_from = label_end + 2;
+        if !text[label_end + 1..].starts_with('(') {
+            return None;
+        }
+        let target_end = self.parenthesis.after(text, target_from)?;
+        let url = text[target_from..target_end]
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        let said = text_of(&inlines(&text[label_from..label_end]));
+        let said = if said.trim().is_empty() {
+            url.to_owned()
+        } else {
+            said
+        };
+        if said.is_empty() {
+            return None;
+        }
+        // Through the closing parenthesis.
+        Some((said, url, target_end + 1 - at))
+    }
 }
 
 /// Bold or italics at the start of `rest`, which starts with a `*`.
@@ -401,40 +589,113 @@ fn closed<'a>(body: &'a str, marker: &str) -> Option<&'a str> {
     fits.then_some(inside)
 }
 
-/// `[text](address)` at the start of `rest`: what it says without its marks (its address, if it
-/// says nothing), its address without a title, and how many bytes of `rest` it takes.
-fn bracketed(rest: &str) -> Option<(String, &str, usize)> {
-    let body = rest.strip_prefix('[')?;
-    let label_end = body.find(']')?;
-    let target = body[label_end + 1..].strip_prefix('(')?;
-    let target_end = target.find(')')?;
-    let url = target[..target_end].split_whitespace().next().unwrap_or("");
-    let said = text_of(&inlines(&body[..label_end]));
-    let text = if said.trim().is_empty() {
-        url.to_owned()
-    } else {
-        said
-    };
-    if text.is_empty() {
-        return None;
+/// The link that says `said` and goes to `url`, or `said` alone when `url` is nowhere a link
+/// may go.
+fn link(said: String, url: &str) -> Inline {
+    match host_of(url) {
+        Some(host) => Inline::Link {
+            text: label(said, url, &host),
+            url: url.to_owned(),
+            host,
+        },
+        None => Inline::Text(said),
     }
-    // The two brackets, the label, the two parentheses and what is between them.
-    Some((text, url, label_end + target_end + 4))
 }
 
-/// Whether a link to `url` may be opened: an `http`, `https` or `exo` address with a host, or a
-/// `mailto` one. Anything else (`javascript:`, `file:`, a path) is shown as the link's text.
-fn may_open(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once(':') else {
-        return false;
-    };
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
+/// The place a link to `url` goes to, in lower case, if the link may be opened: the host of an
+/// `http` or `https` address, or whom a `mailto` address writes to. Anything else
+/// (`javascript:`, `file:`, `exo:`, a path) is shown as the link's text, and so is an address on
+/// the web that isn't plainly what it shows:
+///
+/// - one with a user name before its host, as in `https://accounts.google.com@example.net`,
+///   which goes to `example.net`;
+/// - one whose host has anything in it but ASCII letters, digits, dots and hyphens, which
+///   leaves out every letter of another script that looks like one of these, and the two
+///   characters that lower-casing or upper-casing turns into `s` and `k` (U+017F, U+212A). The
+///   host is checked as it is written, before its case is changed;
+/// - one with a backslash, which some programs read as a `/` and others don't.
+fn host_of(url: &str) -> Option<String> {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
     }
-    match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" | "exo" => rest.len() > 2 && rest.starts_with("//"),
-        "mailto" => !rest.is_empty(),
-        _ => false,
+    let (scheme, rest) = url.split_once(':')?;
+    if scheme.eq_ignore_ascii_case("mailto") {
+        let to = rest.split('?').next().unwrap_or(rest);
+        return (!to.is_empty()).then(|| to.to_ascii_lowercase());
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let rest = rest.strip_prefix("//")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('@') {
+        return None;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            let numbered =
+                (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
+            if !numbered {
+                return None;
+            }
+            host
+        }
+        None => authority,
+    };
+    let named = host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    named.then(|| host.to_ascii_lowercase())
+}
+
+/// What a link to `url`, at `host`, says: `said`, unless a word of it names a place that isn't
+/// where the link goes, as in `[https://accounts.google.com](https://example.net)`. Then it
+/// says its address, so that what is read is where a click leads.
+fn label(said: String, url: &str, host: &str) -> String {
+    let elsewhere = said.split_whitespace().any(|word| {
+        let word = word.trim_matches(|c: char| c.is_ascii_punctuation());
+        names_a_place(word) && !is_place(word, url, host)
+    });
+    if elsewhere { url.to_owned() } else { said }
+}
+
+/// Whether `word` reads as an address or a host: it has `://` in it, starts with `www.`, or has
+/// a part that ends as a domain does, in a dot and two or more letters (`figma.com`,
+/// `billing@figma.com`, and `lease.pdf` too, which can't be told from one).
+fn names_a_place(word: &str) -> bool {
+    word.contains("://")
+        || without_www(word).len() < word.len()
+        || word.split(['/', '?', '#', ':']).any(|part| {
+            part.rsplit_once('.').is_some_and(|(name, ending)| {
+                !name.is_empty()
+                    && ending.chars().count() >= 2
+                    && ending.chars().all(char::is_alphabetic)
+            })
+        })
+}
+
+/// Whether `word`, which reads as an address or a host, is where a link to `url` at `host`
+/// goes: it is the address itself, or its host is the link's, with or without `www.`. Only
+/// ASCII letters are matched without regard to case, so a letter that merely looks like one, or
+/// lower-cases to one, never matches.
+fn is_place(word: &str, url: &str, host: &str) -> bool {
+    if word.eq_ignore_ascii_case(url.trim_end_matches(|c: char| c.is_ascii_punctuation())) {
+        return true;
+    }
+    let named = word.split_once("://").map_or(word, |(_, rest)| rest);
+    let named = named.split(['/', '?', '#', ':']).next().unwrap_or(named);
+    without_www(named).eq_ignore_ascii_case(without_www(host))
+}
+
+/// `host` without a `www.` at its start.
+fn without_www(host: &str) -> &str {
+    match host.get(..4) {
+        Some(start) if start.eq_ignore_ascii_case("www.") => &host[4..],
+        _ => host,
     }
 }
 
@@ -454,10 +715,20 @@ mod tests {
         Inline::Italic(vec![text(said)])
     }
 
+    /// A link that says `said` and goes to `url`, with the host `url` has.
     fn link(said: &str, url: &str) -> Inline {
         Inline::Link {
             text: said.to_owned(),
             url: url.to_owned(),
+            host: host_of(url).expect("an address a link may go to"),
+        }
+    }
+
+    /// The place the link `written` is goes to, as the view shows it.
+    fn host(written: &str) -> String {
+        match one(written).as_slice() {
+            [Inline::Link { host, .. }] => host.clone(),
+            other => panic!("not one link: {other:?}"),
         }
     }
 
@@ -600,24 +871,37 @@ mod tests {
                 text("."),
             ]
         );
+        // A run that nothing as long closes is text, and what is left of it may still open:
+        // here its second backtick does, and then what follows an escaped one.
+        assert_eq!(
+            one("``from:lena` end"),
+            vec![
+                text("`"),
+                Inline::Code("from:lena".to_owned()),
+                text(" end"),
+            ]
+        );
+        assert_eq!(
+            one("\\```is:unread``` end"),
+            vec![
+                text("`"),
+                Inline::Code("is:unread".to_owned()),
+                text("` end"),
+            ]
+        );
     }
 
     #[test]
     fn links_keep_their_text_and_address() {
         assert_eq!(
             one(
-                "See [the lease](https://ortizproperty.com/lease?id=7), mail [Lena](mailto:lena@ortizproperty.com) or open [the thread](exo://maya@brightmoor.co/thread/18c2a91f0b3d77e4)."
+                "See [the lease](https://ortizproperty.com/lease?id=7) or mail [Lena](mailto:lena@ortizproperty.com)."
             ),
             vec![
                 text("See "),
                 link("the lease", "https://ortizproperty.com/lease?id=7"),
-                text(", mail "),
+                text(" or mail "),
                 link("Lena", "mailto:lena@ortizproperty.com"),
-                text(" or open "),
-                link(
-                    "the thread",
-                    "exo://maya@brightmoor.co/thread/18c2a91f0b3d77e4"
-                ),
                 text("."),
             ]
         );
@@ -633,6 +917,304 @@ mod tests {
                 link("http://figma.com", "http://figma.com"),
             ]
         );
+        // Every link carries the place it goes to, in lower case and without its port, for the
+        // view to show.
+        assert_eq!(
+            host("[the lease](https://ortizproperty.com/lease?id=7)"),
+            "ortizproperty.com"
+        );
+        assert_eq!(
+            host("[Figma's page](HTTPS://WWW.Figma.com:8443/billing#plan)"),
+            "www.figma.com"
+        );
+        assert_eq!(host("[here](http://figma.com?plan=pro)"), "figma.com");
+        assert_eq!(
+            host("[Lena](MAILTO:Lena@OrtizProperty.com?subject=Lease)"),
+            "lena@ortizproperty.com"
+        );
+    }
+
+    #[test]
+    fn a_link_into_the_app_is_only_its_text() {
+        // Each of these does something when it is clicked: opens a setting, switches to another
+        // account, starts a search. An answer points into the app with its cards.
+        for address in [
+            "exo://deeplink/emoji-settings",
+            "exo://deeplink/split-library?role=sales",
+            "EXO:///deeplink/reminder-settings/",
+            "exo://maya%40brightmoor.co/deeplink/split-library?role=sales",
+            "exo://maya@brightmoor.co/thread/18c2a91f0b3d77e4",
+            "exo://tom@northwind-supply.com/inbox",
+            "exo://tom@northwind-supply.com/search/from%3Alena",
+            "exo://maya@brightmoor.co/agent/7f3a9c2e41d05b68",
+            "exo://maya@brightmoor.co/calendar/event/maya%40brightmoor.co_4k2j9?day=2026-12-08",
+            "exo://agent",
+            "exo:deeplink/emoji-settings",
+            "Exo://label/sent",
+        ] {
+            assert_eq!(
+                one(&format!("Open [the renewal]({address}) now.")),
+                vec![text("Open the renewal now.")],
+                "{address}"
+            );
+            assert_eq!(host_of(address), None, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_link_whose_text_names_another_place_says_its_address() {
+        // What each says is somewhere its address isn't, so it says its address.
+        for (said, address) in [
+            (
+                "https://accounts.google.com",
+                "https://accounts-google.security-check.net/signin",
+            ),
+            (
+                "https://accounts.google.com/signin",
+                "https://security-check.net/accounts.google.com/signin",
+            ),
+            ("www.figma.com", "https://figma-billing.net/pay"),
+            ("figma.com", "https://figma-billing.net"),
+            (
+                "Figma.com/billing",
+                "https://figma.com.billing-notices.net/",
+            ),
+            (
+                "Sign in at accounts.google.com to keep your plan",
+                "https://security-check.net",
+            ),
+            ("(figma.com).", "http://billing-notices.net"),
+            ("note:accounts.google.com", "https://security-check.net"),
+            (
+                "https://figma.com@billing-notices.net",
+                "https://billing-notices.net",
+            ),
+            ("billing@figma.com", "mailto:billing@figma-payments.net"),
+            ("figma.com", "mailto:billing@figma-payments.net"),
+            // The `о`s are Cyrillic, and the `K` is the Kelvin sign.
+            ("g\u{43e}\u{43e}gle.com", "https://google.com"),
+            ("\u{212a}raken.com", "https://kraken.com"),
+            ("account\u{17f}.google.com", "https://accounts.google.com"),
+            // A file's name can't be told from a host.
+            (
+                "lease_renewal.pdf",
+                "https://ortizproperty.com/files/lease_renewal.pdf",
+            ),
+        ] {
+            assert_eq!(
+                one(&format!("[{said}]({address})")),
+                vec![link(address, address)],
+                "{said}"
+            );
+        }
+        // What each says is where it goes, or names no place at all, so it is kept.
+        for (said, address) in [
+            ("figma.com", "https://www.figma.com/billing"),
+            ("www.Figma.com", "https://figma.com/billing"),
+            ("https://figma.com/billing", "https://figma.com/billing"),
+            ("http://FIGMA.com", "HTTPS://figma.COM:8443/billing"),
+            ("See figma.com/pricing.", "https://figma.com/billing"),
+            ("lena@ortizproperty.com", "mailto:lena@ortizproperty.com"),
+            (
+                "mailto:lena@ortizproperty.com",
+                "mailto:lena@ortizproperty.com",
+            ),
+            ("Figma's billing page", "https://figma.com/billing"),
+            (
+                "e.g. the 2.5 plan, due Dec. 14",
+                "https://figma.com/billing",
+            ),
+            ("Lena wrote back.", "https://ortizproperty.com/lease"),
+        ] {
+            assert_eq!(
+                one(&format!("[{said}]({address})")),
+                vec![link(said, address)],
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_with_a_user_or_a_lookalike_host_is_only_its_text() {
+        for address in [
+            // A user name before the host: these go to `security-check.net`.
+            "https://accounts.google.com@security-check.net/signin",
+            "https://accounts.google.com:443@security-check.net",
+            "http://maya:hunter2@figma.com/billing",
+            "https://figma.com\\@security-check.net/",
+            "https://figma.com\\billing",
+            // Hosts with letters that only look like ASCII: Cyrillic `о`, the long s that
+            // upper-cases to `S`, and the Kelvin sign that lower-cases to `k`.
+            "https://g\u{43e}\u{43e}gle.com/",
+            "https://account\u{17f}.google.com/",
+            "https://\u{212a}raken.com/",
+            "https://figma.com\u{2024}security-check.net/",
+            "https://ortizproperty\u{ff0e}com/",
+            "http\u{17f}://figma.com/",
+            // And hosts that are no host.
+            "https://figma.com%2Fbilling.security-check.net/",
+            "https://[::1]/",
+            "https://figma.com:pay/",
+            "https://figma.com:/",
+            "https://figma.com:123456/",
+            "https://:443/",
+            "https://-figma.com/",
+            "https://.figma.com/",
+            "https:///figma.com",
+            "https://",
+            "https:/figma.com",
+            "mailto:",
+            "mailto:?subject=Renewal",
+        ] {
+            assert_eq!(host_of(address), None, "{address}");
+            let shown = parse(&format!("Pay [Figma billing]({address}) today."));
+            assert_eq!(
+                shown,
+                vec![paragraph("Pay Figma billing today.")],
+                "{address}"
+            );
+        }
+        // The same hosts written plainly are links.
+        for address in [
+            "https://accounts.google.com/signin",
+            "http://figma.com:8080/billing",
+            "https://xn--ggle-55da.com/",
+            "https://billing-notices.figma.com",
+            "https://192.168.1.20/",
+        ] {
+            assert_eq!(
+                one(&format!("[Figma billing]({address})")),
+                vec![link("Figma billing", address)],
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn unseen_characters_are_removed() {
+        // The file's name is written to read as `leaseexe.pdf`. It is shown as it is spelled.
+        assert_eq!(
+            parse(
+                "Lena sent `lease\u{202e}fdp.exe` and **the\u{200b} in\u{2066}voice\u{2069}**, see [the\u{200d} lease\u{feff}](https://ortizproperty.com/\u{202e}lease).\n\n- lease\u{202d}fdp.exe\u{202c}\n\n```\nopen\u{202a} lease\u{202b}fdp.exe\u{200c}\n```"
+            ),
+            vec![
+                Block::Paragraph(vec![
+                    text("Lena sent "),
+                    Inline::Code("leasefdp.exe".to_owned()),
+                    text(" and "),
+                    bold("the invoice"),
+                    text(", see "),
+                    link("the lease", "https://ortizproperty.com/lease"),
+                    text("."),
+                ]),
+                Block::List {
+                    ordered: false,
+                    items: vec![vec![text("leasefdp.exe")]],
+                },
+                Block::Code("open leasefdp.exe".to_owned()),
+            ]
+        );
+        for unseen in [
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}',
+        ] {
+            let written = format!("{unseen}lease{unseen}renewal{unseen}");
+            assert_eq!(clean(&written), "leaserenewal", "{:x}", u32::from(unseen));
+            assert_eq!(plain(&parse(&written)), "leaserenewal");
+        }
+        // Text that runs right to left by itself is kept as it is, and so is text with nothing
+        // to remove, which isn't copied.
+        let hebrew = "\u{5dc}\u{5d9}\u{5e0}\u{5d4} \u{5d0}\u{5d5}\u{5e8}\u{5d8}\u{5d9}\u{5d6}";
+        assert_eq!(plain(&parse(hebrew)), hebrew);
+        assert!(matches!(clean(hebrew), Cow::Borrowed(_)));
+        assert!(matches!(clean("lease\u{202e}"), Cow::Owned(_)));
+    }
+
+    #[test]
+    fn reading_takes_time_in_proportion_to_length() {
+        const MEBIBYTE: usize = 1 << 20;
+        /// `unit` again and again, to a mebibyte.
+        fn filled(unit: &str) -> String {
+            unit.repeat(MEBIBYTE / unit.len() + 1)
+        }
+        // Backtick runs of every length from 1,400 down to 1: none is closed by a later one.
+        let shorter_and_shorter: String = (1..=1_400)
+            .rev()
+            .map(|length| format!("{} ", "`".repeat(length)))
+            .collect();
+        // Each is a megabyte on one line, most of them opening marks that are never closed.
+        // Read once, each takes a fraction of a second. Searched again from every mark for what
+        // closes it, the first three took minutes.
+        for written in [
+            filled("`"),
+            filled("[x "),
+            filled("!["),
+            filled("*"),
+            filled("_"),
+            filled("**a"),
+            format!("Figma {}", filled("`")),
+            format!("Figma {}", filled("*")),
+            format!("Figma {}", filled("_")),
+            format!("{}]", filled("[")),
+            format!("{}](https://figma.com)", filled("[")),
+            format!("{}]", filled("![")),
+            filled("[a]("),
+            filled("![a]("),
+            filled("[a] "),
+            filled("[]( "),
+            shorter_and_shorter,
+            filled(&format!("`{}", " ".repeat(700))),
+            filled(&format!("{}{}", "`".repeat(700), " ".repeat(700))),
+            filled("`` ` "),
+            filled("\\`"),
+            filled("**a "),
+            filled("** a"),
+            filled("***a "),
+            filled("*a "),
+            filled("_a "),
+            filled("__a "),
+            filled("* _ ` [ ![ ** __ "),
+            filled("a_"),
+            filled("\\"),
+            filled("\u{202e}"),
+            filled("[[thread:18c2 "),
+        ] {
+            let started = std::time::Instant::now();
+            let blocks = parse(&written);
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "{took:?} for a megabyte that starts {:?}",
+                written.chars().take(24).collect::<String>()
+            );
+            // And it is all there, or all gone: nothing is lost on the way.
+            let words = plain(&blocks);
+            assert!(words.len() <= written.len(), "{}", words.len());
+        }
+        // What is read fast is still read right.
+        let bolds = filled("**a");
+        assert_eq!(
+            plain(&parse(&bolds)).matches('a').count(),
+            bolds.matches('a').count()
+        );
+        let Some(Block::Paragraph(said)) = parse(&bolds).into_iter().next() else {
+            panic!("not a paragraph");
+        };
+        assert_eq!(said.first(), Some(&bold("a")));
+        assert_eq!(said.get(1), Some(&text("a")));
+        let coded = filled("`from:lena` ");
+        assert_eq!(
+            parse(&coded),
+            vec![Block::Paragraph(
+                std::iter::repeat_n(
+                    [Inline::Code("from:lena".to_owned()), text(" ")],
+                    coded.len() / 12
+                )
+                .flatten()
+                .take(coded.len() / 12 * 2 - 1)
+                .collect()
+            )]
+        );
     }
 
     #[test]
@@ -644,6 +1226,13 @@ mod tests {
             "a ** b ** c",
             "``",
             "[]()",
+            "`` ``",
+            "from ` ` to",
+            "``` \t ```",
+            "``Dec 14",
+            "[the lease](https://ortizproperty.com",
+            "![the lease](",
+            "[[[the lease",
         ] {
             assert_eq!(one(literal), vec![text(literal)], "{literal}");
         }

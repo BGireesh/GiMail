@@ -436,12 +436,14 @@ impl Mail {
     }
 
     /// Whether nothing is in flight: the account is idle, every body on screen is laid out and
-    /// painted, and no file is still on its way into a note. For screenshots and tests.
+    /// painted, no file is still on its way into a note, and the agent has no run going and
+    /// nothing of the Agent view still to read. For screenshots and tests.
     pub fn is_idle(&self) -> bool {
         self.account.is_idle()
             && self.notes.files_idle()
             && self.ui_tasks.is_idle()
             && !self.rewrite_running()
+            && !self.agent_busy()
             && self.bodies.is_idle()
             && self.snippets.is_idle()
             && self.backdrop.is_loaded()

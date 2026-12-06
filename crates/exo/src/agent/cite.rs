@@ -8,11 +8,20 @@
 //! A citation that is malformed is removed, up to its `]]` or the end of its line, so no raw
 //! `[[thread:…` or `[[event:…` is ever shown. Text left with nothing but a list marker or
 //! punctuation, as a bullet whose whole content was a citation is, is dropped with it.
+//!
+//! An answer is read once from its start to its end ([`pieces`]), in time in proportion to its
+//! length whatever it holds: it may be a megabyte, and what it says may have been steered by a
+//! mail the model read.
 
 use jiff::civil::Date;
 
-/// The most characters a cited id or key has.
+/// The most characters a cited thread's id has.
 const MAX_ID: usize = 200;
+/// The most bytes a cited event's key has: what a link to an event may carry (`MAX_EVENT_KEY` in
+/// `links.rs`, which is private to it, so the number is written again here; the two must stay
+/// the same, or a card would be drawn that can't be linked to). A key is a calendar's id, an
+/// event's and for an instance its start, and Outlook's ids alone run to 150 characters each.
+const MAX_EVENT_KEY: usize = 1024;
 
 /// What a citation names.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -69,37 +78,102 @@ enum Kind {
 /// `answer` as its text and its citations, in order. Malformed citations are removed from the
 /// text, and so is text left with only a list marker, punctuation or white space.
 pub(crate) fn split(answer: &str) -> Vec<Piece<'_>> {
-    let mut pieces = Vec::new();
-    // Where the text not yet given out starts, and where the search for `[[` goes on from.
-    let (mut text_from, mut at) = (0, 0);
-    while let Some(found) = answer[at..].find("[[") {
-        let open = at + found;
-        let after = &answer[open + 2..];
-        let Some((kind, body_at, exact)) = start_of(after) else {
-            // Some other `[[`. A citation may start at its second bracket.
-            at = open + 1;
-            continue;
-        };
-        if let Some(text) = tidy(&answer[text_from..open]) {
-            pieces.push(Piece::Text(text));
-        }
-        let body = &after[body_at..];
-        let line = body.find(['\n', '\r']).unwrap_or(body.len());
-        let (inner, taken) = match body[..line].find("]]") {
-            Some(close) => (Some(&body[..close]), close + 2),
-            None => (None, line),
-        };
-        let cite = inner.filter(|_| exact).and_then(|inner| parse(kind, inner));
-        if let Some(cite) = cite {
-            pieces.push(Piece::Cite(cite));
-        }
-        at = open + 2 + body_at + taken;
-        text_from = at;
+    pieces(answer).collect()
+}
+
+/// The pieces of `answer`, in order, each read when it is asked for: what [`split`] gathers. For
+/// a reader that stops early, as the one that takes an answer's first citations does.
+pub(crate) fn pieces(answer: &str) -> Pieces<'_> {
+    Pieces {
+        answer,
+        text_from: 0,
+        at: 0,
+        held: None,
+        ended: false,
     }
-    if let Some(text) = tidy(&answer[text_from..]) {
-        pieces.push(Piece::Text(text));
+}
+
+/// An answer being read into its [`Piece`]s.
+pub(crate) struct Pieces<'a> {
+    /// The answer.
+    answer: &'a str,
+    /// Where the text not yet given out starts.
+    text_from: usize,
+    /// Where the search for `[[` goes on from.
+    at: usize,
+    /// A citation found behind text that was given out first.
+    held: Option<Cite>,
+    /// Whether the answer's last text has been given out.
+    ended: bool,
+}
+
+/// Shows how far the reading has got, and nothing of the answer.
+impl std::fmt::Debug for Pieces<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Pieces({} of {} bytes)", self.at, self.answer.len())
     }
-    pieces
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = Piece<'a>;
+
+    fn next(&mut self) -> Option<Piece<'a>> {
+        if let Some(cite) = self.held.take() {
+            return Some(Piece::Cite(cite));
+        }
+        if self.ended {
+            return None;
+        }
+        let answer = self.answer;
+        while let Some(found) = answer[self.at..].find("[[") {
+            let open = self.at + found;
+            let after = &answer[open + 2..];
+            let Some((kind, body_at, exact)) = start_of(after) else {
+                // Some other `[[`. A citation may start at its second bracket.
+                self.at = open + 1;
+                continue;
+            };
+            let text = tidy(&answer[self.text_from..open]);
+            let body = &after[body_at..];
+            let (inner, taken) = match end_of(body) {
+                (Some(close), taken) => (Some(&body[..close]), taken),
+                (None, taken) => (None, taken),
+            };
+            let cite = inner.filter(|_| exact).and_then(|inner| parse(kind, inner));
+            self.at = open + 2 + body_at + taken;
+            self.text_from = self.at;
+            match (text, cite) {
+                (Some(text), cite) => {
+                    self.held = cite;
+                    return Some(Piece::Text(text));
+                }
+                (None, Some(cite)) => return Some(Piece::Cite(cite)),
+                (None, None) => {}
+            }
+        }
+        self.ended = true;
+        tidy(&answer[self.text_from..]).map(Piece::Text)
+    }
+}
+
+/// Where the citation whose inside starts `body` ends: where its `]]` stands, if it has one on
+/// its line, and how many bytes of `body` go with the citation (through the `]]`, or else up to
+/// the end of the line). Nothing past the `]]` is read, so a line of many citations is read
+/// once and not once for each.
+fn end_of(body: &str) -> (Option<usize>, usize) {
+    let mut from = 0;
+    while let Some(found) = body[from..].find([']', '\n', '\r']) {
+        let at = from + found;
+        if body[at..].starts_with("]]") {
+            return (Some(at), at + 2);
+        }
+        if !body[at..].starts_with(']') {
+            // The line ended first.
+            return (None, at);
+        }
+        from = at + 1;
+    }
+    (None, body.len())
 }
 
 /// Whether what follows a `[[` starts a citation: `thread` or `event` in any case, with spaces
@@ -132,7 +206,7 @@ fn parse(kind: Kind, inner: &str) -> Option<Cite> {
         Kind::Event => {
             let (day, key) = inner.split_once(':')?;
             let day = day_of(day)?;
-            is_id(key).then(|| Cite::Event {
+            is_key(key).then(|| Cite::Event {
                 day,
                 key: key.to_owned(),
             })
@@ -140,14 +214,24 @@ fn parse(kind: Kind, inner: &str) -> Option<Cite> {
     }
 }
 
-/// Whether `id` can be a thread's id or an event's key: 1 to [`MAX_ID`] characters, none of
-/// them a `]`, white space or a control character.
+/// Whether `id` can be a thread's id: 1 to [`MAX_ID`] characters, each of which an id may
+/// hold.
 fn is_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.chars().count() <= MAX_ID
-        && !id
-            .chars()
-            .any(|c| c == ']' || c.is_whitespace() || c.is_control())
+    !id.is_empty() && id.chars().count() <= MAX_ID && is_plain(id)
+}
+
+/// Whether `key` can be an event's key: 1 to [`MAX_EVENT_KEY`] bytes, each character of which a
+/// key may hold. A key is whatever the calendar made it: a Google calendar's id has `@`, `.`
+/// and `#` in it, and an Outlook id has letters, digits, `-`, `_`, `=`, `/` and `+`.
+fn is_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_EVENT_KEY && is_plain(key)
+}
+
+/// Whether no character of `written` is a `]`, white space or a control character.
+fn is_plain(written: &str) -> bool {
+    !written
+        .chars()
+        .any(|c| c == ']' || c.is_whitespace() || c.is_control())
 }
 
 /// The day written as `YYYY-MM-DD` and nothing else, if it is a day of the calendar.
@@ -377,6 +461,158 @@ mod tests {
                 key: "AAMkAGI2:THVQ=_1".to_owned(),
             }]
         );
+    }
+
+    /// A key as an Outlook calendar makes it: the calendar's id and the series' id, each 156
+    /// characters of URL-safe base64 with its padding, and the instance's start.
+    fn outlook_key() -> String {
+        let id = |folder: &str| {
+            format!(
+                "AAMkAGI2NGVhZTk0LTVhODgtNGQ0NC1hYTI2LThlNzYzMmM1NzFjZABGAAAAAADc{}AAA=",
+                folder.repeat(2)
+            )
+        };
+        format!(
+            "{}_{}_1796688000000",
+            id("Qx8W967B7TKBjgx9rVEURAQAiIsqMbYjsT5e-T7Kzow_"),
+            id("iIsqMbYjsT5e-T7KzowPTAAAAAAFNAAABx8W967B7TKB")
+        )
+    }
+
+    #[test]
+    fn citations_keep_an_outlook_event_s_long_key() {
+        let key = outlook_key();
+        assert!(
+            (280..=400).contains(&key.len()),
+            "as long as a real one: {}",
+            key.len()
+        );
+        for mark in ['-', '_', '='] {
+            assert!(key.contains(mark), "{mark}");
+        }
+        let day = jiff::civil::date(2026, 12, 8);
+        assert_eq!(
+            split(&format!("Your one meeting:\n[[event:2026-12-08:{key}]]")),
+            vec![
+                Piece::Text("Your one meeting:"),
+                Piece::Cite(Cite::Event {
+                    day,
+                    key: key.clone(),
+                }),
+            ]
+        );
+        // Every character a calendar's id or an event's may hold: an older Outlook id's `/` and
+        // `+`, and a Google holiday calendar's `#`, `@` and `.`.
+        for key in [
+            "AAMkAGI2/TG93+AAA=_1765180800000",
+            "en.usa#holiday@group.v.calendar.google.com_20261225",
+            "maya@brightmoor.co_4k2j9_1796688000000",
+        ] {
+            assert_eq!(
+                cites(&split(&format!("[[event:2026-12-08:{key}]]"))),
+                vec![Cite::Event {
+                    day,
+                    key: key.to_owned(),
+                }],
+                "{key}"
+            );
+        }
+        // A key is at most the 1024 bytes a link to an event carries, counted as the link
+        // counts them. A thread's id is still at most 200 characters.
+        let longest = "k".repeat(MAX_EVENT_KEY);
+        assert_eq!(
+            cites(&split(&format!("[[event:2026-12-08:{longest}]]"))),
+            vec![Cite::Event {
+                day,
+                key: longest.clone(),
+            }]
+        );
+        assert!(cites(&split(&format!("[[event:2026-12-08:{longest}k]]"))).is_empty());
+        let wide = "é".repeat(MAX_EVENT_KEY / 2);
+        assert_eq!(
+            cites(&split(&format!("[[event:2026-12-08:{wide}]]"))).len(),
+            1
+        );
+        assert!(cites(&split(&format!("[[event:2026-12-08:{wide}é]]"))).is_empty());
+        assert!(cites(&split(&format!("[[thread:{key}]]"))).is_empty());
+        // What a key may not hold is the same as ever.
+        for malformed in ["a]b", "a b", "a\u{7}b", ""] {
+            assert!(
+                cites(&split(&format!("[[event:2026-12-08:{malformed}]]"))).is_empty(),
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pieces_are_read_one_at_a_time() {
+        let answer = format!(
+            "Figma's renewal [[thread:{FIGMA}]] is due first.\n[[thread:18c2 \n- [[thread:{LENA}]]\nThen rest."
+        );
+        // The same pieces as `split`, and nothing after the last.
+        let mut read = pieces(&answer);
+        let mut gathered = Vec::new();
+        for piece in read.by_ref() {
+            gathered.push(piece);
+        }
+        assert_eq!(gathered, split(&answer));
+        assert_eq!(
+            gathered,
+            vec![
+                Piece::Text("Figma's renewal"),
+                thread(FIGMA),
+                Piece::Text(" is due first."),
+                thread(LENA),
+                Piece::Text("Then rest."),
+            ]
+        );
+        assert_eq!(read.next(), None);
+        assert_eq!(read.next(), None);
+        // A reader that stops early has read no further than it asked.
+        assert_eq!(pieces(&answer).nth(1), Some(thread(FIGMA)));
+        let shown = format!("{:?}", pieces(&answer));
+        assert!(
+            !shown.contains("Figma") && !shown.contains(FIGMA),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_megabyte_of_citations_is_read_in_time_in_proportion_to_its_length() {
+        const MEBIBYTE: usize = 1 << 20;
+        /// `unit` again and again, to a mebibyte.
+        fn filled(unit: &str) -> String {
+            unit.repeat(MEBIBYTE / unit.len() + 1)
+        }
+        let cited = format!("[[thread:{FIGMA}]]");
+        // Each on one line, where the end of the line is a megabyte away from every citation
+        // and every opening bracket.
+        for (answer, cites_at_least) in [
+            (filled(&cited), MEBIBYTE / cited.len()),
+            (filled(&format!("{cited} ")), MEBIBYTE / (cited.len() + 1)),
+            (filled("[[thread:18c2] "), 0),
+            (filled("[[event:2026-12-08:k] "), 0),
+            (filled("[[ thread "), 0),
+            (filled("[["), 0),
+            (filled("[[thread:"), 0),
+            (filled("[[thread:18c2\n"), 0),
+            (filled("- \n"), 0),
+        ] {
+            let started = std::time::Instant::now();
+            let found = cites(&split(&answer)).len();
+            let took = started.elapsed();
+            assert!(
+                found >= cites_at_least,
+                "{found} citations, not {cites_at_least}"
+            );
+            // Read once, this takes a few hundredths of a second. Read again from every
+            // citation, it took minutes.
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "{took:?} for a megabyte that starts {:?}",
+                &answer[..24]
+            );
+        }
     }
 
     #[test]

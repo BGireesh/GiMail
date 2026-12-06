@@ -6,13 +6,55 @@ use exo_commands::Hint;
 use exo_store::{ListId, Mutation};
 
 use crate::{
-    Mail, accounts, achievements, bulk, calendar,
+    Mail, accounts, achievements, agent, bulk, calendar,
     commands::{self, Action},
     compose, desktop, filter, folders, format, inbox, mailbox, out_of_office, remind, row_menu,
     search, settings, snippets, splits,
     thread::{self, ThreadView},
     unsubscribe,
 };
+
+/// Whether `action` goes somewhere on the page, which the Agent view covers: to a list or
+/// search, into a new message or a reply, to a snippet or the Snippets folder, or to the right
+/// pane's day or a new event's form there. These reach [`Mail::run`] with the view up from the
+/// palette, a toast or a dialog. What is drawn over the view (a dialog, an alert, a picker)
+/// and what changes nothing on the page isn't among them, and neither is what a draft or a
+/// field under the view does of itself.
+fn goes_to_the_page(action: &Action) -> bool {
+    match action {
+        Action::Go(_) | Action::Search(search::Action::Toggle) => true,
+        Action::Compose(action) => matches!(
+            action,
+            compose::Action::New
+                | compose::Action::NoteToSelf
+                | compose::Action::Reply(_)
+                | compose::Action::ReplyAllWith(_)
+                | compose::Action::ReplyAllEditSubject
+                | compose::Action::NewPoppedOut
+                | compose::Action::ReplyPoppedOut(_)
+        ),
+        Action::Snippets(action) => matches!(
+            action,
+            snippets::Action::Go
+                | snippets::Action::New(_)
+                | snippets::Action::Use(_)
+                | snippets::Action::FromDraft
+                | snippets::Action::FromMessage
+        ),
+        Action::Calendar(action) => matches!(
+            action,
+            calendar::Action::Step(_)
+                | calendar::Action::Today
+                | calendar::Action::Cycle
+                | calendar::Action::Footer
+                | calendar::Action::OpenDay
+                | calendar::Action::Create
+                | calendar::Action::JumpTo(_)
+                | calendar::Action::FormFocus(_)
+        ),
+        _ => false,
+    }
+}
 
 impl Mail {
     /// The right-click menu of the list's rows at `at`, for the conversations it acts on, and
@@ -89,8 +131,12 @@ impl Mail {
         }
     }
 
-    /// Carries out `action`.
+    /// Carries out `action`. What goes somewhere on the page is under the Agent view while that
+    /// is up, so the view closes for it first, and where it went shows.
     pub(crate) fn run(&mut self, action: Action, now: f64) {
+        if self.agent_open() && goes_to_the_page(&action) {
+            self.agent_close();
+        }
         // Going anywhere closes the folder drawer, and leaves the Snippets folder and a snippet
         // open there, once `Save Snippet?` has asked.
         if matches!(action, Action::Go(_) | Action::GoToLabel) {
@@ -571,11 +617,12 @@ impl Mail {
         }
     }
 
-    /// Whether there's somewhere for the rail's back area to go: out of the week view, a new
-    /// message, a conversation, a snippet, search or the Snippets folder, or to the home list from
-    /// another.
+    /// Whether there's somewhere for the rail's back area to go: out of the Agent view, the week
+    /// view, a new message, a conversation, a snippet, search or the Snippets folder, or to the
+    /// home list from another.
     pub(super) fn can_go_back(&self) -> bool {
-        self.calendar_week().is_some()
+        self.agent_open()
+            || self.calendar_week().is_some()
             || self.compose.pane().is_some()
             || self.thread.is_some()
             || self.search.is_some()
@@ -584,9 +631,12 @@ impl Mail {
     }
 
     /// The rail's back area: back out of what's on screen, as its back gutter or Escape goes,
-    /// without first collapsing or deselecting anything.
+    /// without first collapsing or deselecting anything. The Agent view is over the page, so
+    /// back closes it and nothing of the page under it.
     pub(super) fn go_back(&mut self, now: f64) {
-        if self.calendar_week().is_some() {
+        if self.agent_open() {
+            self.run(Action::Agent(agent::Action::Close), now);
+        } else if self.calendar_week().is_some() {
             self.run(Action::Calendar(calendar::Action::CloseWeek), now);
         } else if self.compose.pane().is_some() {
             self.run(Action::Compose(compose::Action::LeavePane), now);

@@ -17,7 +17,8 @@
 //! What the view shows is read from the account's store, off the frame: [`Mail::agent_tick`]
 //! asks for the list of chats, the messages of the chat that shows and a card for each thread
 //! and event its answers cite, and each answer is taken in when it arrives. Only this tab's
-//! account is ever read.
+//! account is ever read. The text of a store's error is never logged from here: it may repeat
+//! what was being read or written.
 
 mod cards;
 mod chat;
@@ -42,13 +43,16 @@ use std::{
 };
 
 use egui::{Order, Rect, Sense, UiBuilder};
-use exo_ai::Choice;
+use exo_ai::{
+    Choice,
+    agent::{IDLE_LIMIT, TOOL_LIMIT},
+};
 use exo_commands::Region;
 use exo_store::{Chat, ChatId, ChatMessage, ChatRole, ChatState, ThreadId};
 use jiff::civil::Date;
 
 use self::{
-    chat::{Card, Cards, Shown},
+    chat::{Cards, Found, Shown},
     cite::Cite,
     runs::Running,
 };
@@ -57,6 +61,59 @@ use crate::{Mail, calendar, commands, settings};
 /// How often a chat is read again while its answer is being written by a run that isn't this
 /// page's: this account's other tab's.
 const POLL: Duration = Duration::from_secs(1);
+
+/// How long an answer that another tab's run is writing may stay exactly as it is before this
+/// page takes it as left behind, with no run working on it: as long as a run may go without
+/// progress and one tool call may take, and half a minute more.
+const LEFT_BEHIND: Duration = Duration::from_secs(IDLE_LIMIT.as_secs() + TOOL_LIMIT.as_secs() + 30);
+
+/// What an answer that is being written looked like when it was read: enough to tell whether
+/// it has changed since.
+struct Seen {
+    /// What it said.
+    text: String,
+    /// How many tool calls it had made.
+    steps: usize,
+    /// How many of them had ended.
+    ended: usize,
+}
+
+impl Seen {
+    /// How `message` looks now.
+    fn of(message: &ChatMessage) -> Self {
+        Self {
+            text: message.text.clone(),
+            steps: message.steps.len(),
+            ended: Self::ended(message),
+        }
+    }
+
+    /// Whether `message` still looks like this.
+    fn is(&self, message: &ChatMessage) -> bool {
+        self.steps == message.steps.len()
+            && self.ended == Self::ended(message)
+            && self.text == message.text
+    }
+
+    /// How many of `message`'s tool calls have ended.
+    fn ended(message: &ChatMessage) -> usize {
+        message
+            .steps
+            .iter()
+            .filter(|step| step.outcome.is_some())
+            .count()
+    }
+}
+
+/// An answer another tab's run is writing in the chat that shows, as this page watches it.
+struct Watched {
+    /// The answer's message.
+    message: String,
+    /// What it looked like when it last changed.
+    seen: Seen,
+    /// When that was first read.
+    since: Instant,
+}
 
 /// Something the Agent view does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +142,7 @@ pub(crate) enum Action {
     Suggest(usize),
     /// A stopped or limited answer's `Continue`.
     Continue,
-    /// A failed answer's `Try again`: send the last question again.
+    /// A failed answer's `Try again`: answer the last question again.
     TryAgain,
     /// The chats list's `Rename`: edit this chat's title in place.
     Rename(ChatId),
@@ -130,6 +187,8 @@ pub(crate) struct Agent {
     chats_version: u64,
     /// The version of the list the store was last asked for.
     chats_asked: Option<u64>,
+    /// The version of the list the store last answered for, with the list or with an error.
+    chats_read: Option<u64>,
     /// The messages of the chat `held` names.
     messages: Vec<ChatMessage>,
     /// The chat `messages` is of. Not the chat that shows while that one is being read.
@@ -140,6 +199,18 @@ pub(crate) struct Agent {
     messages_asked: Option<(ChatId, u64)>,
     /// When the chat that shows was last read again for another tab's run.
     polled: Option<Instant>,
+    /// The answer another tab's run is writing in the chat that shows, and since when it has
+    /// been as it is.
+    watched: Option<Watched>,
+    /// How long such an answer may stay as it is, when that isn't [`LEFT_BEHIND`] (for tests).
+    left_behind_after: Option<Duration>,
+    /// The answers the store has as running that this page takes as stopped, by their
+    /// messages' ids: `None` for one of this page's own runs whose ending couldn't be written,
+    /// and for one that stayed as it was for too long, what it looked like then. One that has
+    /// changed since is running after all.
+    left_behind: HashMap<String, Option<Seen>>,
+    /// When the chat that shows may be asked for again, after the store couldn't be read.
+    messages_retry: Option<Instant>,
     /// What the store said of the citations of the chat that shows.
     cards: Cards,
     /// Raised when `cards` is emptied, so an answer for another chat's citation is dropped.
@@ -205,14 +276,14 @@ impl Mail {
                     self.agent_send(prompt);
                 }
             }
+            // Not with what the user is looking at: that belongs to the next question they
+            // type, and stays for it.
             Action::Continue => {
-                self.agent_send(runs::CONTINUE);
+                self.agent_ask(runs::CONTINUE, Vec::new());
             }
-            // With the threads the question went with, and not what the user looks at now.
+            // The question is in the chat already, with the threads it went with.
             Action::TryAgain => {
-                if let Some((question, threads)) = self.agent_last_question() {
-                    self.agent_ask(&question, threads);
-                }
+                self.agent_ask_again();
             }
             Action::Stop => self.agent_stop(),
             Action::Delete(chat) => self.agent_delete(&chat),
@@ -270,7 +341,11 @@ impl Mail {
         self.agent.new_run = None;
         self.agent.messages.clear();
         self.agent.held = None;
+        // A chat shown again is read again: what was asked for it before was dropped above.
+        self.agent.messages_version += 1;
         self.agent.polled = None;
+        self.agent.watched = None;
+        self.agent.messages_retry = None;
         self.agent.cards.clear();
         self.agent.cards_version += 1;
         self.agent.looking.clear();
@@ -291,7 +366,23 @@ impl Mail {
         if self.agent.chat.is_some() && self.agent.held != self.agent.chat {
             return Vec::new();
         }
-        chat::shown(self.agent_messages(), &self.agent.cards, self.agent_live())
+        let (messages, cards) = (self.agent_messages(), &self.agent.cards);
+        let mut shown = match self.agent_starting_again() {
+            // The question being answered again is in the chat already. Until its new answer
+            // is in the store, only the line that says a run is starting is added.
+            Some(live) => {
+                let mut shown = chat::shown(messages, cards, None);
+                shown.extend(chat::shown(&[], cards, Some(live)).pop());
+                shown
+            }
+            None => chat::shown(messages, cards, self.agent_live()),
+        };
+        // An answer's buttons send, and nothing can be sent here while a run of this page's is
+        // under way: the answer before a question on its way into the store has none.
+        if self.agent_live().is_some() {
+            shown.retain(|block| !matches!(block, Shown::Buttons(_)));
+        }
+        shown
     }
 
     /// Asks the account's store for what the view shows and doesn't have yet: the list of
@@ -319,32 +410,42 @@ impl Mail {
         self.account.runtime().spawn(async move {
             match store.chats().await {
                 Ok(chats) => ui.send(move |mail| {
+                    mail.agent.chats_read = Some(version);
                     if mail.agent.chats_version == version {
                         mail.agent.chats = chats;
                     }
                 }),
-                Err(error) => log::warn!("agent: reading the chats: {error}"),
+                Err(_) => {
+                    log::warn!("agent: the chats couldn't be read from the store");
+                    // The read is over, though it has nothing to show.
+                    ui.send(move |mail| mail.agent.chats_read = Some(version));
+                }
             }
         });
     }
 
     /// Asks for the messages of the chat that shows when they haven't been read, or what was
     /// read is older than what is known here. A chat whose answer another tab's run is writing
-    /// is read again every [`POLL`].
+    /// is read again every [`POLL`], until the answer ends or is taken as left behind. After
+    /// the store couldn't be read, it is asked again a [`POLL`] later.
     fn agent_read_messages(&mut self) {
         let Some(chat) = self.agent.chat.clone() else {
             return;
         };
-        let theirs = self.agent_live().is_none()
-            && self.agent_messages().last().is_some_and(|last| {
-                last.role == ChatRole::Assistant && last.state == ChatState::Running
-            });
-        if theirs {
+        if self.agent_watch_theirs() {
             if self.agent.polled.is_none_or(|at| at.elapsed() >= POLL) {
                 self.agent.polled = Some(Instant::now());
                 self.agent.messages_version += 1;
             }
             self.ctx.request_repaint_after(POLL);
+        }
+        if self
+            .agent
+            .messages_retry
+            .is_some_and(|at| Instant::now() < at)
+        {
+            self.ctx.request_repaint_after(POLL);
+            return;
         }
         let version = self.agent.messages_version;
         let wanted = (chat, version);
@@ -357,13 +458,81 @@ impl Mail {
         self.account.runtime().spawn(async move {
             match store.chat_messages(&chat).await {
                 Ok(found) => ui.send(move |mail| mail.agent_messages_read(&chat, version, found)),
-                Err(error) => log::warn!("agent: reading a chat: {error}"),
+                Err(_) => {
+                    log::warn!("agent: a chat couldn't be read from the store");
+                    ui.send(move |mail| mail.agent_messages_failed(&chat, version));
+                }
             }
         });
     }
 
+    /// Whether the last answer of the chat that shows is being written by a run that isn't this
+    /// page's, which is this account's other tab's, and so is to be read again.
+    ///
+    /// A run that is alive changes its answer or ends it within [`LEFT_BEHIND`]. An answer that
+    /// has stayed exactly as it is for that long has no run: its tab went away while the row
+    /// was being written, or its ending couldn't be written. This page then takes it as
+    /// stopped, which offers `Continue` and lets a question be sent, and stops reading it
+    /// again. The store keeps it as running until the app is next opened.
+    fn agent_watch_theirs(&mut self) -> bool {
+        let theirs = if self.agent_live().is_some() {
+            None
+        } else {
+            self.agent_messages()
+                .last()
+                .filter(|last| last.role == ChatRole::Assistant && last.state == ChatState::Running)
+        };
+        let Some(last) = theirs else {
+            self.agent.watched = None;
+            return false;
+        };
+        let waited = self
+            .agent
+            .watched
+            .as_ref()
+            .filter(|watched| watched.message == last.id && watched.seen.is(last))
+            .map(|watched| watched.since.elapsed());
+        let (message, seen) = (last.id.clone(), Seen::of(last));
+        let limit = self.agent.left_behind_after.unwrap_or(LEFT_BEHIND);
+        match waited {
+            Some(waited) if waited < limit => return true,
+            Some(_) => {}
+            // New, or changed since it was last read.
+            None => {
+                self.agent.watched = Some(Watched {
+                    message,
+                    seen,
+                    since: Instant::now(),
+                });
+                return true;
+            }
+        }
+        self.agent.watched = None;
+        if let Some(last) = self.agent.messages.last_mut() {
+            last.state = ChatState::Stopped;
+        }
+        self.agent.left_behind.insert(message, Some(seen));
+        false
+    }
+
+    /// Takes in that the store couldn't be read for `chat`: when that read is still the one
+    /// wanted, it is asked for again a [`POLL`] from now, so a chat is never left unread.
+    fn agent_messages_failed(&mut self, chat: &ChatId, version: u64) {
+        let wanted = self
+            .agent
+            .messages_asked
+            .as_ref()
+            .is_some_and(|(asked, at)| asked == chat && *at == version);
+        if wanted {
+            self.agent.messages_asked = None;
+            self.agent.messages_retry = Some(Instant::now() + POLL);
+        }
+    }
+
     /// Takes in the messages the store has for `chat`, unless another chat shows by now or
-    /// something newer is known here. A chat the store doesn't have becomes a new one.
+    /// something newer is known here. A chat the store doesn't have becomes a new one. An
+    /// answer the store has as running that this page took as left behind reads as stopped,
+    /// unless it has changed since.
     fn agent_messages_read(
         &mut self,
         chat: &ChatId,
@@ -374,7 +543,23 @@ impl Mail {
             return;
         }
         match found {
-            Some(messages) => {
+            Some(mut messages) => {
+                for message in &mut messages {
+                    if message.state != ChatState::Running {
+                        continue;
+                    }
+                    let changed = match self.agent.left_behind.get(&message.id) {
+                        None => continue,
+                        Some(None) => false,
+                        Some(Some(seen)) => !seen.is(message),
+                    };
+                    if changed {
+                        // A run is writing it after all.
+                        self.agent.left_behind.remove(&message.id);
+                    } else {
+                        message.state = ChatState::Stopped;
+                    }
+                }
                 self.agent.messages = messages;
                 self.agent.held = Some(chat.clone());
             }
@@ -404,19 +589,23 @@ impl Mail {
             let (store, ui) = (self.account.loader().store, self.ui_sender());
             let (calendars, zone) = (calendars.clone(), zone.clone());
             self.account.runtime().spawn(async move {
-                let card = chat::look_up(&store, &calendars, &zone, &cite).await;
-                ui.send(move |mail| mail.agent_card_read(version, cite, card));
+                let found = chat::find(&store, &calendars, &zone, &cite).await;
+                if matches!(found, Found::Failed) {
+                    // Asked again, but not on the very next frame.
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                ui.send(move |mail| mail.agent_card_read(version, cite, found));
             });
         }
     }
 
     /// Takes in what the store has for `cite`, unless another chat shows by now.
-    fn agent_card_read(&mut self, version: u64, cite: Cite, card: Option<Card>) {
+    fn agent_card_read(&mut self, version: u64, cite: Cite, found: Found) {
         if self.agent.cards_version != version {
             return;
         }
         self.agent.looking.remove(&cite);
-        self.agent.cards.set(cite, card);
+        self.agent.cards.set(cite, found);
     }
 
     /// Asks the store, once, which AI choice the user was last told mail is sent to.
@@ -434,7 +623,9 @@ impl Mail {
                         mail.agent.notice = Some(told);
                     }
                 }),
-                Err(error) => log::warn!("agent: reading the notice: {error}"),
+                Err(_) => {
+                    log::warn!("agent: what the user was told couldn't be read from the store");
+                }
             }
         });
     }
@@ -459,6 +650,25 @@ impl Mail {
     /// Whether the Agent view is up.
     pub fn agent_open(&self) -> bool {
         self.agent.open
+    }
+
+    /// Whether the agent has something under way, for [`Mail::is_idle`]: a run of this page's,
+    /// in any chat, or something [`Mail::agent_tick`] reads that is due or not yet answered
+    /// (the list of chats, the messages of the chat that shows, a citation's card, what the
+    /// user was last told). Nothing is read while the view is closed or the agent can't run, so
+    /// nothing is waited for then. A chat another tab's run is writing is read again and again,
+    /// and isn't waited for either.
+    pub(crate) fn agent_busy(&self) -> bool {
+        if !self.agent.runs.is_empty() {
+            return true;
+        }
+        if !self.agent.open || gate::gate(self.ai.as_ref()).is_some() {
+            return false;
+        }
+        self.agent.chats_read != Some(self.agent.chats_version)
+            || (self.agent.chat.is_some() && self.agent.held != self.agent.chat)
+            || !self.agent.looking.is_empty()
+            || self.agent.notice.is_none()
     }
 
     /// What the Agent view says in place of the chat while the agent can't run, if the view is
@@ -494,7 +704,8 @@ impl Mail {
 
     /// The chat that shows, a line to a block (for tests): a question as it was typed, with
     /// ` [chip]` after it when it went with one; `steps: …` and, for a run under way,
-    /// `working: …`; `text: …`; `card: {sender} · {subject}`; `event: {title} · {when}`;
+    /// `working: …`; `text: …`; `card: {sender} <{address}> · {subject}`, with ` [Spam]` or
+    /// ` [Trash]` after it; `event: {title} · {when}`;
     /// `open all: {n}`; `note: …`; `buttons: …`; and `suggestions` for an empty chat.
     pub fn agent_transcript(&self) -> Vec<String> {
         self.agent_shown()
@@ -514,7 +725,15 @@ impl Mail {
                 Shown::Text(blocks) => {
                     format!("text: {}", markdown::plain(blocks).replace('\n', " "))
                 }
-                Shown::Thread(card) => format!("card: {} · {}", card.sender, card.subject),
+                Shown::Thread(card) => format!(
+                    "card: {} <{}> · {}{}",
+                    card.sender,
+                    card.sender_address,
+                    card.subject,
+                    card.flag
+                        .map(|flag| format!(" [{flag}]"))
+                        .unwrap_or_default()
+                ),
                 Shown::Event(card) => format!("event: {} · {}", card.title, card.when),
                 Shown::OpenAll(ids) => format!("open all: {}", ids.len()),
                 Shown::Note(note) => format!("note: {note}"),

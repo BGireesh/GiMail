@@ -6,18 +6,38 @@
 //! failed. An empty chat is the four suggested prompts ([`SUGGESTIONS`]).
 //!
 //! A citation becomes a card only if [`Cards`] has it, and the page fills `Cards` from the
-//! account's store and nowhere else ([`look_up`]): the model supplies an id, never a card's
+//! account's store and nowhere else ([`find`]): the model supplies an id, never a card's
 //! words. A citation the store doesn't know draws nothing, and the answer says how many there
 //! were. An id cited twice in one answer draws one card.
+//!
+//! An answer is the model's, written after reading mail anyone may have sent, so what a mail
+//! could make of it is bounded here:
+//!
+//! - **A card says who really sent the mail and where it is filed.** An answer can be made to
+//!   cite the very thread that steered it, and the card is Exo's own drawing, so it carries the
+//!   sender's address beside the name they chose, and says when the mail is in Spam or Trash.
+//! - **At most 50 cards an answer.** The store is asked about an answer's first 50 distinct
+//!   citations ([`cited`]) and the rest are counted in one line, however many a megabyte holds.
+//! - **An answer is read once.** [`Cards`] keeps what each message's text was read into, so
+//!   showing a chat again, as the view does every frame, reads nothing again until a text
+//!   changes.
+//! - **Nothing unseen is shown.** What a card, a chip or a step's line says goes through
+//!   [`markdown::clean`], as an answer's text does.
 //!
 //! The rest is what the page needs around a question: its title ([`title_of`]), its cut
 //! ([`question`]), the chip for what the user was looking at ([`chip_label`]) and the turns
 //! that go with a follow-up ([`turns`]).
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use exo_ai::{AiError, Choice, agent};
-use exo_store::{ChatMessage, ChatRole, ChatState, ChatStep, Store, ThreadId};
+use exo_store::{
+    ChatMessage, ChatRole, ChatState, ChatStep, EventStatus, Store, StoredEvent, ThreadDetail,
+    ThreadId, labels,
+};
 use jiff::{Timestamp, Zoned, civil::Date, tz::TimeZone};
 
 use super::{
@@ -41,6 +61,15 @@ pub(crate) const MAX_QUESTION: usize = 4_000;
 const MAX_TITLE: usize = 40;
 /// The most threads the chip's context names.
 pub(crate) const MAX_CHIP_THREADS: usize = 25;
+/// The most citations of one answer that are drawn as cards, and so the most the store is asked
+/// about for it. An answer may be a megabyte, with tens of thousands of them.
+const MAX_CARDS: usize = 50;
+/// How many times in all the store is asked about a citation while reading it fails.
+const MAX_TRIES: u8 = 3;
+/// On the card of a thread whose mail is in Spam.
+const SPAM: &str = "Spam";
+/// On the card of a thread whose mail is in Trash.
+const TRASH: &str = "Trash";
 
 /// Under an answer whose steps left something out.
 const CUT_SHORT: &str = "Some results were cut short. Ask to continue for more.";
@@ -72,8 +101,12 @@ const NO_TITLE: &str = "(No title)";
 pub(crate) struct ThreadCard {
     /// The thread's id.
     pub id: String,
-    /// Who its last message from someone else is from: their name, or else their address.
+    /// Who its last message from someone else is from: their name, or else their address. The
+    /// name is whatever the sender chose to be called.
     pub sender: String,
+    /// The address that message is from, which the card shows with the name: a mail called
+    /// `Google` is from whoever sent it.
+    pub sender_address: String,
     /// That message's subject.
     pub subject: String,
     /// When that message was sent.
@@ -82,6 +115,9 @@ pub(crate) struct ThreadCard {
     pub snippet: String,
     /// That message's `Message-ID`, which `Open all` searches for.
     pub message_id: Option<String>,
+    /// `Spam` or `Trash` when that message is in one of them, for the card to say so: mail the
+    /// user never saw in the inbox shouldn't read as mail they did.
+    pub flag: Option<&'static str>,
 }
 
 /// Shows how long each of its texts is, and none of the mail's words.
@@ -89,10 +125,12 @@ impl std::fmt::Debug for ThreadCard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ThreadCard")
             .field("sender", &characters(&self.sender))
+            .field("sender_address", &characters(&self.sender_address))
             .field("subject", &characters(&self.subject))
             .field("date", &self.date)
             .field("snippet", &characters(&self.snippet))
             .field("message_id", &self.message_id.is_some())
+            .field("flag", &self.flag)
             .finish()
     }
 }
@@ -132,31 +170,186 @@ pub(crate) enum Card {
     Event(EventCard),
 }
 
+/// What came of asking the store about a citation.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Found {
+    /// The store has it: its card.
+    Card(Card),
+    /// The store has no such thread or event, which is how a made-up id ends.
+    Nothing,
+    /// The store couldn't be read. It may have it.
+    Failed,
+}
+
+impl From<Option<Card>> for Found {
+    fn from(card: Option<Card>) -> Self {
+        card.map_or(Self::Nothing, Self::Card)
+    }
+}
+
+/// What is known of one citation.
+enum Known {
+    /// What the store has for it: a card, or nothing.
+    Answered(Option<Card>),
+    /// The store couldn't be read, this many times so far.
+    Failed(u8),
+}
+
+/// One part of an answer, as it was read.
+enum Part {
+    /// Text.
+    Text(Arc<[Block]>),
+    /// A citation that is drawn when the store has it.
+    Cite(Cite),
+}
+
+/// Shows which it is and how long, and none of the answer's words.
+impl std::fmt::Debug for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(blocks) => f.debug_tuple("Text").field(blocks).finish(),
+            Self::Cite(cite) => f.debug_tuple("Cite").field(cite).finish(),
+        }
+    }
+}
+
+/// An answer's text, read: its citations split out and its text parsed.
+struct Read {
+    /// The text that was read, to tell when a message's text has changed.
+    text: String,
+    /// Its text and its citations, in order. A citation is here once, and only the first
+    /// [`MAX_CARDS`] of them are.
+    parts: Vec<Part>,
+    /// How many more distinct citations it has than are in `parts`.
+    more: usize,
+}
+
+/// Shows how much was read, and none of the answer's words.
+impl std::fmt::Debug for Read {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Read")
+            .field("text", &characters(&self.text))
+            .field("parts", &self.parts.len())
+            .field("more", &self.more)
+            .finish()
+    }
+}
+
+impl Read {
+    /// Reads `text`.
+    fn of(text: &str) -> Self {
+        let mut parts = Vec::new();
+        let mut seen = HashSet::new();
+        let mut more = 0;
+        for piece in cite::split(text) {
+            match piece {
+                Piece::Text(text) => {
+                    let blocks = markdown::parse(text);
+                    if !blocks.is_empty() {
+                        parts.push(Part::Text(blocks.into()));
+                    }
+                }
+                Piece::Cite(cite) => {
+                    let drawn = seen.len() < MAX_CARDS;
+                    if !seen.insert(cite.clone()) {
+                        continue;
+                    }
+                    if drawn {
+                        parts.push(Part::Cite(cite));
+                    } else {
+                        more += 1;
+                    }
+                }
+            }
+        }
+        Self {
+            text: text.to_owned(),
+            parts,
+            more,
+        }
+    }
+}
+
 /// What the store said of each citation the page asked it about: a card, or that it has none.
 /// A citation that isn't here hasn't been answered yet.
+///
+/// It also keeps what each message's text was last read into (its parsed text and its
+/// citations), by the message's id, so that showing the chat again reads no answer again. Both
+/// are of the chat that shows, and both are forgotten together ([`Cards::clear`]).
 #[derive(Default)]
-pub(crate) struct Cards(HashMap<Cite, Option<Card>>);
+pub(crate) struct Cards {
+    /// What is known of each citation.
+    known: HashMap<Cite, Known>,
+    /// What each message's text was last read into, by the message's id. Behind a lock because
+    /// a chat is shown through a shared reference. Only the page's own thread takes it.
+    read: Mutex<HashMap<String, Arc<Read>>>,
+}
 
 impl Cards {
-    /// Records what the store has for `cite`: its card, or nothing.
-    pub(crate) fn set(&mut self, cite: Cite, card: Option<Card>) {
-        self.0.insert(cite, card);
+    /// Records what came of asking the store about `cite`: its card, nothing, or that the
+    /// store couldn't be read (for which an `Option<Card>` never stands: `None` is nothing).
+    pub(crate) fn set(&mut self, cite: Cite, found: impl Into<Found>) {
+        let known = match found.into() {
+            Found::Card(card) => Known::Answered(Some(card)),
+            Found::Nothing => Known::Answered(None),
+            Found::Failed => {
+                let before = match self.known.get(&cite) {
+                    Some(Known::Failed(times)) => *times,
+                    _ => 0,
+                };
+                Known::Failed(before.saturating_add(1))
+            }
+        };
+        self.known.insert(cite, known);
     }
 
     /// What the store has for `cite`. `None` until it has answered, and `Some(None)` when it
     /// has nothing.
     pub(crate) fn get(&self, cite: &Cite) -> Option<Option<&Card>> {
-        self.0.get(cite).map(Option::as_ref)
+        match self.known.get(cite)? {
+            Known::Answered(card) => Some(card.as_ref()),
+            Known::Failed(_) => None,
+        }
     }
 
-    /// Whether the store has answered for `cite`.
+    /// Whether the store need not be asked about `cite`: it has answered, or reading it has
+    /// failed [`MAX_TRIES`] times. After a failure short of that this is `false`, so the page
+    /// asks again.
     pub(crate) fn knows(&self, cite: &Cite) -> bool {
-        self.0.contains_key(cite)
+        match self.known.get(cite) {
+            None => false,
+            Some(Known::Answered(_)) => true,
+            Some(Known::Failed(times)) => *times >= MAX_TRIES,
+        }
     }
 
-    /// Forgets every answer, so the next chat shown asks afresh.
+    /// Whether reading `cite` failed every time it was tried, so that it is said to be unread
+    /// and not to be missing.
+    fn gave_up(&self, cite: &Cite) -> bool {
+        matches!(self.known.get(cite), Some(Known::Failed(times)) if *times >= MAX_TRIES)
+    }
+
+    /// Forgets every answer and everything read, so the next chat shown asks afresh.
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        self.known.clear();
+        self.read
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// The text of the message with the id `message`, read: from what was kept when the text is
+    /// what it was, and read now and kept when it isn't.
+    fn read_of(&self, message: &str, text: &str) -> Arc<Read> {
+        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = read.get(message)
+            && kept.text == text
+        {
+            return Arc::clone(kept);
+        }
+        let fresh = Arc::new(Read::of(text));
+        read.insert(message.to_owned(), Arc::clone(&fresh));
+        fresh
     }
 }
 
@@ -179,8 +372,9 @@ pub(crate) enum Shown {
         /// Whether the run is still going.
         live: bool,
     },
-    /// Text of the answer.
-    Text(Vec<Block>),
+    /// Text of the answer. Shared with what [`Cards`] keeps of the answer, so showing a chat
+    /// copies none of it.
+    Text(Arc<[Block]>),
     /// A thread the answer cites.
     Thread(ThreadCard),
     /// An event the answer cites.
@@ -240,6 +434,7 @@ pub(crate) fn shown(messages: &[ChatMessage], cards: &Cards, running: Option<&Li
                     running.filter(|live| live.message.as_deref() == Some(message.id.as_str()));
                 match live {
                     Some(live) => working(
+                        &message.id,
                         &live.text,
                         &live.steps,
                         live.waiting_for_place,
@@ -248,7 +443,14 @@ pub(crate) fn shown(messages: &[ChatMessage], cards: &Cards, running: Option<&Li
                     ),
                     // A run of this account's other tab.
                     None if message.state == ChatState::Running => {
-                        working(&message.text, &message.steps, false, cards, &mut out);
+                        working(
+                            &message.id,
+                            &message.text,
+                            &message.steps,
+                            false,
+                            cards,
+                            &mut out,
+                        );
                     }
                     None => answered(message, at + 1 == messages.len(), cards, &mut out),
                 }
@@ -273,31 +475,43 @@ pub(crate) fn shown(messages: &[ChatMessage], cards: &Cards, running: Option<&Li
     out
 }
 
-/// Every citation `messages` and the run's text so far hold, and every thread a question was
-/// sent with alone: what the page asks the store about.
+/// What the page asks the store about: the citations of `messages` and of the run's text so
+/// far that are drawn as cards, which are each answer's first [`MAX_CARDS`] distinct ones, and
+/// every thread a question was sent with alone. Each is here once. An answer is read no further
+/// than its last citation that counts.
 pub(crate) fn cited(messages: &[ChatMessage], running: Option<&Live>) -> Vec<Cite> {
     let mut cites = Vec::new();
     let mut seen = HashSet::new();
-    let mut add = |cite: Cite| {
-        if seen.insert(cite.clone()) {
-            cites.push(cite);
-        }
-    };
     let answers = messages
         .iter()
         .filter(|message| message.role == ChatRole::Assistant)
         .map(|message| message.text.as_str())
         .chain(running.map(|live| live.text.as_str()));
     for answer in answers {
-        for piece in cite::split(answer) {
-            if let Piece::Cite(cite) = piece {
-                add(cite);
+        // The citations of this answer that are drawn.
+        let mut drawn = HashSet::new();
+        for piece in cite::pieces(answer) {
+            let Piece::Cite(cite) = piece else {
+                continue;
+            };
+            if drawn.contains(&cite) {
+                continue;
+            }
+            if drawn.len() >= MAX_CARDS {
+                break;
+            }
+            drawn.insert(cite.clone());
+            if seen.insert(cite.clone()) {
+                cites.push(cite);
             }
         }
     }
     for message in messages {
         if let [thread] = message.context.as_slice() {
-            add(Cite::Thread(thread.as_str().to_owned()));
+            let cite = Cite::Thread(thread.as_str().to_owned());
+            if seen.insert(cite.clone()) {
+                cites.push(cite);
+            }
         }
     }
     cites
@@ -370,32 +584,47 @@ pub(crate) fn turns(messages: &[ChatMessage], before: u32) -> Vec<agent::Message
 }
 
 /// What the account's store has for `cite`: a thread's card from its headers, or an event's
-/// from the events of `calendars` on its day, in `zone`. `None` when the store has no such
-/// thread or event, which is how a made-up id ends.
-pub(crate) async fn look_up(
+/// from the events of `calendars` on its day, in `zone`. [`Found::Nothing`] when the store has no
+/// such thread or event, which is how a made-up id ends, and [`Found::Failed`] when the store
+/// couldn't be read, which says nothing of whether it has one: [`Cards::set`] takes that too,
+/// and the page then asks again.
+pub(crate) async fn find(
     store: &Store,
     calendars: &[String],
     zone: &TimeZone,
     cite: &Cite,
-) -> Option<Card> {
+) -> Found {
     match cite {
-        Cite::Thread(id) => thread_card(store, id).await.map(Card::Thread),
-        Cite::Event { day, key } => event_card(store, calendars, zone, *day, key)
-            .await
-            .map(Card::Event),
+        Cite::Thread(id) => match store.thread_headers(&ThreadId::new(id.as_str())).await {
+            Ok(Some(detail)) => thread_card(&detail, id)
+                .map_or(Found::Nothing, |card| Found::Card(Card::Thread(card))),
+            Ok(None) => Found::Nothing,
+            // The error may quote what it was reading, so it isn't logged.
+            Err(_) => {
+                log::warn!("agent: a cited thread couldn't be read from the store");
+                Found::Failed
+            }
+        },
+        Cite::Event { day, key } => {
+            let Ok(next) = day.tomorrow() else {
+                return Found::Nothing;
+            };
+            match store.events(calendars, *day..next, zone).await {
+                Ok(events) => event_card(&events, zone, *day, key)
+                    .map_or(Found::Nothing, |card| Found::Card(Card::Event(card))),
+                Err(_) => {
+                    log::warn!("agent: a cited event's day couldn't be read from the store");
+                    Found::Failed
+                }
+            }
+        }
     }
 }
 
-/// The card of thread `id`: its last message that isn't a draft and isn't the user's, or else
-/// its last, for the sender, subject, date, snippet and `Message-ID`.
-async fn thread_card(store: &Store, id: &str) -> Option<ThreadCard> {
-    let detail = match store.thread_headers(&ThreadId::new(id)).await {
-        Ok(detail) => detail?,
-        Err(error) => {
-            log::warn!("agent: reading a cited thread: {error}");
-            return None;
-        }
-    };
+/// The card of the thread `id` that the store has as `detail`: its last message that isn't a
+/// draft and isn't the user's, or else its last, for the sender's name and address, the
+/// subject, date, snippet and `Message-ID`, and whether it is in Spam or Trash.
+fn thread_card(detail: &ThreadDetail, id: &str) -> Option<ThreadCard> {
     let sent: Vec<_> = detail
         .messages
         .iter()
@@ -407,47 +636,55 @@ async fn thread_card(store: &Store, id: &str) -> Option<ThreadCard> {
         .find(|message| !message.from.as_ref().is_some_and(|from| from.is_me))
         .copied();
     let message = theirs.or(sent.last().copied()).or(detail.messages.last())?;
-    let sender = message.from.as_ref().map_or_else(String::new, |from| {
-        from.name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(from.email.as_str())
-            .to_owned()
-    });
+    let sender_address = message
+        .from
+        .as_ref()
+        .map_or_else(String::new, |from| cleaned(&from.email));
+    let sender = message
+        .from
+        .as_ref()
+        .and_then(|from| from.name.as_deref())
+        .map(cleaned)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| sender_address.clone());
     let subject = if message.subject.trim().is_empty() {
-        detail.subject.clone()
+        &detail.subject
     } else {
-        message.subject.clone()
+        &message.subject
+    };
+    let flag = if message.has_label(labels::SPAM) {
+        Some(SPAM)
+    } else if message.has_label(labels::TRASH) {
+        Some(TRASH)
+    } else {
+        None
     };
     Some(ThreadCard {
         id: id.to_owned(),
         sender,
-        subject,
+        sender_address,
+        subject: markdown::clean(subject).into_owned(),
         date: message.date,
-        snippet: message.snippet.clone(),
+        snippet: markdown::clean(&message.snippet).into_owned(),
         message_id: message.rfc822_id.clone(),
+        flag,
     })
 }
 
-/// The card of the event with `key` among the stored events of `calendars` on `day`.
-async fn event_card(
-    store: &Store,
-    calendars: &[String],
-    zone: &TimeZone,
-    day: Date,
-    key: &str,
-) -> Option<EventCard> {
-    let next = day.tomorrow().ok()?;
-    let events = match store.events(calendars, day..next, zone).await {
-        Ok(events) => events,
-        Err(error) => {
-            log::warn!("agent: reading a cited event's day: {error}");
-            return None;
-        }
-    };
+/// `written` as a card says it: trimmed, and without the characters that are never seen
+/// ([`markdown::clean`]).
+fn cleaned(written: &str) -> String {
+    markdown::clean(written).trim().to_owned()
+}
+
+/// The card of the event with `key` among `events`, the stored events of its `day`. A
+/// cancelled event has none, as the agent's tools list none.
+fn event_card(events: &[StoredEvent], zone: &TimeZone, day: Date, key: &str) -> Option<EventCard> {
     events.iter().find_map(|stored| {
         let event = &stored.event;
+        if event.status == EventStatus::Cancelled {
+            return None;
+        }
         let (starts, ends) = (event.start.as_ref()?, event.end.as_ref()?);
         let (start, end) = (starts.zoned(zone)?, ends.zoned(zone)?);
         if crate::calendar::event_key(stored, event, &start) != key {
@@ -456,13 +693,13 @@ async fn event_card(
         let title = event
             .summary
             .as_deref()
-            .map(str::trim)
+            .map(cleaned)
             .filter(|summary| !summary.is_empty())
-            .unwrap_or(NO_TITLE);
+            .unwrap_or_else(|| NO_TITLE.to_owned());
         Some(EventCard {
             key: key.to_owned(),
             day,
-            title: title.to_owned(),
+            title,
             when: when(&start, &end, starts.is_all_day() && ends.is_all_day()),
             guests: event
                 .attendees
@@ -494,8 +731,16 @@ fn when(start: &Zoned, end: &Zoned, all_day: bool) -> String {
 
 /// A run under way: what it has said so far and the cards for it, then its steps line, which
 /// is the last thing in the chat while it works.
-fn working(text: &str, steps: &[ChatStep], waiting: bool, cards: &Cards, out: &mut Vec<Shown>) {
-    answer(text, cards, out);
+fn working(
+    message: &str,
+    text: &str,
+    steps: &[ChatStep],
+    waiting: bool,
+    cards: &Cards,
+    out: &mut Vec<Shown>,
+) {
+    // What its citations leave unsaid is said when it has ended.
+    answer(message, text, cards, out);
     let lines: Vec<String> = steps.iter().map(line_of).collect();
     let folded = if waiting {
         WAITING.to_owned()
@@ -520,12 +765,26 @@ fn answered(message: &ChatMessage, last: bool, cards: &Cards, out: &mut Vec<Show
             live: false,
         });
     }
-    let missing = answer(&message.text, cards, out);
-    if missing > 0 {
-        out.push(Shown::Note(if missing == 1 {
+    let left = answer(&message.id, &message.text, cards, out);
+    if left.missing > 0 {
+        out.push(Shown::Note(if left.missing == 1 {
             "1 item it named isn't in this mailbox.".to_owned()
         } else {
-            format!("{missing} items it named aren't in this mailbox.")
+            format!("{} items it named aren't in this mailbox.", left.missing)
+        }));
+    }
+    if left.unread > 0 {
+        out.push(Shown::Note(if left.unread == 1 {
+            "1 item it named couldn't be read.".to_owned()
+        } else {
+            format!("{} items it named couldn't be read.", left.unread)
+        }));
+    }
+    if left.more > 0 {
+        out.push(Shown::Note(if left.more == 1 {
+            "1 more isn't shown.".to_owned()
+        } else {
+            format!("{} more aren't shown.", left.more)
         }));
     }
     let cut_short = message
@@ -550,12 +809,12 @@ fn answered(message: &ChatMessage, last: bool, cards: &Cards, out: &mut Vec<Show
             buttons.push((CONTINUE, Action::Continue));
         }
         ChatState::Failed => {
-            let why = message.note.clone().unwrap_or_else(|| FAILED.to_owned());
+            let why = message.note.as_deref().unwrap_or(FAILED);
             buttons.push((TRY_AGAIN, Action::TryAgain));
-            if settings_can_fix(&why) {
+            if settings_can_fix(why) {
                 buttons.push((OPEN_SETTINGS, Action::OpenSettings));
             }
-            out.push(Shown::Note(why));
+            out.push(Shown::Note(markdown::clean(why).into_owned()));
         }
         // Drawn as a run under way, not here.
         ChatState::Running => {}
@@ -565,10 +824,22 @@ fn answered(message: &ChatMessage, last: bool, cards: &Cards, out: &mut Vec<Show
     }
 }
 
-/// The text of an answer and the cards for its citations, in order. Returns how many citations
-/// the store has nothing for. A citation the store hasn't answered for yet draws nothing and
-/// isn't counted, and neither is one seen before in this answer.
-fn answer(text: &str, cards: &Cards, out: &mut Vec<Shown>) -> usize {
+/// What an answer's citations leave to be said under it.
+#[derive(Default)]
+struct Left {
+    /// How many the store has nothing for.
+    missing: usize,
+    /// How many the store couldn't be read for, each time it was tried.
+    unread: usize,
+    /// How many there are past the [`MAX_CARDS`] that are drawn.
+    more: usize,
+}
+
+/// The text of the answer in the message with the id `message`, and the cards for its
+/// citations, in order. Returns what its citations leave to be said. A citation the store
+/// hasn't answered for yet draws nothing and isn't counted, and neither is one seen before in
+/// this answer. Past the first [`MAX_CARDS`] of an answer none is drawn.
+fn answer(message: &str, text: &str, cards: &Cards, out: &mut Vec<Shown>) -> Left {
     /// Ends a row of thread cards: with two or more to search for, `Open all` follows them.
     fn end_row(row: &mut Vec<String>, out: &mut Vec<Shown>) {
         let ids = std::mem::take(row);
@@ -576,41 +847,36 @@ fn answer(text: &str, cards: &Cards, out: &mut Vec<Shown>) -> usize {
             out.push(Shown::OpenAll(ids));
         }
     }
-    let mut seen = HashSet::new();
-    let mut missing = 0;
+    let read = cards.read_of(message, text);
+    let mut left = Left {
+        more: read.more,
+        ..Left::default()
+    };
     // The `Message-ID`s of the thread cards in a row so far.
     let mut row = Vec::new();
-    for piece in cite::split(text) {
-        match piece {
-            Piece::Text(text) => {
-                let blocks = markdown::parse(text);
-                if !blocks.is_empty() {
+    for part in &read.parts {
+        match part {
+            Part::Text(blocks) => {
+                end_row(&mut row, out);
+                out.push(Shown::Text(Arc::clone(blocks)));
+            }
+            Part::Cite(cite) => match (cite, cards.get(cite)) {
+                (Cite::Thread(_), Some(Some(Card::Thread(card)))) => {
+                    row.extend(card.message_id.clone());
+                    out.push(Shown::Thread(card.clone()));
+                }
+                (Cite::Event { .. }, Some(Some(Card::Event(card)))) => {
                     end_row(&mut row, out);
-                    out.push(Shown::Text(blocks));
+                    out.push(Shown::Event(card.clone()));
                 }
-            }
-            Piece::Cite(cite) => {
-                if !seen.insert(cite.clone()) {
-                    continue;
-                }
-                match (&cite, cards.get(&cite)) {
-                    (Cite::Thread(_), Some(Some(Card::Thread(card)))) => {
-                        row.extend(card.message_id.clone());
-                        out.push(Shown::Thread(card.clone()));
-                    }
-                    (Cite::Event { .. }, Some(Some(Card::Event(card)))) => {
-                        end_row(&mut row, out);
-                        out.push(Shown::Event(card.clone()));
-                    }
-                    // Not answered yet.
-                    (_, None) => {}
-                    (_, Some(_)) => missing += 1,
-                }
-            }
+                // Not answered yet, unless reading it was given up.
+                (_, None) => left.unread += usize::from(cards.gave_up(cite)),
+                (_, Some(_)) => left.missing += 1,
+            },
         }
     }
     end_row(&mut row, out);
-    missing
+    left
 }
 
 /// A step's line, as the toolbox words it.
@@ -619,7 +885,9 @@ fn line_of(step: &ChatStep) -> String {
         .outcome
         .as_ref()
         .map(|ended| (ended.ok, ended.summary.as_str()));
-    tools::step_line(&step.tool, &step.arguments, outcome)
+    // The arguments are the model's, and the summary may quote the mailbox.
+    let line = tools::step_line(&step.tool, &step.arguments, outcome);
+    markdown::clean(&line).into_owned()
 }
 
 /// Every step's line as one: joined with ` · `, the same line said `n` times as `… ×n` where
@@ -663,7 +931,7 @@ fn sent_with(context: &[ThreadId], cards: &Cards) -> Option<String> {
 
 /// The chip for one thread, with its subject when that is known and isn't empty.
 fn one_thread(subject: Option<&str>) -> String {
-    match subject.map(str::trim).filter(|subject| !subject.is_empty()) {
+    match subject.map(cleaned).filter(|subject| !subject.is_empty()) {
         Some(subject) => format!("This thread: {subject}"),
         None => "This thread".to_owned(),
     }
@@ -688,7 +956,9 @@ fn characters(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use exo_ai::Tool;
-    use exo_store::StepOutcome;
+    use exo_store::{
+        Body, CalendarEvent, Contact, EventAttendee, EventTime, MessageDetail, StepOutcome,
+    };
     use serde_json::json;
 
     use super::*;
@@ -749,10 +1019,12 @@ mod tests {
         ThreadCard {
             id: FIGMA.to_owned(),
             sender: "Figma".to_owned(),
+            sender_address: "billing@figma.com".to_owned(),
             subject: "Your plan renews Dec 14".to_owned(),
             date: at(),
             snippet: "Your Professional plan renews on Dec 14 for $180.".to_owned(),
             message_id: Some("renewal-1214@figma.com".to_owned()),
+            flag: None,
         }
     }
 
@@ -760,10 +1032,12 @@ mod tests {
         ThreadCard {
             id: LENA.to_owned(),
             sender: "Lena Ortiz".to_owned(),
+            sender_address: "lena@ortizproperty.com".to_owned(),
             subject: "Re: lease renewal".to_owned(),
             date: at(),
             snippet: "Can you confirm the new term by Friday?".to_owned(),
             message_id: Some("CAF3k9-lease@mail.ortizproperty.com".to_owned()),
+            flag: None,
         }
     }
 
@@ -783,7 +1057,7 @@ mod tests {
         let mut cards = Cards::default();
         cards.set(Cite::Thread(FIGMA.to_owned()), Some(Card::Thread(figma())));
         cards.set(Cite::Thread(LENA.to_owned()), Some(Card::Thread(lena())));
-        cards.set(Cite::Thread(NOWHERE.to_owned()), None);
+        cards.set(Cite::Thread(NOWHERE.to_owned()), Found::Nothing);
         let event = standup();
         cards.set(
             Cite::Event {
@@ -796,7 +1070,7 @@ mod tests {
     }
 
     fn text(said: &str) -> Shown {
-        Shown::Text(markdown::parse(said))
+        Shown::Text(markdown::parse(said).into())
     }
 
     fn note(said: &str) -> Shown {
@@ -858,13 +1132,13 @@ mod tests {
             "- [[thread:0000000000000000]]\n- [[thread:{NOWHERE}]]\n- [[event:2026-12-08:made-up]]"
         );
         let mut known = cards();
-        known.set(Cite::Thread("0000000000000000".to_owned()), None);
+        known.set(Cite::Thread("0000000000000000".to_owned()), Found::Nothing);
         known.set(
             Cite::Event {
                 day: jiff::civil::date(2026, 12, 8),
                 key: "made-up".to_owned(),
             },
-            None,
+            Found::Nothing,
         );
         assert_eq!(
             answered_with(&answer, &known),
@@ -955,6 +1229,594 @@ mod tests {
             ),
             vec![text("Tuesday:"), Shown::Event(standup())]
         );
+    }
+
+    /// The thread numbered `at` of a long list of renewals.
+    fn renewal(at: usize) -> String {
+        format!("18c3b07d5e1a{at:04x}")
+    }
+
+    /// The thread cards among `blocks`, by their ids.
+    fn drawn(blocks: &[Shown]) -> Vec<String> {
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                Shown::Thread(card) => Some(card.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_answer_draws_at_most_fifty_cards() {
+        let mut known = Cards::default();
+        for at in 0..60 {
+            known.set(
+                Cite::Thread(renewal(at)),
+                Some(Card::Thread(ThreadCard {
+                    id: renewal(at),
+                    message_id: Some(format!("renewal-{at}@figma.com")),
+                    ..figma()
+                })),
+            );
+        }
+        // Sixty threads, each cited twice in a row, and the first once more at the end.
+        let cited_twice = |threads: usize| -> String {
+            (0..threads)
+                .map(|at| format!("[[thread:{0}]]\n[[thread:{0}]]\n", renewal(at)))
+                .chain([format!("[[thread:{}]]", renewal(0))])
+                .collect()
+        };
+        let answer = cited_twice(60);
+        let blocks = answered_with(&answer, &known);
+        let first_fifty: Vec<String> = (0..50).map(renewal).collect();
+        assert_eq!(drawn(&blocks), first_fifty);
+        assert_eq!(blocks.len(), 52, "{blocks:?}");
+        assert!(
+            matches!(&blocks[50], Shown::OpenAll(ids) if ids.len() == 50),
+            "{blocks:?}"
+        );
+        assert_eq!(blocks[51], note("10 more aren't shown."));
+
+        // The store is asked about the fifty that are drawn and no other, each once.
+        let messages = [
+            asked(1, QUESTION),
+            said(2, &answer, ChatState::Done, vec![]),
+        ];
+        let asked_about: Vec<Cite> = (0..50).map(|at| Cite::Thread(renewal(at))).collect();
+        assert_eq!(cited(&messages, None), asked_about);
+        // And so it is of a run's text so far.
+        let live = Live {
+            message: Some(messages[1].id.clone()),
+            question: QUESTION.to_owned(),
+            chip: None,
+            text: answer.clone(),
+            steps: Vec::new(),
+            waiting_for_place: false,
+        };
+        assert_eq!(cited(&messages[..1], Some(&live)), asked_about);
+        // The limit is each answer's own: a second answer's citations are asked about too.
+        let second = format!("[[thread:{}]]\n[[thread:{LENA}]]", renewal(59));
+        let both = [
+            messages[0].clone(),
+            messages[1].clone(),
+            asked(3, "and from Lena?"),
+            said(4, &second, ChatState::Done, vec![]),
+        ];
+        let mut with_second = asked_about.clone();
+        with_second.extend([Cite::Thread(renewal(59)), Cite::Thread(LENA.to_owned())]);
+        assert_eq!(cited(&both, None), with_second);
+
+        // Fifty are all drawn and nothing is said, and one more is said as one.
+        let blocks = answered_with(&cited_twice(50), &known);
+        assert_eq!(drawn(&blocks).len(), 50);
+        assert!(!says(&blocks, "shown"), "{blocks:?}");
+        let blocks = answered_with(&cited_twice(51), &known);
+        assert_eq!(drawn(&blocks).len(), 50);
+        assert_eq!(blocks.last(), Some(&note("1 more isn't shown.")));
+
+        // Citations the store has nothing for count toward the fifty, and each line says its
+        // own number.
+        let unknown: String = (0..3)
+            .map(|at| format!("[[thread:ffffffffffff{at:04x}]]\n"))
+            .collect();
+        let mut with_unknown = Cards::default();
+        for at in 0..3 {
+            with_unknown.set(
+                Cite::Thread(format!("ffffffffffff{at:04x}")),
+                Found::Nothing,
+            );
+        }
+        for at in 0..60 {
+            with_unknown.set(
+                Cite::Thread(renewal(at)),
+                Some(Card::Thread(ThreadCard {
+                    id: renewal(at),
+                    ..figma()
+                })),
+            );
+        }
+        let blocks = answered_with(&format!("{unknown}{answer}"), &with_unknown);
+        assert_eq!(drawn(&blocks).len(), 47);
+        assert_eq!(
+            blocks[blocks.len() - 2..],
+            [
+                note("3 items it named aren't in this mailbox."),
+                note("13 more aren't shown."),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_megabyte_of_citations_asks_the_store_about_fifty() {
+        // Some forty thousand threads no mailbox has, each cited once, on one line.
+        let mut answer = String::new();
+        let mut threads = 0_usize;
+        while answer.len() < 1 << 20 {
+            answer.push_str(&format!("[[thread:{threads:016x}]] "));
+            threads += 1;
+        }
+        assert!(threads > 30_000, "{threads}");
+        let messages = [
+            asked(1, QUESTION),
+            said(2, &answer, ChatState::Done, vec![]),
+        ];
+        let started = std::time::Instant::now();
+        let asked_about = cited(&messages, None);
+        assert_eq!(asked_about.len(), 50);
+        let mut known = Cards::default();
+        for cite in asked_about {
+            known.set(cite, Found::Nothing);
+        }
+        let blocks = shown(&messages, &known, None);
+        assert_eq!(
+            blocks[1..],
+            [
+                note("50 items it named aren't in this mailbox."),
+                note(&format!("{} more aren't shown.", threads - 50)),
+            ]
+        );
+        // Shown again, as the view shows it every frame, it isn't read again.
+        for _ in 0..200 {
+            assert_eq!(shown(&messages, &known, None).len(), 3);
+            assert_eq!(cited(&messages, None).len(), 50);
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn an_answer_is_read_once_until_its_text_changes() {
+        /// The first text among `blocks`.
+        fn first_text(blocks: &[Shown]) -> Arc<[Block]> {
+            blocks
+                .iter()
+                .find_map(|block| match block {
+                    Shown::Text(blocks) => Some(Arc::clone(blocks)),
+                    _ => None,
+                })
+                .expect("a text")
+        }
+        let mut known = cards();
+        let answer =
+            format!("**Two** renewals are waiting:\n[[thread:{FIGMA}]]\n[[thread:{LENA}]]");
+        let messages = [
+            asked(1, QUESTION),
+            said(2, &answer, ChatState::Done, vec![]),
+        ];
+        let first = shown(&messages, &known, None);
+        let again = shown(&messages, &known, None);
+        assert_eq!(first, again);
+        assert!(
+            Arc::ptr_eq(&first_text(&first), &first_text(&again)),
+            "the same text, read once"
+        );
+
+        // A card that arrives later is drawn into what was read, which isn't read again.
+        let mut later = Cards::default();
+        let before = shown(&messages, &later, None);
+        assert_eq!(drawn(&before), Vec::<String>::new());
+        later.set(Cite::Thread(FIGMA.to_owned()), Some(Card::Thread(figma())));
+        let after = shown(&messages, &later, None);
+        assert_eq!(drawn(&after), [FIGMA]);
+        assert!(Arc::ptr_eq(&first_text(&before), &first_text(&after)));
+
+        // The same message with more text, as a run's has from step to step, is read again.
+        let longer = format!("{answer}\n\nFigma's is due first.");
+        let grown = [
+            asked(1, QUESTION),
+            said(2, &longer, ChatState::Done, vec![]),
+        ];
+        let regrown = shown(&grown, &known, None);
+        assert!(says(&regrown, "due first"), "{regrown:?}");
+        assert!(!Arc::ptr_eq(&first_text(&first), &first_text(&regrown)));
+        // And so is its first text, shown once more.
+        let back = shown(&messages, &known, None);
+        assert_eq!(back, first);
+        assert!(!says(&back, "due first"));
+
+        // A run's own text is kept the same way, by its message.
+        let running = said(2, "", ChatState::Running, vec![]);
+        let live = Live {
+            message: Some(running.id.clone()),
+            question: QUESTION.to_owned(),
+            chip: None,
+            text: answer.clone(),
+            steps: Vec::new(),
+            waiting_for_place: false,
+        };
+        let under_way = [asked(1, QUESTION), running];
+        let once = shown(&under_way, &known, Some(&live));
+        let twice = shown(&under_way, &known, Some(&live));
+        assert!(Arc::ptr_eq(&first_text(&once), &first_text(&twice)));
+
+        // Another chat is shown: everything read is forgotten with the cards.
+        known.clear();
+        let fresh = shown(&messages, &known, None);
+        assert_eq!(drawn(&fresh), Vec::<String>::new());
+        assert!(!Arc::ptr_eq(&first_text(&back), &first_text(&fresh)));
+    }
+
+    #[test]
+    fn a_citation_the_store_could_not_read_is_asked_about_again() {
+        let cite = Cite::Thread(FIGMA.to_owned());
+        let answer = format!("One renewal:\n[[thread:{FIGMA}]]");
+        let mut known = Cards::default();
+        // Until it has failed three times it is as if the store hadn't answered: nothing is
+        // drawn, nothing is said, and the page asks again.
+        for tried in 1..MAX_TRIES {
+            known.set(cite.clone(), Found::Failed);
+            assert!(!known.knows(&cite), "asked again after {tried}");
+            assert_eq!(known.get(&cite), None);
+            assert_eq!(answered_with(&answer, &known), vec![text("One renewal:")]);
+        }
+        // Then it is left, and said to be unread, not missing.
+        known.set(cite.clone(), Found::Failed);
+        assert!(known.knows(&cite));
+        assert_eq!(known.get(&cite), None);
+        assert_eq!(
+            answered_with(&answer, &known),
+            vec![
+                text("One renewal:"),
+                note("1 item it named couldn't be read.")
+            ]
+        );
+        let two = format!("{answer}\n[[thread:{LENA}]]\n[[thread:{NOWHERE}]]");
+        for _ in 0..MAX_TRIES {
+            known.set(Cite::Thread(LENA.to_owned()), Found::Failed);
+        }
+        known.set(Cite::Thread(NOWHERE.to_owned()), Found::Nothing);
+        assert_eq!(
+            answered_with(&two, &known),
+            vec![
+                text("One renewal:"),
+                note("1 item it named isn't in this mailbox."),
+                note("2 items it named couldn't be read."),
+            ]
+        );
+
+        // A read that works after one that failed is what counts.
+        let mut known = Cards::default();
+        known.set(cite.clone(), Found::Failed);
+        known.set(cite.clone(), Found::Card(Card::Thread(figma())));
+        assert!(known.knows(&cite));
+        assert_eq!(
+            answered_with(&answer, &known),
+            vec![text("One renewal:"), Shown::Thread(figma())]
+        );
+        known.set(cite.clone(), Found::Failed);
+        assert!(!known.knows(&cite), "one failure, counted from the start");
+        known.set(cite.clone(), Found::Nothing);
+        assert_eq!(known.get(&cite), Some(None));
+        // The chat shown again asks afresh.
+        for _ in 0..MAX_TRIES {
+            known.set(cite.clone(), Found::Failed);
+        }
+        assert!(known.knows(&cite));
+        known.clear();
+        assert!(!known.knows(&cite));
+        assert_eq!(answered_with(&answer, &known), vec![text("One renewal:")]);
+
+        // What the page hands over as a card or none is a card or nothing, never a failure.
+        assert_eq!(Found::from(None::<Card>), Found::Nothing);
+        assert_eq!(
+            Found::from(Some(Card::Event(standup()))),
+            Found::Card(Card::Event(standup()))
+        );
+    }
+
+    /// A stored mail from `name` at `address`, filed under `filed`.
+    fn mail(
+        name: Option<&str>,
+        address: &str,
+        filed: &[&str],
+        subject: &str,
+        snippet: &str,
+    ) -> MessageDetail {
+        MessageDetail {
+            id: format!("19a1{:04x}", subject.len() + snippet.len()),
+            labels: filed.iter().map(|label| (*label).to_owned()).collect(),
+            date: at(),
+            from: Some(Contact {
+                name: name.map(str::to_owned),
+                email: address.to_owned(),
+                is_me: address == "maya@brightmoor.co",
+            }),
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            subject: subject.to_owned(),
+            snippet: snippet.to_owned(),
+            rfc822_id: Some(format!(
+                "CAF3k9-{}@mail.brightmoor.co",
+                subject.len() + snippet.len()
+            )),
+            in_reply_to: None,
+            references: Vec::new(),
+            list_id: None,
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+            headers: Vec::new(),
+            body: Body::default(),
+            attachments: Vec::new(),
+            failure: None,
+            scheduled: None,
+            sending: false,
+        }
+    }
+
+    /// The stored thread [`FIGMA`] with `messages`, oldest first.
+    fn thread(messages: Vec<MessageDetail>) -> ThreadDetail {
+        ThreadDetail {
+            id: ThreadId::new(FIGMA),
+            subject: "Your plan renews Dec 14".to_owned(),
+            labels: Vec::new(),
+            muted: false,
+            reminder: None,
+            messages,
+        }
+    }
+
+    #[test]
+    fn a_card_says_who_sent_the_mail_and_where_it_is_filed() {
+        /// What a card says of its sender and where its mail is.
+        fn sender(card: &ThreadCard) -> (&str, &str, Option<&'static str>) {
+            (&card.sender, &card.sender_address, card.flag)
+        }
+        // A mail that calls itself Google, which went to Spam: the card says both.
+        let alert = mail(
+            Some("Google"),
+            "security@accounts-google.security-check.net",
+            &[labels::SPAM, labels::UNREAD],
+            "Security alert",
+            "Someone has your password. Sign in now to keep your account.",
+        );
+        let card = thread_card(&thread(vec![alert.clone()]), FIGMA).expect("a card");
+        assert_eq!(
+            sender(&card),
+            (
+                "Google",
+                "security@accounts-google.security-check.net",
+                Some("Spam")
+            )
+        );
+        assert_eq!(card.subject, "Security alert");
+        assert_eq!(card.id, FIGMA);
+        assert_eq!(card.message_id, alert.rfc822_id);
+
+        let figma_s = |filed: &[&str]| {
+            mail(
+                Some(" Figma "),
+                "billing@figma.com",
+                filed,
+                "Your plan renews Dec 14",
+                "Your Professional plan renews on Dec 14 for $180.",
+            )
+        };
+        let card = thread_card(&thread(vec![figma_s(&[labels::TRASH])]), FIGMA).expect("a card");
+        assert_eq!(sender(&card), ("Figma", "billing@figma.com", Some("Trash")));
+        let card = thread_card(&thread(vec![figma_s(&[labels::INBOX])]), FIGMA).expect("a card");
+        assert_eq!(sender(&card), ("Figma", "billing@figma.com", None));
+        assert_eq!(
+            card,
+            ThreadCard {
+                message_id: card.message_id.clone(),
+                ..figma()
+            }
+        );
+
+        // With no name, or a name of nothing, the sender is the address.
+        for name in [None, Some("  "), Some("\u{200b}\u{202e}")] {
+            let unnamed = mail(
+                name,
+                "lena@ortizproperty.com",
+                &[labels::INBOX],
+                "Re: lease renewal",
+                "Can you confirm the new term by Friday?",
+            );
+            let card = thread_card(&thread(vec![unnamed]), LENA).expect("a card");
+            assert_eq!(
+                sender(&card),
+                ("lena@ortizproperty.com", "lena@ortizproperty.com", None),
+                "{name:?}"
+            );
+        }
+
+        // The card is of the last mail someone else sent, wherever that one is filed: here a
+        // stranger's reply into Lena's thread, which went to Spam, after the user's own reply
+        // and before her draft.
+        let lena_s = mail(
+            Some("Lena Ortiz"),
+            "lena@ortizproperty.com",
+            &[labels::INBOX],
+            "Re: lease renewal",
+            "Can you confirm the new term by Friday?",
+        );
+        let mine = mail(
+            Some("Maya Chen"),
+            "maya@brightmoor.co",
+            &[labels::SENT],
+            "Re: lease renewal",
+            "Friday works.",
+        );
+        let stranger = mail(
+            Some("Lena Ortiz"),
+            "lena@ortizproperty-leases.net",
+            &[labels::SPAM],
+            "Re: lease renewal",
+            "New bank details for the deposit are attached.",
+        );
+        let draft = mail(
+            Some("Maya Chen"),
+            "maya@brightmoor.co",
+            &[labels::DRAFT],
+            "Re: lease renewal",
+            "Thanks, I'll",
+        );
+        let card = thread_card(
+            &thread(vec![lena_s.clone(), mine.clone(), stranger, draft.clone()]),
+            LENA,
+        )
+        .expect("a card");
+        assert_eq!(
+            sender(&card),
+            ("Lena Ortiz", "lena@ortizproperty-leases.net", Some("Spam"))
+        );
+        let card = thread_card(&thread(vec![lena_s, mine, draft]), LENA).expect("a card");
+        assert_eq!(
+            sender(&card),
+            ("Lena Ortiz", "lena@ortizproperty.com", None)
+        );
+        assert!(thread_card(&thread(Vec::new()), LENA).is_none());
+
+        // Nothing unseen is on a card: a name, a subject and a snippet written to read as
+        // something else are shown as they are spelled.
+        let disguised = mail(
+            Some("Lena\u{202e} Ortiz\u{200b}"),
+            "lena@ortiz\u{200d}property.com",
+            &[labels::INBOX],
+            "lease\u{202e}fdp.exe\u{2069}",
+            "Open the \u{2066}lease\u{feff} today.",
+        );
+        let card = thread_card(&thread(vec![disguised]), LENA).expect("a card");
+        assert_eq!(
+            (
+                card.sender.as_str(),
+                card.sender_address.as_str(),
+                card.subject.as_str(),
+                card.snippet.as_str()
+            ),
+            (
+                "Lena Ortiz",
+                "lena@ortizproperty.com",
+                "leasefdp.exe",
+                "Open the lease today."
+            )
+        );
+    }
+
+    /// The walkthrough on Tuesday as the store has it, called `title`.
+    fn walkthrough(title: Option<&str>, status: EventStatus) -> StoredEvent {
+        let at = |written: &str| -> Zoned {
+            written
+                .parse::<jiff::civil::DateTime>()
+                .expect("a time")
+                .to_zoned(TimeZone::UTC)
+                .expect("a time there")
+        };
+        let guest = |address: &str| EventAttendee {
+            email: Some(address.to_owned()),
+            ..EventAttendee::default()
+        };
+        StoredEvent {
+            calendar_id: "maya@brightmoor.co".to_owned(),
+            event: CalendarEvent {
+                id: Some("4k2j9".to_owned()),
+                status,
+                summary: title.map(str::to_owned),
+                start: Some(EventTime::from_zoned(&at("2026-12-08T10:00"), false)),
+                end: Some(EventTime::from_zoned(&at("2026-12-08T11:00"), false)),
+                attendees: vec![guest("maya@brightmoor.co"), guest("lena@ortizproperty.com")],
+                ..CalendarEvent::default()
+            },
+            unsynced: false,
+        }
+    }
+
+    #[test]
+    fn a_cancelled_event_has_no_card() {
+        let day = jiff::civil::date(2026, 12, 8);
+        let key = "maya@brightmoor.co_4k2j9";
+        let card = |events: &[StoredEvent]| event_card(events, &TimeZone::UTC, day, key);
+        let held = walkthrough(Some("Lease walkthrough with Lena"), EventStatus::default());
+        assert_eq!(card(std::slice::from_ref(&held)), Some(standup()));
+        assert_ne!(EventStatus::default(), EventStatus::Cancelled);
+        // Cancelled, it has none, as the tools list none: the answer says one item isn't in
+        // the mailbox.
+        let cancelled = walkthrough(Some("Lease walkthrough with Lena"), EventStatus::Cancelled);
+        assert_eq!(card(std::slice::from_ref(&cancelled)), None);
+        assert_eq!(card(&[cancelled, held.clone()]), Some(standup()));
+        assert_eq!(
+            event_card(&[held], &TimeZone::UTC, day, "maya@brightmoor.co_9z8y7"),
+            None
+        );
+        assert_eq!(card(&[]), None);
+
+        // Its title is shown as it is spelled, and one that says nothing is no title.
+        let disguised = walkthrough(
+            Some(" Lease\u{202e} walkthrough\u{200b} "),
+            EventStatus::default(),
+        );
+        assert_eq!(
+            card(&[disguised]).map(|card| card.title),
+            Some("Lease walkthrough".to_owned())
+        );
+        for title in [None, Some(" "), Some("\u{2066}\u{2069}")] {
+            assert_eq!(
+                card(&[walkthrough(title, EventStatus::default())]).map(|card| card.title),
+                Some("(No title)".to_owned()),
+                "{title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chip_a_step_and_a_note_show_nothing_unseen() {
+        // A subject written to read as another file's name.
+        assert_eq!(
+            chip_label(&[(LENA.to_owned(), "lease\u{202e}fdp.exe\u{200b}".to_owned())]),
+            Some("This thread: leasefdp.exe".to_owned())
+        );
+        assert_eq!(
+            chip_label(&[(LENA.to_owned(), "\u{202e}\u{200b}".to_owned())]),
+            Some("This thread".to_owned())
+        );
+        // What the model searched for, and why a run failed.
+        let search = json!({ "query": "lease\u{202e}fdp.exe" });
+        let mut failed = said(
+            2,
+            "",
+            ChatState::Failed,
+            vec![step(1, "search_mail", search.clone(), "3 threads\u{200d}")],
+        );
+        failed.note = Some("Claude Code failed: lease\u{2067}fdp.exe".to_owned());
+        let blocks = shown(&[asked(1, QUESTION), failed], &cards(), None);
+        let Shown::Steps { folded, lines, .. } = &blocks[1] else {
+            panic!("no steps line: {blocks:?}");
+        };
+        let line = tools::step_line("search_mail", &search, Some((true, "3 threads\u{200d}")));
+        assert_eq!(*lines, [markdown::clean(&line).into_owned()]);
+        assert_eq!(folded, &lines[0]);
+        assert_eq!(blocks[2], note("Claude Code failed: leasefdp.exe"));
+        for block in &blocks {
+            let said = match block {
+                Shown::User { text, .. } | Shown::Note(text) => text.clone(),
+                Shown::Steps { folded, lines, .. } => format!("{folded}{}", lines.concat()),
+                _ => String::new(),
+            };
+            assert_eq!(markdown::clean(&said), said.as_str(), "{block:?}");
+        }
     }
 
     #[test]
@@ -1428,9 +2290,11 @@ mod tests {
             failed,
         ];
         let shown = format!(
-            "{:?} {:?}",
+            "{:?} {:?} {:?} {:?}",
             shown(&messages, &cards(), None),
-            Card::Event(standup())
+            Card::Event(standup()),
+            Found::Card(Card::Thread(lena())),
+            Read::of(&answer),
         );
         for word in [
             "renewal",
