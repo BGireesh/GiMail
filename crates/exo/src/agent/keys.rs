@@ -6,6 +6,10 @@
 //! it, `2` goes on to the week, Enter and `/` put the keyboard in the input box, and ⌘N starts a
 //! new chat. In the input box ([`Region::AgentInput`]) only Escape and ⌘N are bound, so every
 //! other key types, `1`, `2` and `3` included.
+//!
+//! While the chat that shows has a run under way, Escape stops the run, in the input box and
+//! out of it, and does nothing else: `1` still closes the view, and the next Escape does what
+//! it does without a run.
 
 use exo_commands::{Command, Commands, Region};
 
@@ -22,9 +26,15 @@ const ANYWHERE: &[Region] = &[Region::Agent, Region::AgentInput];
 /// The palette rows' icon: the sparkle the editor's AI button has.
 const ICON: &str = "ai/sparkle";
 
-/// Registers the Agent view's commands for this frame. `open` is whether the view is up, and
-/// `compose` whether a draft has the keyboard, where `3` types and the row shows no key.
-pub(crate) fn register(commands: &mut Commands<commands::Action>, open: bool, compose: bool) {
+/// Registers the Agent view's commands for this frame. `open` is whether the view is up,
+/// `compose` whether a draft has the keyboard, where `3` types and the row shows no key, and
+/// `running` whether the chat that shows has a run under way, which Escape then stops.
+pub(crate) fn register(
+    commands: &mut Commands<commands::Action>,
+    open: bool,
+    compose: bool,
+    running: bool,
+) {
     let action = commands::Action::Agent;
     commands.add(
         Command::shortcut("OPEN_AGENT", action(Action::Open))
@@ -57,7 +67,7 @@ pub(crate) fn register(commands: &mut Commands<commands::Action>, open: bool, co
     );
     commands.add(
         Command::shortcut("AGENT_CLOSE_KEY", action(Action::Close))
-            .keys(["1", "esc"])
+            .keys(if running { vec!["1"] } else { vec!["1", "esc"] })
             .regions(VIEW),
     );
     // Opening the week closes the view.
@@ -74,8 +84,15 @@ pub(crate) fn register(commands: &mut Commands<commands::Action>, open: bool, co
             .keys(["enter", "/"])
             .regions(VIEW),
     );
-    // Until a run can be under way (Task 5 of the mail agent plan), Escape in the box only gives
-    // the keyboard back to the transcript.
+    if running {
+        commands.add(
+            Command::shortcut("AGENT_STOP", action(Action::Stop))
+                .key("esc")
+                .regions(ANYWHERE),
+        );
+        return;
+    }
+    // Without a run, Escape in the box gives the keyboard back to the transcript.
     commands.add(
         Command::shortcut("AGENT_LEAVE_INPUT", action(Action::LeaveInput))
             .key("esc")

@@ -8,9 +8,16 @@
 //! ([`Action`]), its state on [`Mail`](crate::Mail) ([`Agent`]), and opening, closing and drawing
 //! it. The view is an overlay on the page, as the week view is: it covers everything right of the
 //! rail, and the list and the conversation under it are as they were when it closes. Its keys
-//! are in `keys` and what it shows while the agent can't run in `gate`. Its tools are Task 4 of
-//! the mail agent plan (`docs/superpowers/plans/2026-12-06-mail-agent-ask.md`), the chat model
-//! and the run controller Task 5, and the rest of its drawing Task 6.
+//! are in `keys` and what it shows while the agent can't run in `gate`. Its tools are in
+//! `tools`. A chat's messages become the blocks the view draws in `chat`, with `cite` and
+//! `markdown`, and a question is run and kept in `runs`, with what the run is told in `prompt`.
+//! The rest of its drawing is Task 6 of the mail agent plan
+//! (`docs/superpowers/plans/2026-12-06-mail-agent-ask.md`).
+//!
+//! What the view shows is read from the account's store, off the frame: [`Mail::agent_tick`]
+//! asks for the list of chats, the messages of the chat that shows and a card for each thread
+//! and event its answers cite, and each answer is taken in when it arrives. Only this tab's
+//! account is ever read.
 
 mod cards;
 mod chat;
@@ -28,18 +35,34 @@ mod view;
 
 pub(crate) use keys::register;
 
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
 use egui::{Order, Rect, Sense, UiBuilder};
+use exo_ai::Choice;
 use exo_commands::Region;
-use exo_store::{ChatId, ThreadId};
+use exo_store::{Chat, ChatId, ChatMessage, ChatRole, ChatState, ThreadId};
 use jiff::civil::Date;
 
+use self::{
+    chat::{Card, Cards, Shown},
+    cite::Cite,
+    runs::Running,
+};
 use crate::{Mail, calendar, commands, settings};
+
+/// How often a chat is read again while its answer is being written by a run that isn't this
+/// page's: this account's other tab's.
+const POLL: Duration = Duration::from_secs(1);
 
 /// Something the Agent view does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
     dead_code,
-    reason = "the chat's own actions are constructed from Tasks 5 and 6 of the mail agent plan"
+    reason = "`Send`, `Suggest`, `Rename`, `Delete`, `OpenThread`, `OpenEvent`, `OpenAll` and `DropChip` are constructed by the view, Task 6 of the mail agent plan"
 )]
 pub(crate) enum Action {
     /// `3`, the rail's third row, `Open Agent`: show the view.
@@ -62,6 +85,8 @@ pub(crate) enum Action {
     Suggest(usize),
     /// A stopped or limited answer's `Continue`.
     Continue,
+    /// A failed answer's `Try again`: send the last question again.
+    TryAgain,
     /// The chats list's `Rename`: edit this chat's title in place.
     Rename(ChatId),
     /// The chats list's `Delete`: delete this chat, stopping its run first.
@@ -94,20 +119,61 @@ pub(crate) struct Agent {
     input: bool,
     /// Where the gate's `Open AI settings` was drawn last frame, if it was.
     gate_button: Option<Rect>,
+    /// What is typed in the input box.
+    typed: String,
+    /// The threads the next question goes with, each an id and its subject: what the user was
+    /// looking at when the view was opened.
+    chip: Vec<(String, String)>,
+    /// The account's chats, newest first, as the store last listed them.
+    chats: Vec<Chat>,
+    /// Raised whenever the list of chats may have changed.
+    chats_version: u64,
+    /// The version of the list the store was last asked for.
+    chats_asked: Option<u64>,
+    /// The messages of the chat `held` names.
+    messages: Vec<ChatMessage>,
+    /// The chat `messages` is of. Not the chat that shows while that one is being read.
+    held: Option<ChatId>,
+    /// Raised whenever what was read of the chat that shows is older than what is known here.
+    messages_version: u64,
+    /// The chat and the version the store was last asked for.
+    messages_asked: Option<(ChatId, u64)>,
+    /// When the chat that shows was last read again for another tab's run.
+    polled: Option<Instant>,
+    /// What the store said of the citations of the chat that shows.
+    cards: Cards,
+    /// Raised when `cards` is emptied, so an answer for another chat's citation is dropped.
+    cards_version: u64,
+    /// The citations the store is being asked about.
+    looking: HashSet<Cite>,
+    /// This page's runs, by their numbers. A chat has at most one.
+    runs: HashMap<u64, Running>,
+    /// The next run's number.
+    next_run: u64,
+    /// The run that is making the new chat that shows, until the store has the chat.
+    new_run: Option<u64>,
+    /// The AI choice's word the user was last told mail is sent to, once the store has said:
+    /// `Some(None)` when they never were.
+    notice: Option<Option<String>>,
+    /// Whether the store has been asked for `notice`.
+    notice_asked: bool,
 }
 
 impl Mail {
     /// Carries out something the Agent view does. Opening and closing it, moving the keyboard
-    /// in and out of its input box, showing a chat and opening the AI settings are here. What a
-    /// chat itself does (sending, stopping, its cards and its list) is Tasks 5 and 6 of the mail
-    /// agent plan, and does nothing until then.
+    /// in and out of its input box, showing a chat and opening the AI settings are here, and
+    /// sending, stopping and deleting are in `runs`. Renaming a chat and opening what a card
+    /// names are Task 6 of the mail agent plan, and do nothing until then.
     pub(crate) fn agent_run(&mut self, action: Action, now: f64) {
         match action {
             // Over the page as it is: a conversation open in Mail stays open under the view.
             // The week view closes first, an event's details with it, and so do the settings
             // menu and the folder drawer, which the view would cover. The keyboard goes to the
-            // input box.
+            // input box. What the user was looking at goes with the next question.
             Action::Open => {
+                if !self.agent.open {
+                    self.agent.chip = self.agent_looking_at();
+                }
                 self.calendar_run(calendar::Action::CloseWeek);
                 self.settings.hide();
                 self.folders.close();
@@ -116,28 +182,261 @@ impl Mail {
             }
             Action::Close => self.agent_close(),
             Action::NewChat => {
-                self.agent.chat = None;
+                self.agent_show_chat(None);
                 self.agent.input = true;
             }
-            // A chat the store doesn't have shows as a new one, once Task 5 reads it.
-            Action::Show(chat) => self.agent.chat = Some(chat),
+            // A chat the store doesn't have shows as a new one, once the store has said so.
+            Action::Show(chat) => self.agent_show_chat(Some(chat)),
             Action::FocusInput => self.agent.input = true,
             Action::LeaveInput => self.agent.input = false,
             Action::OpenSettings => self.run(
                 commands::Action::Settings(settings::Action::Open(settings::Dialog::Ai)),
                 now,
             ),
-            Action::Send
-            | Action::Stop
-            | Action::Suggest(_)
-            | Action::Continue
-            | Action::Rename(_)
-            | Action::Delete(_)
+            // What isn't sent stays typed.
+            Action::Send => {
+                let typed = self.agent.typed.clone();
+                if self.agent_send(&typed) {
+                    self.agent.typed.clear();
+                }
+            }
+            Action::Suggest(at) => {
+                if let Some(prompt) = chat::SUGGESTIONS.get(at) {
+                    self.agent_send(prompt);
+                }
+            }
+            Action::Continue => {
+                self.agent_send(runs::CONTINUE);
+            }
+            // With the threads the question went with, and not what the user looks at now.
+            Action::TryAgain => {
+                if let Some((question, threads)) = self.agent_last_question() {
+                    self.agent_ask(&question, threads);
+                }
+            }
+            Action::Stop => self.agent_stop(),
+            Action::Delete(chat) => self.agent_delete(&chat),
+            Action::DropChip => self.agent.chip.clear(),
+            Action::Rename(_)
             | Action::OpenThread(_)
             | Action::OpenEvent { .. }
-            | Action::OpenAll(_)
-            | Action::DropChip => {}
+            | Action::OpenAll(_) => {}
         }
+    }
+
+    /// Sends `typed` with what the user was looking at, which then belongs to that question
+    /// and no later one. Returns whether it was sent.
+    fn agent_send(&mut self, typed: &str) -> bool {
+        let sent = self.agent_ask(typed, self.agent.chip.clone());
+        if sent {
+            self.agent.chip.clear();
+        }
+        sent
+    }
+
+    /// What the user is looking at as the view opens over it: the conversation that is open,
+    /// or else the threads that are selected. Each is an id and its subject.
+    fn agent_looking_at(&self) -> Vec<(String, String)> {
+        if let Some(open) = &self.thread {
+            // A conversation whose mail hasn't been read yet has its row's subject.
+            let subject = match open.detail() {
+                Some(detail) => detail.subject.clone(),
+                None => self
+                    .inbox
+                    .threads()
+                    .iter()
+                    .find(|row| row.id == open.id())
+                    .map(|row| row.subject.clone())
+                    .unwrap_or_default(),
+            };
+            return vec![(open.id().to_owned(), subject)];
+        }
+        if !self.inbox.is_selecting() {
+            return Vec::new();
+        }
+        crate::actionable(None, &self.inbox)
+            .into_iter()
+            .map(|row| (row.id.clone(), row.subject.clone()))
+            .collect()
+    }
+
+    /// Shows `chat`, or a new chat for `None`. What was read for the chat that showed is
+    /// dropped, and a run in it goes on.
+    fn agent_show_chat(&mut self, chat: Option<ChatId>) {
+        if chat.is_some() && self.agent.chat == chat {
+            return;
+        }
+        self.agent.chat = chat;
+        self.agent.new_run = None;
+        self.agent.messages.clear();
+        self.agent.held = None;
+        self.agent.polled = None;
+        self.agent.cards.clear();
+        self.agent.cards_version += 1;
+        self.agent.looking.clear();
+    }
+
+    /// The messages of the chat that shows, as far as they have been read: none for a new chat,
+    /// and none while a chat is being read.
+    fn agent_messages(&self) -> &[ChatMessage] {
+        if self.agent.chat.is_some() && self.agent.held == self.agent.chat {
+            &self.agent.messages
+        } else {
+            &[]
+        }
+    }
+
+    /// The chat that shows, as the blocks the view draws. Empty while a chat is being read.
+    pub(crate) fn agent_shown(&self) -> Vec<Shown> {
+        if self.agent.chat.is_some() && self.agent.held != self.agent.chat {
+            return Vec::new();
+        }
+        chat::shown(self.agent_messages(), &self.agent.cards, self.agent_live())
+    }
+
+    /// Asks the account's store for what the view shows and doesn't have yet: the list of
+    /// chats, the messages of the chat that shows, a card for each citation, and what the user
+    /// was last told about where mail is sent. Called each frame the view is drawn. It does
+    /// nothing while the view is closed or the agent can't run.
+    pub(crate) fn agent_tick(&mut self) {
+        if !self.agent.open || gate::gate(self.ai.as_ref()).is_some() {
+            return;
+        }
+        self.agent_read_chats();
+        self.agent_read_messages();
+        self.agent_read_cards();
+        self.agent_read_notice();
+    }
+
+    /// Asks for the list of chats when it may have changed since it was last asked for.
+    fn agent_read_chats(&mut self) {
+        let version = self.agent.chats_version;
+        if self.agent.chats_asked == Some(version) {
+            return;
+        }
+        self.agent.chats_asked = Some(version);
+        let (store, ui) = (self.account.loader().store, self.ui_sender());
+        self.account.runtime().spawn(async move {
+            match store.chats().await {
+                Ok(chats) => ui.send(move |mail| {
+                    if mail.agent.chats_version == version {
+                        mail.agent.chats = chats;
+                    }
+                }),
+                Err(error) => log::warn!("agent: reading the chats: {error}"),
+            }
+        });
+    }
+
+    /// Asks for the messages of the chat that shows when they haven't been read, or what was
+    /// read is older than what is known here. A chat whose answer another tab's run is writing
+    /// is read again every [`POLL`].
+    fn agent_read_messages(&mut self) {
+        let Some(chat) = self.agent.chat.clone() else {
+            return;
+        };
+        let theirs = self.agent_live().is_none()
+            && self.agent_messages().last().is_some_and(|last| {
+                last.role == ChatRole::Assistant && last.state == ChatState::Running
+            });
+        if theirs {
+            if self.agent.polled.is_none_or(|at| at.elapsed() >= POLL) {
+                self.agent.polled = Some(Instant::now());
+                self.agent.messages_version += 1;
+            }
+            self.ctx.request_repaint_after(POLL);
+        }
+        let version = self.agent.messages_version;
+        let wanted = (chat, version);
+        if self.agent.messages_asked.as_ref() == Some(&wanted) {
+            return;
+        }
+        self.agent.messages_asked = Some(wanted.clone());
+        let (chat, _) = wanted;
+        let (store, ui) = (self.account.loader().store, self.ui_sender());
+        self.account.runtime().spawn(async move {
+            match store.chat_messages(&chat).await {
+                Ok(found) => ui.send(move |mail| mail.agent_messages_read(&chat, version, found)),
+                Err(error) => log::warn!("agent: reading a chat: {error}"),
+            }
+        });
+    }
+
+    /// Takes in the messages the store has for `chat`, unless another chat shows by now or
+    /// something newer is known here. A chat the store doesn't have becomes a new one.
+    fn agent_messages_read(
+        &mut self,
+        chat: &ChatId,
+        version: u64,
+        found: Option<Vec<ChatMessage>>,
+    ) {
+        if self.agent.chat.as_ref() != Some(chat) || self.agent.messages_version != version {
+            return;
+        }
+        match found {
+            Some(messages) => {
+                self.agent.messages = messages;
+                self.agent.held = Some(chat.clone());
+            }
+            None => self.agent_show_chat(None),
+        }
+    }
+
+    /// Asks the store about each citation of the chat that shows that it hasn't been asked
+    /// about: the answers', the run's so far, and the thread a question was sent with.
+    fn agent_read_cards(&mut self) {
+        let wanted: Vec<Cite> = chat::cited(self.agent_messages(), self.agent_live())
+            .into_iter()
+            .filter(|cite| !self.agent.cards.knows(cite) && !self.agent.looking.contains(cite))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let calendars = Arc::new(
+            self.account
+                .settings()
+                .calendars_where(|calendar| calendar.show),
+        );
+        let zone = self.now.time_zone().clone();
+        let version = self.agent.cards_version;
+        for cite in wanted {
+            self.agent.looking.insert(cite.clone());
+            let (store, ui) = (self.account.loader().store, self.ui_sender());
+            let (calendars, zone) = (calendars.clone(), zone.clone());
+            self.account.runtime().spawn(async move {
+                let card = chat::look_up(&store, &calendars, &zone, &cite).await;
+                ui.send(move |mail| mail.agent_card_read(version, cite, card));
+            });
+        }
+    }
+
+    /// Takes in what the store has for `cite`, unless another chat shows by now.
+    fn agent_card_read(&mut self, version: u64, cite: Cite, card: Option<Card>) {
+        if self.agent.cards_version != version {
+            return;
+        }
+        self.agent.looking.remove(&cite);
+        self.agent.cards.set(cite, card);
+    }
+
+    /// Asks the store, once, which AI choice the user was last told mail is sent to.
+    fn agent_read_notice(&mut self) {
+        if self.agent.notice_asked {
+            return;
+        }
+        self.agent.notice_asked = true;
+        let (store, ui) = (self.account.loader().store, self.ui_sender());
+        self.account.runtime().spawn(async move {
+            match store.agent_notice().await {
+                Ok(told) => ui.send(move |mail| {
+                    // A question sent since is newer than what the store had.
+                    if mail.agent.notice.is_none() {
+                        mail.agent.notice = Some(told);
+                    }
+                }),
+                Err(error) => log::warn!("agent: reading the notice: {error}"),
+            }
+        });
     }
 
     /// Closes the Agent view, leaving the page under it as it was. Also for what opens over the
@@ -176,16 +475,105 @@ impl Mail {
         self.agent.gate_button
     }
 
+    /// The titles of the account's chats, newest first, as the store last listed them (for
+    /// tests).
+    pub fn agent_chats(&self) -> Vec<String> {
+        self.agent
+            .chats
+            .iter()
+            .map(|chat| chat.title.clone())
+            .collect()
+    }
+
+    /// The title of the chat that shows, once the store has listed it. `None` for a new chat.
+    pub fn agent_title(&self) -> Option<String> {
+        let shown = self.agent.chat.as_ref()?;
+        let chat = self.agent.chats.iter().find(|chat| &chat.id == shown)?;
+        Some(chat.title.clone())
+    }
+
+    /// The chat that shows, a line to a block (for tests): a question as it was typed, with
+    /// ` [chip]` after it when it went with one; `steps: …` and, for a run under way,
+    /// `working: …`; `text: …`; `card: {sender} · {subject}`; `event: {title} · {when}`;
+    /// `open all: {n}`; `note: …`; `buttons: …`; and `suggestions` for an empty chat.
+    pub fn agent_transcript(&self) -> Vec<String> {
+        self.agent_shown()
+            .iter()
+            .map(|block| match block {
+                Shown::User { text, chip } => match chip {
+                    Some(chip) => format!("{text} [{chip}]"),
+                    None => text.clone(),
+                },
+                Shown::Steps { folded, live, .. } => {
+                    if *live {
+                        format!("working: {folded}")
+                    } else {
+                        format!("steps: {folded}")
+                    }
+                }
+                Shown::Text(blocks) => {
+                    format!("text: {}", markdown::plain(blocks).replace('\n', " "))
+                }
+                Shown::Thread(card) => format!("card: {} · {}", card.sender, card.subject),
+                Shown::Event(card) => format!("event: {} · {}", card.title, card.when),
+                Shown::OpenAll(ids) => format!("open all: {}", ids.len()),
+                Shown::Note(note) => format!("note: {note}"),
+                Shown::Buttons(buttons) => {
+                    let says: Vec<&str> = buttons.iter().map(|(says, _)| *says).collect();
+                    format!("buttons: {}", says.join(", "))
+                }
+                Shown::Suggestions => "suggestions".to_owned(),
+            })
+            .collect()
+    }
+
+    /// Whether this page has a run under way in the chat that shows.
+    pub fn agent_running(&self) -> bool {
+        self.agent_live().is_some()
+    }
+
+    /// What the chip above the input box says: what the next question goes with.
+    pub fn agent_chip(&self) -> Option<String> {
+        chat::chip_label(&self.agent.chip)
+    }
+
+    /// The line under the input box that says where the mail the agent reads is sent, while
+    /// the user hasn't sent a question since that was last what it is now.
+    pub fn agent_notice(&self) -> Option<String> {
+        if !self.agent.open || gate::gate(self.ai.as_ref()).is_some() {
+            return None;
+        }
+        let choice = self.ai.as_ref()?.default()?;
+        let told = self.agent.notice.as_ref()?;
+        (told.as_deref() != Some(choice.word())).then(|| match choice {
+            Choice::Tool(tool) => {
+                format!(
+                    "Mail the agent reads is sent to {} on this Mac.",
+                    tool.name()
+                )
+            }
+            Choice::Key(provider) => {
+                format!("Mail the agent reads is sent to {}.", provider.name())
+            }
+        })
+    }
+
+    /// Puts `text` in the input box, as typing it does.
+    pub fn agent_set_input(&mut self, text: &str) {
+        text.clone_into(&mut self.agent.typed);
+    }
+
     /// The Agent view over `rect` (the window right of the rail, under the tab strip), when it's
     /// up, on its own layer, which takes the pointer from the page under it. This draws the
     /// view's background and, while the agent can't run, the gate. With a gate up nothing else
-    /// is drawn and nothing is started. The chats, the transcript and the input box are Task 6
-    /// of the mail agent plan.
+    /// is drawn and nothing is started or read. The chats, the transcript and the input box are
+    /// Task 6 of the mail agent plan.
     pub(crate) fn agent_show(&mut self, ui: &mut egui::Ui, rect: Rect) {
         self.agent.gate_button = None;
         if !self.agent.open {
             return;
         }
+        self.agent_tick();
         let gate = gate::gate(self.ai.as_ref());
         let ctx = ui.ctx().clone();
         let mut button = None;

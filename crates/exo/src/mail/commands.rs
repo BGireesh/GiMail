@@ -100,7 +100,8 @@ impl Mail {
         // Last, so in the Agent view its keys win.
         let open = self.agent_open();
         let composing = self.compose.focused().is_some();
-        agent::register(&mut self.commands, open, composing);
+        let running = self.agent_running();
+        agent::register(&mut self.commands, open, composing, running);
     }
 
     fn register_settings_commands(&mut self, ctx: &egui::Context) {
