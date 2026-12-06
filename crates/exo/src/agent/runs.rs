@@ -806,6 +806,8 @@ impl Mail {
             .runs
             .retain(|_, run| run.chat.as_ref() != Some(chat));
         self.agent.chats.retain(|kept| &kept.id != chat);
+        // A list the store was asked for before this still has the chat: it is dropped.
+        self.agent.chats_version += 1;
         if self.agent.chat.as_ref() == Some(chat) {
             self.agent_show_chat(None);
         }
@@ -1386,7 +1388,9 @@ mod tests {
             .block_on(async move { store.chat_messages(&chat).await })
             .expect("the store is read");
         assert_eq!(messages, None);
-        assert!(mail.agent_chats().is_empty());
+        wait(&mut mail, "the list of chats to be read again", |mail| {
+            mail.agent_chats().is_empty().then_some(())
+        });
         end(mail, &dir);
     }
 
