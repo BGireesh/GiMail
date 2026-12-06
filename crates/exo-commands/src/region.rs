@@ -152,6 +152,8 @@ pub(crate) const PALETTE_TOGGLE: &[Region] = &[
     Region::SeeYourWeekSidebarMeetWithInput,
     Region::CalendarCreate,
     Region::NoteEditor,
+    Region::Agent,
+    Region::AgentInput,
 ];
 
 /// Where `?` toggles the shortcuts sheet.

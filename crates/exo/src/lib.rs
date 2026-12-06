@@ -307,10 +307,6 @@ pub struct Mail {
     /// The calendar's day view.
     calendar: calendar::Calendar,
     /// The Agent view: whether it's up, and the chat it shows.
-    #[expect(
-        dead_code,
-        reason = "read from Task 3 of the mail agent plan (opening and closing the view)"
-    )]
     agent: agent::Agent,
     /// The filter narrowing the list.
     filter: Option<exo_store::Filter>,

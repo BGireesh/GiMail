@@ -1,6 +1,6 @@
 //! The window's tabs. A tab is an account and a route, which is what its link says
-//! ([`crate::links`]): the list and its filter, the open conversation, and search, the week view
-//! or the Snippets folder if one is up. The screen on screen is the active tab's. Each other tab
+//! ([`crate::links`]): the list and its filter, the open conversation, and search, the week view,
+//! the Snippets folder or the Agent view if one is up. The screen on screen is the active tab's. Each other tab
 //! keeps its own page as it was left ([`Parked`]), or, until it first shows, its route, which a
 //! page goes to then ([`Mail::go_to_route`](crate::Mail::go_to_route)).
 //!
@@ -593,6 +593,9 @@ pub(crate) fn title(name: &str, count: Option<&str>, who: &str) -> String {
     }
 }
 
+/// What a tab on the Agent view is called.
+const AGENT_TITLE: &str = "Agent";
+
 /// The title of a tab not on screen at `route` in `account`, from the account's latest labels
 /// and counts, as its page would keep it. `who` is what it ends with. None for the week view,
 /// which keeps the title it had.
@@ -602,8 +605,8 @@ pub(crate) fn parked_title(account: &Account, route: &Route, who: &str) -> Optio
         View::Search(Some(query)) => return Some(title(&format!("Search: {query}"), None, who)),
         View::Search(None) => return Some(title("Search", None, who)),
         View::Snippets => return Some(title("Snippets", None, who)),
-        // Until Task 3 of the mail agent plan gives the Agent view its own title.
-        View::List | View::Agent(_) => route
+        View::Agent(_) => return Some(title(AGENT_TITLE, None, who)),
+        View::List => route
             .list
             .clone()
             .unwrap_or_else(|| crate::splits::home(account.settings())),
@@ -628,7 +631,9 @@ pub(crate) fn parked_title(account: &Account, route: &Route, who: &str) -> Optio
 impl crate::Mail {
     /// Where the mail is, as a tab's route.
     pub(crate) fn route(&self) -> Route {
-        let view = if let Some(day) = self.calendar_week() {
+        let view = if self.agent.open {
+            View::Agent(self.agent.chat.clone())
+        } else if let Some(day) = self.calendar_week() {
             View::Week(day)
         } else if self.search.is_some() {
             View::Search(self.search_query().map(str::to_owned))
@@ -649,14 +654,18 @@ impl crate::Mail {
     }
 
     /// Goes to `route`, of a tab shown again or of a link. It leaves what the route doesn't have
-    /// up (search, the week, the Snippets folder, a new message's pane, whose draft is saved as
-    /// going to a list saves it), goes to the route's list with its filter and its conversation
-    /// open or none, then back into what the route has up. A snippet with unsaved changes stays
-    /// open.
+    /// up (the Agent view, search, the week, the Snippets folder, a new message's pane, whose
+    /// draft is saved as going to a list saves it), goes to the route's list with its filter and
+    /// its conversation open or none, then back into what the route has up. A snippet with
+    /// unsaved changes stays open. The Agent view goes up over the route's list and conversation,
+    /// on the route's chat.
     pub(crate) fn go_to_route(&mut self, route: &Route) {
         let now = self.ctx.input(|input| input.time);
         let home = crate::splits::home(self.account.settings());
         let list = route.list.clone().unwrap_or(home);
+        if self.agent.open && !matches!(route.view, View::Agent(_)) {
+            self.agent_run(crate::agent::Action::Close, now);
+        }
         if self.calendar_week().is_some() && !matches!(route.view, View::Week(_)) {
             self.run(
                 crate::commands::Action::Calendar(crate::calendar::Action::CloseWeek),
@@ -698,14 +707,25 @@ impl crate::Mail {
                 self.filter_set(route.filter);
             }
         }
-        match route.view {
-            View::Week(day) if self.calendar_week() != Some(day) => self.calendar_open_week(day),
+        match &route.view {
+            View::Week(day) if self.calendar_week() != Some(*day) => self.calendar_open_week(*day),
             View::Snippets if !self.snippets.folder.is_open() => self.run(
                 crate::commands::Action::Snippets(crate::snippets::Action::Go),
                 now,
             ),
-            // Task 3 of the mail agent plan opens the Agent view here.
-            View::List | View::Search(_) | View::Week(_) | View::Snippets | View::Agent(_) => {}
+            View::Agent(chat) => {
+                if !self.agent.open {
+                    self.agent_run(crate::agent::Action::Open, now);
+                }
+                // A chat the store doesn't have shows as a new one.
+                if self.agent.chat != *chat {
+                    let show = chat
+                        .clone()
+                        .map_or(crate::agent::Action::NewChat, crate::agent::Action::Show);
+                    self.agent_run(show, now);
+                }
+            }
+            View::List | View::Search(_) | View::Week(_) | View::Snippets => {}
         }
     }
 
@@ -726,7 +746,7 @@ impl crate::Mail {
 
     /// What the tab says. With several accounts it names the account, and with one, Exo. While
     /// searching, the search names it, without a count. See Your Week names the week
-    /// (`📆 {week} - {who}`), with no count.
+    /// (`📆 {week} - {who}`), with no count, and the Agent view is `Agent - {who}`.
     pub(crate) fn tab_title(&self) -> String {
         let name = match (&self.search, self.search_query()) {
             (Some(_), Some(query)) => format!("Search: {query}"),
@@ -745,6 +765,10 @@ impl crate::Mail {
         } else {
             "Exo"
         };
+        // The Agent view names the tab, over whatever list is under it.
+        if self.agent.open {
+            return title(AGENT_TITLE, None, who);
+        }
         let count = if self.search.is_some() {
             None
         } else {
@@ -906,6 +930,27 @@ mod tests {
         assert_eq!(restored.route(3), Some(week));
         assert!(matches!(parked, Parked::Route(route) if route == on_screen));
         assert!(restored.find("b") == Some(1) && restored.shows("b") && !restored.shows("a"));
+    }
+
+    #[test]
+    fn a_tab_on_the_agent_view_is_saved_with_its_chat() {
+        let mut tabs = tabs(&["maya@brightmoor.co"]);
+        let chat = exo_store::ChatId("7f3a9c2e41d05b68".to_owned());
+        let on_screen = Route {
+            view: View::Agent(Some(chat)),
+            thread: Some("19a1".into()),
+            ..Route::home("maya@brightmoor.co".into())
+        };
+        let new_chat = Route {
+            view: View::Agent(None),
+            ..Route::home("maya@brightmoor.co".into())
+        };
+        tabs.push(pill("Agent - Exo"), Parked::Route(new_chat.clone()));
+        let json = serde_json::to_vec(&tabs.saved(Some(&on_screen))).expect("serializes");
+        let back: Saved = serde_json::from_slice(&json).expect("reads");
+        let (restored, parked) = Tabs::restored(back).expect("tabs");
+        assert!(matches!(parked, Parked::Route(route) if route == on_screen));
+        assert_eq!(restored.route(1), Some(new_chat));
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub const STATUS_LIMIT: Duration = Duration::from_secs(10);
 pub const NO_ANSWER: &str = "it gave no answer Email could read";
 
 /// The reason shown when words that must be an argument have a character no argument can hold.
-const NUL_REFUSED: &str = "it can't be given text with a NUL character in it";
+pub(crate) const NUL_REFUSED: &str = "it can't be given text with a NUL character in it";
 
 /// The file Codex is told to write its answer to, inside the folder it runs in.
 const ANSWER_FILE: &str = "answer.txt";
@@ -254,7 +254,7 @@ fn framed_with(request: &Request, mut next: impl FnMut() -> String) -> String {
 }
 
 /// `text-` and 8 random lower-case hex digits.
-fn random_tag() -> String {
+pub(crate) fn random_tag() -> String {
     // The standard library's hasher is keyed from the system's random numbers, anew each time.
     let random = RandomState::new().build_hasher().finish();
     format!("text-{:08x}", random & 0xffff_ffff)
@@ -329,7 +329,7 @@ fn codex_error(stderr: &[u8]) -> (Option<String>, Option<u64>) {
 /// The error for a tool that failed with the reason `why`, and with `status` when the service
 /// behind it answered with one: [`AiError::NotSignedIn`] when either says so, and otherwise
 /// [`AiError::Failed`] with the reason, or with [`NO_ANSWER`] when there is none.
-fn failure(choice: Choice, why: Option<String>, status: Option<u64>) -> AiError {
+pub(crate) fn failure(choice: Choice, why: Option<String>, status: Option<u64>) -> AiError {
     if status == Some(NOT_SIGNED_IN_STATUS) || why.as_deref().is_some_and(says_signed_out) {
         return AiError::NotSignedIn(choice);
     }
@@ -355,7 +355,7 @@ fn has_word(text: &str, word: &str) -> bool {
 
 /// The first line of `printed` with anything on it, without colours, cut to [`WHY_LENGTH`]
 /// characters.
-fn first_line(printed: &str) -> Option<String> {
+pub(crate) fn first_line(printed: &str) -> Option<String> {
     let plain = plain(printed);
     let line = plain.lines().map(str::trim).find(|line| !line.is_empty())?;
     Some(line.chars().take(WHY_LENGTH).collect())

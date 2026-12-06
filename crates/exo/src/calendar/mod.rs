@@ -40,8 +40,8 @@ mod when_edit;
 pub(crate) use event::{Rsvp, unique_key as event_key};
 pub(crate) use invites::invite_event;
 pub(crate) use keys::{
-    PICKER, PICKER_ROW, register, register_cache_keys, register_focus_cycle, register_picker_keys,
-    share_availability_command,
+    MAIL_AND_WEEK, PICKER, PICKER_ROW, register, register_cache_keys, register_focus_cycle,
+    register_picker_keys, share_availability_command,
 };
 pub(crate) use share::Target;
 pub use sync::CalendarSync;
@@ -205,6 +205,11 @@ struct Context {
     thread: Option<String>,
     message: Option<String>,
 }
+
+/// How many days either side of today an event link without a day is looked for.
+const EVENT_LINK_DAYS: i64 = 60;
+/// What an event link says when the calendar has no such event.
+const EVENT_LINK_GONE: &str = "That event isn't on the calendar any more.";
 
 /// The calendar's UI state.
 #[derive(Default)]
@@ -712,9 +717,11 @@ impl crate::Mail {
             .map(|form| form.mode == Mode::Create)
     }
 
-    /// Opens the week view around `date`, closing the settings menu and the right pane's day.
+    /// Opens the week view around `date`, closing the settings menu, the right pane's day and
+    /// the Agent view, which covers the same part of the window.
     pub(crate) fn calendar_open_week(&mut self, date: Date) {
         self.settings.hide();
+        self.agent_close();
         self.calendar.day = None;
         match &mut self.calendar.week {
             Some(week) => week.go_to(date),
@@ -742,6 +749,64 @@ impl crate::Mail {
         self.calendar_open_week(day);
         if let Some(week) = &mut self.calendar.week {
             week.select(key, end_hour);
+        }
+    }
+
+    /// Opens the event an event link names (`exo://{email}/calendar/event/{key}`): the week view
+    /// on its day, with its details up once the event shows. With `day`, the link's own, that's
+    /// the day. Without one the event is looked for among the events on screen and then in the
+    /// store, 60 days either side of today. An event that isn't found opens the week on today
+    /// and says so.
+    pub(crate) fn calendar_open_event_link(&mut self, key: &str, day: Option<Date>) {
+        let now = self.now.clone();
+        // What's on screen says when the event ends, to scroll its end into view.
+        let shown = self
+            .calendar_events(&now, None)
+            .into_iter()
+            .find(|event| event.key == key);
+        if let Some(day) = day {
+            let end_hour = shown.map_or(0, |event| event.end.hour());
+            return self.calendar_open_event(key.to_owned(), day, end_hour);
+        }
+        if let Some(event) = shown {
+            return self.calendar_open_event(key.to_owned(), event.start.date(), event.end.hour());
+        }
+        let today = now.date();
+        let days = today.saturating_sub(EVENT_LINK_DAYS.days())
+            ..today.saturating_add((EVENT_LINK_DAYS + 1).days());
+        let calendars = self
+            .account
+            .settings()
+            .calendars_where(|calendar| calendar.show);
+        let store = self.account.loader().store;
+        let (email, tz) = (self.account.email().to_owned(), now.time_zone().clone());
+        let (key, ui) = (key.to_owned(), self.ui_sender());
+        self.account.runtime().spawn(async move {
+            let found = match store.events(&calendars, days, &tz).await {
+                Ok(events) => events
+                    .iter()
+                    .filter_map(|stored| Event::new(stored, None, &BTreeMap::new(), &email, &tz))
+                    .find(|event| event.key == key)
+                    .map(|event| (event.start.date(), event.end.hour())),
+                Err(error) => {
+                    log::warn!("reading the events an event link might name: {error}");
+                    None
+                }
+            };
+            ui.send(move |mail| mail.calendar_event_link_found(key, found));
+        });
+    }
+
+    /// What the store said of an event link without a day: the event `key`'s day and the hour
+    /// it ends at, or nothing when it has no such event.
+    fn calendar_event_link_found(&mut self, key: String, found: Option<(Date, i8)>) {
+        match found {
+            Some((day, end_hour)) => self.calendar_open_event(key, day, end_hour),
+            None => {
+                let today = self.now.date();
+                self.calendar_open_week(today);
+                self.commands.toast(Toast::new(EVENT_LINK_GONE));
+            }
         }
     }
 

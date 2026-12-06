@@ -310,8 +310,7 @@ impl Mail {
             Action::Achievements(achievements::Action::Show(view)) => self.show_achievements(view),
             Action::Achievements(achievements::Action::Close) => self.close_achievements(),
             Action::Backdrop(action) => self.backdrop_run(action),
-            // Task 3 of the mail agent plan carries these out (`Mail::agent_run`).
-            Action::Agent(_) => {}
+            Action::Agent(action) => self.agent_run(action, now),
             Action::Settings(action) => self.run_settings(action, now),
             Action::SplitTab(step) => {
                 let tabs = splits::tabs(self.account.settings(), &self.list, &self.snapshot.counts);

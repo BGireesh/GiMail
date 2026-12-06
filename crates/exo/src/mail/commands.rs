@@ -5,7 +5,7 @@ use exo_store::ListId;
 
 use super::copy_print::copy_rows;
 use crate::{
-    Mail, accounts, achievements, actionable, attachment_files, backdrop, bulk, calendar,
+    Mail, accounts, achievements, actionable, agent, attachment_files, backdrop, bulk, calendar,
     commands::{self, Action},
     compose, filter, first_run, google_apps, links, notes, notice, open_links, out_of_office,
     raw_source, rsvp, search, settings, snippets, splits,
@@ -32,6 +32,9 @@ impl Mail {
             self.settings.dialog_region()
         } else if self.raw_source_open_now() {
             Region::ThreadSourceViewer
+        } else if let Some(region) = self.agent_region() {
+            // The Agent view covers the page, so nothing under it has the keyboard.
+            region
         } else if let Some(region) = self.calendar_region() {
             region
         } else if self.bulk_dialogs.is_open()
@@ -94,6 +97,12 @@ impl Mail {
         let actionable_count = self.register_mail_and_navigation_commands(region, in_folder);
         self.register_calendar_compose_and_snippet_commands(in_folder, actionable_count);
         self.register_overlay_commands(ctx, in_folder, region);
+        // Last, so in the Agent view its keys win.
+        agent::register(
+            &mut self.commands,
+            self.agent_open(),
+            self.compose.focused().is_some(),
+        );
     }
 
     fn register_settings_commands(&mut self, ctx: &egui::Context) {
@@ -371,7 +380,7 @@ impl Mail {
 mod tests {
     use exo_commands::Region;
 
-    use crate::{Clock, Mail, account, assets_dir, commands::Action, notice, settings};
+    use crate::{Clock, Mail, account, agent, assets_dir, commands::Action, notice, settings};
 
     fn test_mail(tag: &str) -> (Mail, std::path::PathBuf) {
         let ctx = egui::Context::default();
@@ -431,6 +440,54 @@ mod tests {
         // First-run setup takes top priority over notices.
         mail.open_account_setup();
         assert_eq!(mail.resolve_region(), Region::AccountSetup);
+
+        mail.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_agent_view_has_the_keyboard_over_the_page_and_under_a_dialog() {
+        let (mut mail, dir) = test_mail("agent");
+        mail.welcome = None;
+        mail.first_run = crate::first_run::State::default();
+
+        // Opening it puts the keyboard in its input box, over a conversation open in Mail.
+        mail.open_thread("t1".into());
+        assert_eq!(mail.resolve_region(), Region::ThreadMessages);
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        assert!(mail.agent_open());
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+
+        // Escape in the box gives the keyboard to the view, and Enter or `/` takes it back.
+        mail.run(Action::Agent(agent::Action::LeaveInput), 0.0);
+        assert_eq!(mail.resolve_region(), Region::Agent);
+        mail.run(Action::Agent(agent::Action::FocusInput), 0.0);
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+
+        // Closing it leaves the conversation as it was.
+        mail.run(Action::Agent(agent::Action::Close), 0.0);
+        assert!(!mail.agent_open());
+        assert_eq!(mail.resolve_region(), Region::ThreadMessages);
+
+        // The week view opening in its place closes it, and it closes the week view when it
+        // opens.
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        mail.run(Action::Calendar(crate::calendar::Action::OpenWeek), 0.0);
+        assert!(!mail.agent_open());
+        assert_eq!(mail.resolve_region(), Region::SeeYourWeek);
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        assert_eq!(mail.calendar_week(), None);
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+
+        // A settings dialog over it wins, and an alert over that.
+        mail.run(
+            Action::Settings(settings::Action::Open(settings::Dialog::Theme)),
+            0.0,
+        );
+        assert!(mail.agent_open(), "the view is still up under the dialog");
+        assert_eq!(mail.resolve_region(), mail.settings.dialog_region());
+        mail.notice = Some(notice::Notice::VersionInfo);
+        assert_eq!(mail.resolve_region(), Region::Alert);
 
         mail.discard();
         let _ = std::fs::remove_dir_all(&dir);

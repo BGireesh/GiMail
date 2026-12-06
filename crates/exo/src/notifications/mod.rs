@@ -288,6 +288,8 @@ impl crate::Mail {
         }
         match open {
             Open::Thread { thread, message } => {
+                // The Agent view would cover the conversation.
+                self.agent_close();
                 if self.thread.as_ref().is_none_or(|open| open.id() != thread) {
                     self.calendar_run(crate::calendar::Action::CloseWeek);
                     self.run(

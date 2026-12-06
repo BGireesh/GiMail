@@ -11,9 +11,9 @@
 //! Nothing of a run's words is ever logged. Every type here that holds a question, an answer, a
 //! tool's arguments or its result has a `Debug` that shows lengths and counts only.
 
-mod program;
-mod server;
-mod stream;
+pub(crate) mod program;
+pub(crate) mod server;
+pub(crate) mod stream;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -277,10 +277,6 @@ pub struct Steps {
 
 impl Steps {
     /// The steps `task` sends to `steps`. Dropping what this returns aborts `task`.
-    #[expect(
-        dead_code,
-        reason = "used from Task 2 of the mail agent plan (Ai::run)"
-    )]
     pub(crate) fn new(steps: UnboundedReceiver<Step>, task: AbortHandle) -> Self {
         Self { steps, task }
     }

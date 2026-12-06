@@ -130,7 +130,7 @@ static FILES: &[MigrationFile] = &[
         "0012_calendar_series_id.sql",
         include_str!("../migrations/0012_calendar_series_id.sql"),
     ),
-    // Our fork's three, numbered after upstream's with their ids kept: files that ran them under
+    // Our fork's own, numbered after upstream's with their ids kept: files that ran them under
     // earlier numbers still count them as run, and run upstream's newer ones once.
     MigrationFile::new(
         0x3d5b_f125_1559_fc79,
@@ -146,6 +146,11 @@ static FILES: &[MigrationFile] = &[
         0x2284_9f14_8fa9_1fa7,
         "0015_guest_cache.sql",
         include_str!("../migrations/0015_guest_cache.sql"),
+    ),
+    MigrationFile::new(
+        0x59a1_2497_5b61_3d03,
+        "0016_agent_chats.sql",
+        include_str!("../migrations/0016_agent_chats.sql"),
     ),
 ];
 
@@ -228,8 +233,9 @@ mod tests {
     use super::*;
     use crate::calendar::serde_compat::Compat;
     use crate::db::{
-        self, CalendarChangeRow, CalendarRow, EventRow, NoteDraftRow, NoteFileRow, NoteRow,
-        NoteThreadRow, NoteVersionRow, ReminderRow, query_i64,
+        self, AgentChatRow, AgentMessageRow, AgentStepRow, CalendarChangeRow, CalendarRow,
+        EventRow, NoteDraftRow, NoteFileRow, NoteRow, NoteThreadRow, NoteVersionRow, ReminderRow,
+        query_i64,
     };
     use crate::{CalendarProviderKind, Options, Settings, Store, SyncReport, Theme};
 
@@ -795,6 +801,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_agent_chats_migration_starts_empty() {
+        let dir = TempDir::new("migrate-agent-chats");
+        let mut db = upgraded_fixture(&dir.0).await;
+        for table in ["agent_chats", "agent_messages", "agent_steps"] {
+            assert_eq!(
+                query_i64(&mut db, &format!("SELECT count(*) FROM {table}"))
+                    .await
+                    .expect("the table is there"),
+                0,
+                "nobody had asked the agent anything before: {table}"
+            );
+        }
+        assert!(
+            AgentChatRow::all()
+                .exec(&mut db)
+                .await
+                .expect("reads")
+                .is_empty(),
+            "and the models read the tables"
+        );
+        assert!(
+            AgentMessageRow::all()
+                .exec(&mut db)
+                .await
+                .expect("reads")
+                .is_empty()
+        );
+        assert!(
+            AgentStepRow::all()
+                .exec(&mut db)
+                .await
+                .expect("reads")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn the_calendar_changes_migration_starts_empty_and_keeps_what_is_queued() {
         let dir = TempDir::new("migrate-calendar-changes");
         let path = fixture(&dir.0);
@@ -1143,6 +1186,7 @@ mod tests {
                 "0013_notes.sql",
                 "0014_note_threads_gone.sql",
                 "0015_guest_cache.sql",
+                "0016_agent_chats.sql",
                 "9002_extra.sql"
             ]
         );
@@ -1186,6 +1230,7 @@ mod tests {
                 "0013_notes.sql",
                 "0014_note_threads_gone.sql",
                 "0015_guest_cache.sql",
+                "0016_agent_chats.sql",
                 "9002_extra.sql",
                 "9003_remind_at.sql"
             ]

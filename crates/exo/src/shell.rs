@@ -1,5 +1,5 @@
-//! The app shell around the list: the column layout, the left rail with the Mail/Calendar
-//! switcher and its back area, and the right pane's footer.
+//! The app shell around the list: the column layout, the left rail with the Mail, Calendar and
+//! Agent switcher and its back area, and the right pane's footer.
 
 use egui::{
     Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
@@ -97,15 +97,75 @@ pub enum RailAction {
     Mail,
     /// Clicked Calendar (opens See Your Week).
     Calendar,
+    /// Clicked Agent (opens the Agent view).
+    Agent,
     /// Clicked the empty rail under the switcher, which goes back.
     Back,
 }
 
-/// The left rail, with the Mail/Calendar switcher and its knob under Calendar while `calendar`
-/// (the week view is up). While there's somewhere to go `back` to, the rest of the rail under the
-/// switcher goes back. At Inbox Zero (`zero`) it's see-through over the photo, at once. Carbon's
-/// border goes (`border-right: 1px solid transparent`), and Snow's stays, black at .09.
-pub fn rail(ui: &Ui, rect: Rect, zero: bool, calendar: bool, back: bool) -> Option<RailAction> {
+/// The app on screen, which the switcher's knob is under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailApp {
+    /// Mail: neither of the others is up.
+    Mail,
+    /// The week view is up.
+    Calendar,
+    /// The Agent view is up.
+    Agent,
+}
+
+/// One row of the switcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RailRow {
+    /// The app it switches to.
+    app: RailApp,
+    /// What clicking it asks for.
+    action: RailAction,
+    /// Its 14×12 glyph.
+    icon: &'static str,
+    /// Its tooltip.
+    tooltip: &'static str,
+    /// The key the tooltip shows, which does the same.
+    keys: &'static [&'static str],
+}
+
+/// How far apart the switcher's rows are.
+const RAIL_ROW_PITCH: f32 = 28.0;
+/// How far the knob slides from one row to the next.
+const RAIL_KNOB_PITCH: f32 = 29.0;
+
+/// The switcher's rows, top to bottom: Mail, Calendar and Agent, each with the key that opens it.
+fn rows() -> [RailRow; 3] {
+    [
+        RailRow {
+            app: RailApp::Mail,
+            action: RailAction::Mail,
+            icon: "legacy/DEPRECATED_emailApp",
+            tooltip: "Mail",
+            keys: &["1"],
+        },
+        RailRow {
+            app: RailApp::Calendar,
+            action: RailAction::Calendar,
+            icon: "legacy/DEPRECATED_calendarApp",
+            tooltip: "Calendar",
+            keys: &["2"],
+        },
+        RailRow {
+            app: RailApp::Agent,
+            action: RailAction::Agent,
+            icon: "legacy/agentApp",
+            tooltip: "Agent",
+            keys: &["3"],
+        },
+    ]
+}
+
+/// The left rail, with the Mail, Calendar and Agent switcher and its knob under `app`, the one
+/// on screen. While there's somewhere to go `back` to, the rest of the rail under the switcher
+/// goes back. At Inbox Zero (`zero`) it's see-through over the photo, at once. Carbon's border
+/// goes (`border-right: 1px solid transparent`), and Snow's stays, black at .09.
+pub fn rail(ui: &Ui, rect: Rect, zero: bool, app: RailApp, back: bool) -> Option<RailAction> {
     let palette = exo_ui::palette(ui.ctx());
     let painter = ui.painter();
     let border = match (zero, palette.theme) {
@@ -122,10 +182,11 @@ pub fn rail(ui: &Ui, rect: Rect, zero: bool, calendar: bool, back: bool) -> Opti
 
     // The switcher: 30px wide, 4px padding, `margin-top: -9px` under the rail's
     // 36px top padding. Centered in the 39px inside the border it lays out at 4.5px, but
-    // Chromium paints it (and everything in it) at 5px.
+    // Chromium paints it (and everything in it) at 5px. Its three rows make it 88px tall.
+    let rows = rows();
     let switcher = Rect::from_min_size(
         pos2(rect.left() + 5.0, rect.top() + 36.0 - 9.0),
-        vec2(30.0, 60.0),
+        vec2(30.0, 4.0 + RAIL_ROW_PITCH * rows.len() as f32),
     );
     // Its well: `#f2f4fa`, `rgba(24, 25, 26, .5)` in Carbon, black at .15 over the photo.
     let well = match (zero, exo_ui::theme(ui.ctx())) {
@@ -134,16 +195,24 @@ pub fn rail(ui: &Ui, rect: Rect, zero: bool, calendar: bool, back: bool) -> Opti
         (false, Theme::Carbon) => Color32::from_rgba_unmultiplied(24, 25, 26, 128),
     };
     painter.rect_filled(switcher, CornerRadius::same(15), well);
-    // The knob under the active app slides 29px down to Calendar in 75ms.
+    // The knob under the active app slides 29px a row in 75ms: one step down to Calendar, and
+    // a second on to Agent.
+    let curve = exo_ui::motion::CubicBezier::new(0.25, 0.08, 0.01, 0.96);
     let slide = exo_ui::motion::transition(
         ui.ctx(),
         ui.id().with("rail-knob"),
-        calendar,
+        app != RailApp::Mail,
         0.075,
-        exo_ui::motion::CubicBezier::new(0.25, 0.08, 0.01, 0.96),
+        curve,
+    ) + exo_ui::motion::transition(
+        ui.ctx(),
+        ui.id().with("rail-knob-agent"),
+        app == RailApp::Agent,
+        0.075,
+        curve,
     );
     let knob = Rect::from_min_size(
-        switcher.min + vec2(3.0, 3.0 + 29.0 * slide),
+        switcher.min + vec2(3.0, 3.0 + RAIL_KNOB_PITCH * slide),
         Vec2::splat(24.0),
     );
     for shadow in [
@@ -165,9 +234,9 @@ pub fn rail(ui: &Ui, rect: Rect, zero: bool, calendar: bool, back: bool) -> Opti
     };
     painter.rect_filled(knob, CornerRadius::same(12), knob_fill);
 
-    let button = |row: f32| {
+    let button = |row: usize| {
         Rect::from_min_size(
-            switcher.min + vec2(3.0, 4.0 + 28.0 * row),
+            switcher.min + vec2(3.0, 4.0 + RAIL_ROW_PITCH * row as f32),
             Vec2::splat(24.0),
         )
     };
@@ -175,28 +244,6 @@ pub fn rail(ui: &Ui, rect: Rect, zero: bool, calendar: bool, back: bool) -> Opti
     // Chromium paints them on the pixel. They're `#919295`, `#797a7c` hovered and `#4c4c4c` for
     // the active app, and in Carbon `#5d5e5f`, with the active one `#c3c4c6`.
     let mut action = None;
-    let rows = [
-        (
-            0.0,
-            "legacy/DEPRECATED_emailApp",
-            RailAction::Mail,
-            !calendar,
-            KeyTooltip {
-                text: "Mail",
-                keys: &["1"],
-            },
-        ),
-        (
-            1.0,
-            "legacy/DEPRECATED_calendarApp",
-            RailAction::Calendar,
-            calendar,
-            KeyTooltip {
-                text: "Calendar",
-                keys: &["2"],
-            },
-        ),
-    ];
     // Over the photo, white at .3, .5 hovered and .7 for the active app.
     let white = |alpha: f32| Color32::from_white_alpha((alpha * 255.0).round() as u8);
     let (rest, hovered, active_color) = match (zero, palette.theme) {
@@ -212,24 +259,29 @@ pub fn rail(ui: &Ui, rect: Rect, zero: bool, calendar: bool, back: bool) -> Opti
             palette.menu_icon_hover,
         ),
     };
-    for (row, icon, app, active, tooltip) in rows {
-        let hit = button(row);
+    for (index, row) in rows.into_iter().enumerate() {
+        let active = row.app == app;
+        let hit = button(index);
         let icon_rect = exo_ui::pixel_snap(Rect::from_center_size(hit.center(), vec2(14.0, 12.0)));
         let colors = if active {
             (active_color, active_color)
         } else {
             (rest, hovered)
         };
-        let response = IconButton::new(icon).colors(colors.0, colors.1).show(
+        let response = IconButton::new(row.icon).colors(colors.0, colors.1).show(
             ui,
-            ui.id().with(("rail", row as u8)),
+            ui.id().with(("rail", index as u8)),
             hit,
             icon_rect,
         );
         // To the right, vertically centred: 4px up and 8px out.
-        tooltip.show_at(ui, &response, Placement::Right(12.0));
+        KeyTooltip {
+            text: row.tooltip,
+            keys: row.keys,
+        }
+        .show_at(ui, &response, Placement::Right(12.0));
         if response.clicked() && !active {
-            action = Some(app);
+            action = Some(row.action);
         }
     }
 
@@ -485,6 +537,33 @@ mod tests {
             columns.content.width(),
             columns.right.width(),
         ]
+    }
+
+    #[test]
+    fn the_rail_has_three_rows() {
+        let rows = rows();
+        assert_eq!(
+            rows.map(|row| (row.tooltip, row.keys, row.app, row.action)),
+            [
+                ("Mail", &["1"][..], RailApp::Mail, RailAction::Mail),
+                (
+                    "Calendar",
+                    &["2"][..],
+                    RailApp::Calendar,
+                    RailAction::Calendar
+                ),
+                ("Agent", &["3"][..], RailApp::Agent, RailAction::Agent),
+            ]
+        );
+        // Each has a glyph of its own, and Exo's own drawing is the third.
+        assert_eq!(rows[2].icon, "legacy/agentApp");
+        for row in rows {
+            assert!(
+                exo_ui::icon_svg(row.icon).is_some(),
+                "{} has its glyph in the assets folder",
+                row.tooltip
+            );
+        }
     }
 
     #[test]

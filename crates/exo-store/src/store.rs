@@ -227,6 +227,10 @@ pub(crate) struct Inner {
     pub draft_files_pace: Duration,
     /// [`Options::backfill_now`].
     pub backfill_now: Option<jiff::Timestamp>,
+    /// A number of this open's own, random each time. An agent's answer written as running
+    /// carries it, so one a quit cut off reads as stopped at the next open
+    /// ([`Store::chat_messages`]).
+    pub session: i64,
 }
 
 /// Tuning knobs. The defaults are what the app runs with on Gmail: the backoff, Gmail's quota, the
@@ -422,6 +426,7 @@ impl Store {
                 draft_pace: options.draft_pace,
                 draft_files_pace: options.draft_files_pace,
                 backfill_now: options.backfill_now,
+                session: crate::chats::new_session(),
             }),
         };
         store.inner.route_if_stale().await?;
