@@ -15,6 +15,19 @@
 
 **Not in this plan (stage 2 or 3):** Reversible and Needs-a-yes tools, done and approval cards, the Read only switch, next-step buttons the model offers, the rail dot and "Agent finished" toast, Codex and API-key runs.
 
+## Checked on the owner's Mac, 2026-12-06 (fake data)
+
+- `/usr/bin/nc -U <socket>` as the MCP stdio command works: Claude Code connected, listed and called two tools,
+  and the server saw the connection close when the run ended.
+- `--allowed-tools "mcp__exo__search_mail,mcp__exo__read_thread"` (one comma list) works: the `init` line listed
+  exactly those two tools.
+- **A Unix socket's path must be under 104 bytes on macOS.** A socket deep in a long folder failed to bind
+  ("AF_UNIX path too long"), Claude Code then reported the `exo` server as `failed` with no tools, and answered
+  anyway that it had none. So: the run's folder must be short (the system temp folder plus a short name is about
+  65 bytes), the socket is named `t.sock`, a path of 104 bytes or more fails the run with `NO_TOOL_SERVER` before
+  any program starts, and the `init` check for a connected `exo` server is what catches the rest.
+- Claude Code first sends `server/discover`, which must get a JSON-RPC error, then `initialize`.
+
 ## Decisions (made here, with reasons)
 
 1. **Tool server: Unix socket plus `/usr/bin/nc -U` as the stdio command.** Claude Code wants a command to launch. `nc` is part of macOS and relays stdio to the socket byte for byte, and MCP's stdio framing is one JSON object per line. The alternative, a bridge mode of the Exo binary, costs an early branch in `main.rs`, a second copy of a large binary per run, and a bridge binary for tests. Only the user can reach the socket because it sits in the run's 0700 folder, so there is no token: a token on a command line is visible to every user in `ps`, and one in a file in that folder protects nothing the folder doesn't. The choice is one function (`agent::server::relay`), so the bridge remains a contained fallback.

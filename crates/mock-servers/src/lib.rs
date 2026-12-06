@@ -15,6 +15,7 @@
 //! ```
 
 mod admin;
+pub mod agent;
 mod ai;
 mod calendar;
 mod error;

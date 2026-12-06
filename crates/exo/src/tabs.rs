@@ -57,6 +57,8 @@ pub(crate) enum View {
     Week(Date),
     /// The Snippets folder.
     Snippets,
+    /// The Agent view, with the chat it shows, if it shows one (`/agent/{chat}`, `/agent`).
+    Agent(Option<exo_store::ChatId>),
 }
 
 impl Route {
@@ -600,7 +602,8 @@ pub(crate) fn parked_title(account: &Account, route: &Route, who: &str) -> Optio
         View::Search(Some(query)) => return Some(title(&format!("Search: {query}"), None, who)),
         View::Search(None) => return Some(title("Search", None, who)),
         View::Snippets => return Some(title("Snippets", None, who)),
-        View::List => route
+        // Until Task 3 of the mail agent plan gives the Agent view its own title.
+        View::List | View::Agent(_) => route
             .list
             .clone()
             .unwrap_or_else(|| crate::splits::home(account.settings())),
@@ -662,7 +665,7 @@ impl crate::Mail {
         }
         let search = match &route.view {
             View::Search(query) => Some(query.as_deref()),
-            View::List | View::Week(_) | View::Snippets => None,
+            View::List | View::Week(_) | View::Snippets | View::Agent(_) => None,
         };
         if self.search.is_some() && search.is_none_or(|query| query != self.search_query()) {
             self.search_exit(now);
@@ -701,7 +704,8 @@ impl crate::Mail {
                 crate::commands::Action::Snippets(crate::snippets::Action::Go),
                 now,
             ),
-            View::List | View::Search(_) | View::Week(_) | View::Snippets => {}
+            // Task 3 of the mail agent plan opens the Agent view here.
+            View::List | View::Search(_) | View::Week(_) | View::Snippets | View::Agent(_) => {}
         }
     }
 

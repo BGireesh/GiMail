@@ -224,7 +224,8 @@ pub(crate) fn url(route: &Route, labels: &[Label], settings: &Settings) -> Strin
             url.push_str(&encode_component(query.as_deref().unwrap_or_default()));
         }
         View::Snippets => url.push_str("/label/snippets"),
-        View::List => {
+        // Until Task 3 of the mail agent plan writes `/agent`, the Agent view's link is its list's.
+        View::List | View::Agent(_) => {
             if let Some(segment) = route
                 .list
                 .as_ref()

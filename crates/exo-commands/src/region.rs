@@ -51,6 +51,10 @@ pub enum Region {
     ShareAvailabilitySidebarTimezoneInput,
     /// A note's editor, in the thread or the notes pane.
     NoteEditor,
+    /// The Agent view, while its transcript or its list of chats has the keyboard.
+    Agent,
+    /// The Agent view's input box.
+    AgentInput,
 }
 
 impl Region {
@@ -80,6 +84,7 @@ impl Region {
                 | Self::ShareAvailabilitySidebarAttendees
                 | Self::ShareAvailabilitySidebarTimezoneInput
                 | Self::NoteEditor
+                | Self::AgentInput
         )
     }
 }
