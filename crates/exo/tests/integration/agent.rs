@@ -597,6 +597,16 @@ fn two_renewals(figma: &str, lena: &str) -> Script {
         ))
 }
 
+/// Moves the app's clock a minute on from the mock's, so that a chat started now is newer than
+/// one started before: chats are listed newest first, and two of the same instant in no order.
+fn a_minute_later(app: &mut Fixture) {
+    let later = mock_servers::Config::default()
+        .now
+        .checked_add(jiff::SignedDuration::from_mins(1))
+        .expect("in range");
+    app.set_now(later);
+}
+
 /// Where the view's button called `name` is.
 fn button(app: &Fixture, name: &str) -> Pos2 {
     app.mail()
@@ -1381,6 +1391,7 @@ fn a_chat_is_renamed_and_deleted_from_its_menu() {
     const LATER: &str = "what am I waiting on from Lena?";
     let (mut app, stand_ins) = asking("agent-chat-menu", &Script::new().answer(NOTHING));
     ask(&mut app, QUESTION);
+    a_minute_later(&mut app);
     app.click(button(&app, "new-chat"));
     ask(&mut app, LATER);
     assert_eq!(app.mail().agent_chats(), [LATER, TITLE]);
@@ -1851,6 +1862,7 @@ fn chats_are_renamed_and_deleted_while_an_answer_is_written() {
     const LATER: &str = "what am I waiting on from Lena?";
     let (mut app, stand_ins) = asking("agent-menu-mid-run", &Script::new().answer(NOTHING));
     ask(&mut app, QUESTION);
+    a_minute_later(&mut app);
     app.click(button(&app, "new-chat"));
     stand_ins.plays(&Script::new().say(LOOKING).hold().answer(NOTHING));
     ask_and_hold(&mut app, &stand_ins, LATER);
