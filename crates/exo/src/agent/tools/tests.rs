@@ -2657,7 +2657,9 @@ async fn one_account_s_tools_never_return_another_s_mail() {
         "Action required: renewal",
         "Stock count for the renewal audit",
     ];
-    let sides: [(Toolbox, &[String], &[&str], &[&str]); 2] = [
+    /// A toolbox, the other account's thread ids and subjects, and searches for its mail.
+    type Side<'a> = (Toolbox, &'a [String], &'a [&'a str], &'a [&'a str]);
+    let sides: [Side<'_>; 2] = [
         (
             work.account.toolbox(),
             std::slice::from_ref(&invoice),
