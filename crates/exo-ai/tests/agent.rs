@@ -686,6 +686,11 @@ async fn a_run_holds_one_of_the_two_places() {
         (lines(&mac, "started").len() >= 2).then_some(())
     })
     .await;
+    let stand_ins: Vec<i32> = lines(&mac, "started")
+        .iter()
+        .take(2)
+        .map(|pid| pid.trim().parse().expect("a stand-in's pid"))
+        .collect();
 
     // A request waits for a place, as it does behind two requests.
     let waiting = tokio::spawn(ai.ask(Request {
@@ -704,7 +709,20 @@ async fn a_run_holds_one_of_the_two_places() {
     assert_eq!(asked.as_deref(), Ok("He and I go."));
     assert_eq!(lines(&mac, "asked").len(), 1);
     // The other run is still going.
-    assert!(fakes::is_running(mac.held().await));
+    fakes::wait_for("one stand-in to be left", || {
+        let left = stand_ins.iter().filter(|pid| fakes::is_running(**pid));
+        (left.count() == 1).then_some(())
+    })
+    .await;
+    tokio::time::sleep(A_WHILE).await;
+    assert_eq!(
+        stand_ins
+            .iter()
+            .filter(|pid| fakes::is_running(**pid))
+            .count(),
+        1,
+        "the other run ended too"
+    );
     drop(second);
 }
 
