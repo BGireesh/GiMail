@@ -87,6 +87,12 @@ impl State {
         });
     }
 
+    /// Whether a chat's menu is open: a press on it is a press in the list, wherever it is
+    /// drawn.
+    pub(super) fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
     /// Takes in that the list isn't drawn: its menu closes, and a title being edited is left
     /// as it was, since a field that isn't drawn would keep the keyboard with nothing to show
     /// for it.

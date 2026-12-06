@@ -857,7 +857,8 @@ pub(super) fn show(
             pos2(rect.left() + chats_list::WIDTH, rect.bottom()),
         );
         let on_button = chats_button.is_some_and(|drawn| ui.rect_contains_pointer(drawn));
-        if pressed && !on_button && !ui.rect_contains_pointer(list) {
+        let in_menu = state.list.menu_open();
+        if pressed && !on_button && !in_menu && !ui.rect_contains_pointer(list) {
             state.over = false;
         }
         // The list takes the pointer from what it covers.
