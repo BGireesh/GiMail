@@ -103,7 +103,8 @@ impl Mail {
         // Last, so in the Agent view its keys win.
         let open = self.agent_open();
         let composing = self.compose.focused().is_some();
-        let running = self.agent_running();
+        // While a chat's title is being edited, Escape leaves the title and stops nothing.
+        let running = self.agent_running() && self.agent_renaming().is_none();
         agent::register(&mut self.commands, open, composing, running);
     }
 

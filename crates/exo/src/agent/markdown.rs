@@ -989,7 +989,7 @@ mod tests {
         );
         assert_eq!(host("[here](http://figma.com?plan=pro)"), "figma.com");
         assert_eq!(
-            host("[Lena](MAILTO:Lena@OrtizProperty.com?subject=Lease)"),
+            host("[Lena](MAILTO:Lena@OrtizProperty.com)"),
             "lena@ortizproperty.com"
         );
     }

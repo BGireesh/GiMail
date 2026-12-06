@@ -472,6 +472,11 @@ async fn pump(
                 };
                 break (state, done.text.clone(), None);
             }
+            // AI was turned off, or Email is quitting: the run was stopped, it didn't fail. The
+            // view says AI is off where that is so.
+            Step::Failed(exo_ai::AiError::Off) => {
+                break (ChatState::Stopped, ending.text.clone(), None);
+            }
             Step::Failed(error) => {
                 break (
                     ChatState::Failed,

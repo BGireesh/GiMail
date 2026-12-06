@@ -1069,7 +1069,13 @@ fn the_four_prompts_start_a_chat() {
 fn the_chip_goes_with_the_question_and_its_x_drops_it() {
     let (mut app, stand_ins, _figma, lena) = with_renewals("agent-chip");
     stand_ins.plays(&Script::new().answer("She wants the new term confirmed by Friday."));
-    // Lena's mail came last, so the cursor is on it.
+    // Down the inbox to Lena's mail.
+    for _ in 0..40 {
+        if app.cursor() == LENA {
+            break;
+        }
+        app.key(Key::J);
+    }
     assert_eq!(app.cursor(), LENA);
     app.key(Key::Enter);
     assert_eq!(open_thread(&app), Some(lena.clone()));
