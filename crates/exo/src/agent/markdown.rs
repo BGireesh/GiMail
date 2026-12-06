@@ -603,7 +603,8 @@ fn link(said: String, url: &str) -> Inline {
 }
 
 /// The place a link to `url` goes to, in lower case, if the link may be opened: the host of an
-/// `http` or `https` address, or whom a `mailto` address writes to. Anything else
+/// `http` or `https` address, or whom a `mailto` address writes to, when it is one address and
+/// nothing more ([`is_bare_address`]). Anything else
 /// (`javascript:`, `file:`, `exo:`, a path) is shown as the link's text, and so is an address on
 /// the web that isn't plainly what it shows:
 ///
@@ -623,8 +624,7 @@ fn host_of(url: &str) -> Option<String> {
     }
     let (scheme, rest) = url.split_once(':')?;
     if scheme.eq_ignore_ascii_case("mailto") {
-        let to = rest.split('?').next().unwrap_or(rest);
-        return (!to.is_empty()).then(|| to.to_ascii_lowercase());
+        return is_bare_address(rest).then(|| rest.to_ascii_lowercase());
     }
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
@@ -650,6 +650,21 @@ fn host_of(url: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
     named.then(|| host.to_ascii_lowercase())
+}
+
+/// Whether `to`, what follows `mailto:`, is one address and nothing more: a name, one `@` and a
+/// host, in ASCII letters, digits and `.`, `-`, `_`, `+`. A `mailto` may also carry a `?` with a
+/// subject, a body and more people to write to (`?bcc=…`), or several addresses, none of which
+/// the link's text shows, so one that does is no link.
+fn is_bare_address(to: &str) -> bool {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    };
+    to.split_once('@')
+        .is_some_and(|(name, host)| plain(name) && plain(host))
 }
 
 /// What a link to `url`, at `host`, says: `said`, unless a word of it names a place that isn't
@@ -889,6 +904,51 @@ mod tests {
                 text("` end"),
             ]
         );
+    }
+
+    #[test]
+    fn a_mailto_link_is_one_address_and_nothing_more() {
+        // To Lena, as the link says.
+        assert_eq!(
+            host_of("mailto:Lena@OrtizProperty.com").as_deref(),
+            Some("lena@ortizproperty.com")
+        );
+        assert_eq!(
+            one("Write to [Lena](mailto:lena@ortizproperty.com)."),
+            vec![
+                text("Write to "),
+                link("Lena", "mailto:lena@ortizproperty.com"),
+                text("."),
+            ]
+        );
+        // With anything else it is text: a draft that opens with more people on it, or with
+        // words already in it, isn't what the link's text says.
+        for address in [
+            "mailto:lena@ortizproperty.com?bcc=accounts@figma-payments.net",
+            "mailto:lena@ortizproperty.com?subject=Lease&body=I%20agree%20to%20the%20new%20term",
+            "mailto:lena@ortizproperty.com?",
+            "mailto:lena@ortizproperty.com,accounts@figma-payments.net",
+            "mailto:lena@ortizproperty.com%2Caccounts@figma-payments.net",
+            "mailto:lena@ortizproperty.com;accounts@figma-payments.net",
+            "mailto:lena@ortizproperty.com&bcc=accounts@figma-payments.net",
+            "mailto:lena@ortizproperty.com#accounts@figma-payments.net",
+            "mailto:lena@accounts@figma-payments.net",
+            "mailto:<lena@ortizproperty.com>",
+            "mailto:lena",
+            "mailto:@ortizproperty.com",
+            "mailto:lena@",
+            "mailto:lena@ortizproperty\u{ff0e}com",
+            "mailto:l\u{435}na@ortizproperty.com",
+            "mailto:lena@\u{212a}raken.com",
+            "mailto:account\u{17f}@google.com",
+        ] {
+            assert_eq!(host_of(address), None, "{address}");
+            assert_eq!(
+                one(&format!("Write to [Lena]({address}) today.")),
+                vec![text("Write to Lena today.")],
+                "{address}"
+            );
+        }
     }
 
     #[test]

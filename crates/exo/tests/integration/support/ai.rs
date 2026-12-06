@@ -6,6 +6,12 @@
 //! no test starts a tool that is really installed. Each script says at its top what it is given
 //! and how it must answer. API keys are kept in memory and the providers are the mock's, whose
 //! count of requests [`Fixture::ai_requests`] reads.
+//!
+//! A run of the agent is played by a third script, `claude-agent`, which is
+//! [`mock_servers::agent::CLAUDE_AGENT`]: `claude` becomes it when it is given `--mcp-config`. A
+//! test says what it does with [`StandIns::plays`] and reads what it was given with
+//! [`StandIns::agent_stdin`], [`StandIns::agent_args`], [`StandIns::agent_tools`] and
+//! [`StandIns::agent_results`].
 
 use std::{
     os::unix::fs::PermissionsExt as _,
@@ -16,6 +22,7 @@ use std::{
 };
 
 use exo_ai::{Choice, Tool};
+use mock_servers::agent::{CLAUDE_AGENT, Script};
 
 use super::Fixture;
 
@@ -56,6 +63,12 @@ impl Fixture {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("the stand-in may be run");
         }
+        // What `claude` becomes for a run of the agent.
+        let agent = bin.join("claude-agent");
+        std::fs::write(&agent, format!("#!/bin/sh\n{CLAUDE_AGENT}"))
+            .expect("the stand-in is written");
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
+            .expect("the stand-in may be run");
         let ctx = self.harness.ctx.clone();
         let ai = exo_ai::Ai::load(exo_ai::Config {
             state,
@@ -85,6 +98,13 @@ impl Fixture {
         self.harness.state_mut().set_ai(ai.clone());
         self.settle();
         StandIns { ai, tool, home }
+    }
+
+    /// Gives the app `stand_ins`' AI again, as a relaunch needs: the app that comes back has
+    /// none until it is given.
+    pub fn with_ai_again(&mut self, stand_ins: &StandIns) {
+        self.harness.state_mut().set_ai(stand_ins.ai.clone());
+        self.settle();
     }
 
     /// How many requests the mock's AI providers have had (`/__mock/ai/requests`), refused ones
@@ -152,6 +172,55 @@ impl StandIns {
             Tool::Codex => format!("ERROR: {said}\n"),
         };
         self.answer_with(Some(("fail", &written)));
+    }
+
+    /// From now on a run of the agent plays `script`.
+    pub fn plays(&self, script: &Script) {
+        script.write(&self.home);
+    }
+
+    /// What the last run of the agent was given on standard input.
+    pub fn agent_stdin(&self) -> String {
+        std::fs::read_to_string(self.home.join("agent-stdin")).expect("a run reached the stand-in")
+    }
+
+    /// The arguments the last run of the agent was started with.
+    pub fn agent_args(&self) -> Vec<String> {
+        std::fs::read_to_string(self.home.join("agent-args"))
+            .expect("a run reached the stand-in")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The names of the tools the tool server listed for the last run of the agent.
+    pub fn agent_tools(&self) -> Vec<String> {
+        let listed = std::fs::read_to_string(self.home.join("agent-tools"))
+            .expect("the tool server listed its tools");
+        let listed: serde_json::Value = serde_json::from_str(listed.trim()).expect("a reply");
+        listed["result"]["tools"]
+            .as_array()
+            .expect("the tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name").to_owned())
+            .collect()
+    }
+
+    /// What the tool server said to each call the last run of the agent made: the text of each
+    /// result, which is JSON, read.
+    pub fn agent_results(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.home.join("agent-results"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let reply: serde_json::Value = serde_json::from_str(line).expect("a reply");
+                let text = reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("the result's text");
+                serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!(text))
+            })
+            .collect()
     }
 
     /// Leaves only `file` of the files that say how to answer, or none of them.

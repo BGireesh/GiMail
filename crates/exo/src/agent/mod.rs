@@ -11,8 +11,9 @@
 //! are in `keys` and what it shows while the agent can't run in `gate`. Its tools are in
 //! `tools`. A chat's messages become the blocks the view draws in `chat`, with `cite` and
 //! `markdown`, and a question is run and kept in `runs`, with what the run is told in `prompt`.
-//! The rest of its drawing is Task 6 of the mail agent plan
-//! (`docs/superpowers/plans/2026-12-06-mail-agent-ask.md`).
+//! The drawing is in `view`, with the list of chats in `chats_list`, the cards in `cards`, the
+//! steps line in `steps` and the input box in `input`: `view` reports what the user did, and
+//! [`Mail::agent_show`] carries it out.
 //!
 //! What the view shows is read from the account's store, off the frame: [`Mail::agent_tick`]
 //! asks for the list of chats, the messages of the chat that shows and a card for each thread
@@ -56,7 +57,10 @@ use self::{
     cite::Cite,
     runs::Running,
 };
-use crate::{Mail, calendar, commands, settings};
+use crate::{
+    Mail, calendar, commands, settings,
+    tabs::{Route, View},
+};
 
 /// How often a chat is read again while its answer is being written by a run that isn't this
 /// page's: this account's other tab's.
@@ -117,10 +121,6 @@ struct Watched {
 
 /// Something the Agent view does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "`Send`, `Suggest`, `Rename`, `Delete`, `OpenThread`, `OpenEvent`, `OpenAll` and `DropChip` are constructed by the view, Task 6 of the mail agent plan"
-)]
 pub(crate) enum Action {
     /// `3`, the rail's third row, `Open Agent`: show the view.
     Open,
@@ -157,7 +157,7 @@ pub(crate) enum Action {
         /// The day it is on.
         day: Date,
     },
-    /// `Open all N as a search`: search for the cards' messages, by their `Message-ID`s.
+    /// `Open all N as a search`: search Mail for the cards' messages, by their `Message-ID`s.
     OpenAll(Vec<String>),
     /// The context chip's `×`: the next question goes without it.
     DropChip,
@@ -228,13 +228,14 @@ pub(crate) struct Agent {
     notice: Option<Option<String>>,
     /// Whether the store has been asked for `notice`.
     notice_asked: bool,
+    /// How the view looks: its scroll, its unfolded steps, the title being edited.
+    view: view::State,
 }
 
 impl Mail {
     /// Carries out something the Agent view does. Opening and closing it, moving the keyboard
-    /// in and out of its input box, showing a chat and opening the AI settings are here, and
-    /// sending, stopping and deleting are in `runs`. Renaming a chat and opening what a card
-    /// names are Task 6 of the mail agent plan, and do nothing until then.
+    /// in and out of its input box, showing a chat, renaming one, opening what a card names
+    /// and opening the AI settings are here, and sending, stopping and deleting are in `runs`.
     pub(crate) fn agent_run(&mut self, action: Action, now: f64) {
         match action {
             // Over the page as it is: a conversation open in Mail stays open under the view.
@@ -258,8 +259,16 @@ impl Mail {
             }
             // A chat the store doesn't have shows as a new one, once the store has said so.
             Action::Show(chat) => self.agent_show_chat(Some(chat)),
-            Action::FocusInput => self.agent.input = true,
-            Action::LeaveInput => self.agent.input = false,
+            Action::FocusInput => {
+                self.agent.view.list.renaming = None;
+                self.agent.input = true;
+            }
+            // Escape while a title is being edited leaves the title as it was, and no more.
+            Action::LeaveInput => {
+                if self.agent.view.list.renaming.take().is_none() {
+                    self.agent.input = false;
+                }
+            }
             Action::OpenSettings => self.run(
                 commands::Action::Settings(settings::Action::Open(settings::Dialog::Ai)),
                 now,
@@ -288,10 +297,78 @@ impl Mail {
             Action::Stop => self.agent_stop(),
             Action::Delete(chat) => self.agent_delete(&chat),
             Action::DropChip => self.agent.chip.clear(),
-            Action::Rename(_)
-            | Action::OpenThread(_)
-            | Action::OpenEvent { .. }
-            | Action::OpenAll(_) => {}
+            // The title is edited in the chat's row, which has the keyboard until Enter or
+            // Escape.
+            Action::Rename(chat) => {
+                let title = self
+                    .agent
+                    .chats
+                    .iter()
+                    .find(|listed| listed.id == chat)
+                    .map(|listed| listed.title.clone());
+                if let Some(title) = title {
+                    self.agent.input = false;
+                    self.agent.view.list.rename(chat, &title);
+                }
+            }
+            // The conversation opens in Mail, over the list that is there. The chat stays the
+            // view's, for `3` to come back to.
+            Action::OpenThread(thread) => {
+                self.agent_close();
+                self.open_thread(thread.as_str().to_owned());
+            }
+            // The week view takes the view's place, on the event's day, with its details.
+            Action::OpenEvent { key, day } => {
+                self.agent_close();
+                self.calendar_open_event_link(&key, Some(day));
+            }
+            Action::OpenAll(ids) => {
+                if let Some((query, _)) = cards::search(&ids) {
+                    self.agent_search(query);
+                }
+            }
+        }
+    }
+
+    /// Closes the view and shows `query` as a search in Mail, over the list that is there.
+    fn agent_search(&mut self, query: String) {
+        self.agent_close();
+        let route = Route {
+            thread: None,
+            view: View::Search(Some(query)),
+            ..self.route()
+        };
+        self.go_to_route(&route);
+    }
+
+    /// Gives `chat` the title `title`, here and in the store.
+    fn agent_rename(&mut self, chat: ChatId, title: String) {
+        if let Some(listed) = self.agent.chats.iter_mut().find(|listed| listed.id == chat) {
+            listed.title.clone_from(&title);
+        }
+        // A list the store was asked for before this has the old title: it is dropped.
+        self.agent.chats_version += 1;
+        let (store, ui) = (self.account.loader().store, self.ui_sender());
+        self.account.runtime().spawn(async move {
+            if store.rename_chat(&chat, &title).await.is_err() {
+                log::warn!("agent: a chat couldn't be renamed in the store");
+            }
+            ui.send(|mail| mail.agent.chats_version += 1);
+        });
+    }
+
+    /// Opens a link of an answer, as a click on a link in a mail does: a `mailto` address
+    /// starts a new message to it, and an address on the web opens in the browser. The link
+    /// is one an answer may have ([`markdown`]), so it is one of the two.
+    fn agent_open_link(&mut self, url: &str) {
+        if url
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+        {
+            self.agent_close();
+            self.compose_mailto(url, false);
+        } else {
+            self.open_url(url);
         }
     }
 
@@ -640,7 +717,9 @@ impl Mail {
     /// The region the Agent view gives the keyboard to while it's up: its input box while that
     /// has it, else the view itself.
     pub(crate) fn agent_region(&self) -> Option<Region> {
-        self.agent.open.then_some(if self.agent.input {
+        // A title being edited has the keyboard as the box has it: every key types.
+        let typing = self.agent.input || self.agent.view.list.renaming.is_some();
+        self.agent.open.then_some(if typing {
             Region::AgentInput
         } else {
             Region::Agent
@@ -782,19 +861,116 @@ impl Mail {
         text.clone_into(&mut self.agent.typed);
     }
 
+    /// What is typed in the input box (for tests).
+    pub fn agent_input(&self) -> String {
+        self.agent.typed.clone()
+    }
+
+    /// How tall the input box was drawn last frame (for tests).
+    pub fn agent_input_height(&self) -> f32 {
+        self.agent.view.input.height
+    }
+
+    /// Where the view's button called `name` was drawn last frame, if it was (for tests):
+    /// `send` or `stop`, `input`, `new-chat`, `chip-x`, `notice-settings`, `suggest-N`,
+    /// `steps-N` and `steps-stop`, `open-all`, `continue`, `try-again`, `open-ai-settings`,
+    /// `chat-N` and `chat-menu-N` for the Nth chat of the list, and the open menu's
+    /// `chat-rename` and `chat-delete`.
+    pub fn agent_button(&self, name: &str) -> Option<Rect> {
+        let buttons = &self.agent.view.buttons;
+        buttons
+            .iter()
+            .find(|(drawn, _)| drawn == name)
+            .map(|(_, rect)| *rect)
+    }
+
+    /// Where the card of the thread with the id `id`, or of the event with the key `id`, was
+    /// drawn last frame, if it was in view (for tests).
+    pub fn agent_card(&self, id: &str) -> Option<Rect> {
+        let cards = &self.agent.view.cards;
+        cards
+            .iter()
+            .find(|(drawn, _)| drawn == id)
+            .map(|(_, rect)| *rect)
+    }
+
+    /// The addresses of the links in view last frame, in order (for tests).
+    pub fn agent_links(&self) -> Vec<String> {
+        let links = &self.agent.view.links;
+        links.iter().map(|(url, _)| url.clone()).collect()
+    }
+
+    /// Where the link to `url` was drawn last frame, if it was in view (for tests).
+    pub fn agent_link(&self, url: &str) -> Option<Rect> {
+        let links = &self.agent.view.links;
+        links
+            .iter()
+            .find(|(drawn, _)| drawn == url)
+            .map(|(_, rect)| *rect)
+    }
+
+    /// Whether the list of chats was drawn last frame: the window is wide enough for it (for
+    /// tests).
+    pub fn agent_chats_listed(&self) -> bool {
+        self.agent.view.listed
+    }
+
+    /// The title being edited in the list of chats, as it is typed (for tests).
+    pub fn agent_renaming(&self) -> Option<String> {
+        let renaming = self.agent.view.list.renaming.as_ref()?;
+        Some(renaming.title.clone())
+    }
+
+    /// How many of the chat's steps lines are unfolded (for tests).
+    pub fn agent_steps_unfolded(&self) -> usize {
+        self.agent.view.unfolded.len()
+    }
+
+    /// How far the transcript is scrolled, and the furthest it can be (for tests).
+    pub fn agent_scroll(&self) -> (f32, f32) {
+        (self.agent.view.scroll, self.agent.view.most)
+    }
+
     /// The Agent view over `rect` (the window right of the rail, under the tab strip), when it's
-    /// up, on its own layer, which takes the pointer from the page under it. This draws the
-    /// view's background and, while the agent can't run, the gate. With a gate up nothing else
-    /// is drawn and nothing is started or read. The chats, the transcript and the input box are
-    /// Task 6 of the mail agent plan.
+    /// up, on its own layer, which takes the pointer from the page under it. While the agent
+    /// can't run this draws the gate and nothing else, and nothing is started or read: a run
+    /// that was under way is ended, whether the view is up or not. Otherwise it draws the
+    /// chats, the transcript and the input box ([`view::show`]), and carries out what the user
+    /// did in them.
     pub(crate) fn agent_show(&mut self, ui: &mut egui::Ui, rect: Rect) {
         self.agent.gate_button = None;
+        let gate = gate::gate(self.ai.as_ref());
+        if gate.is_some() && !self.agent.runs.is_empty() {
+            // The run that shows is stopped as `Stop` stops it. Dropping the others ends them,
+            // and each writes its answer as stopped.
+            self.agent_stop();
+            self.agent.runs.clear();
+            self.agent.new_run = None;
+            self.agent.messages_version += 1;
+            self.agent.chats_version += 1;
+        }
         if !self.agent.open {
             return;
         }
         self.agent_tick();
-        let gate = gate::gate(self.ai.as_ref());
         let ctx = ui.ctx().clone();
+        let now = ctx.input(|input| input.time);
+        // What the view draws, taken before the layer is: the chat's blocks are made from the
+        // page, and the view's own state is lent to the drawing and put back after it.
+        let shown = if gate.is_none() {
+            self.agent_shown()
+        } else {
+            Vec::new()
+        };
+        let region = self.commands.region();
+        let keys = matches!(region, Region::Agent | Region::AgentInput);
+        let renaming = self.agent.view.list.renaming.is_some();
+        let (chip, notice) = (self.agent_chip(), self.agent_notice());
+        let last_question = self.agent_last_question();
+        let running = self.agent_live().is_some();
+        let mut state = std::mem::take(&mut self.agent.view);
+        let mut typed = std::mem::take(&mut self.agent.typed);
+        let mut did = Vec::new();
         let mut button = None;
         egui::Area::new(exo_ui::id(&ctx, "agent-view"))
             .order(Order::Middle)
@@ -813,12 +989,43 @@ impl Mail {
                     .rect_filled(rect, 0.0, palette.background_base_default);
                 if let Some(gate) = gate {
                     button = gate::show(ui, rect, gate);
+                    return;
                 }
+                let frame = view::Frame {
+                    shown: &shown,
+                    chats: &self.agent.chats,
+                    chat: self.agent.chat.as_ref(),
+                    running,
+                    typing: self.agent.input && keys && !renaming,
+                    reading: keys && !self.agent.input && !renaming,
+                    keys,
+                    chip: chip.as_deref(),
+                    notice: notice.as_deref(),
+                    last_question: last_question.as_deref(),
+                    now: &self.now,
+                    time: now,
+                };
+                did = view::show(ui, rect, &mut state, &mut typed, &frame);
             });
+        if gate.is_some() {
+            // Nothing of the view is drawn under a gate, so nothing of it takes a click.
+            state.buttons.clear();
+            state.cards.clear();
+            state.links.clear();
+            state.list.renaming = None;
+        }
+        self.agent.view = state;
+        self.agent.typed = typed;
         self.agent.gate_button = button.map(|(drawn, _)| drawn);
         if button.is_some_and(|(_, clicked)| clicked) {
-            let now = ctx.input(|input| input.time);
             self.agent_run(Action::OpenSettings, now);
+        }
+        for done in did {
+            match done {
+                view::Did::Run(action) => self.agent_run(action, now),
+                view::Did::Link(url) => self.agent_open_link(&url),
+                view::Did::Renamed(chat, title) => self.agent_rename(chat, title),
+            }
         }
     }
 }
