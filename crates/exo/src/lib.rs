@@ -288,6 +288,10 @@ pub struct Mail {
     attachment_files: attachment_files::AttachmentFiles,
     /// Drafts being written and sends being held.
     compose: compose::Compose,
+    /// The app's AI settings, which Improve writing asks through. `None` without AI settings.
+    ai: Option<exo_ai::Ai>,
+    /// The Improve writing panel's rewrite, while the panel is open. One for the window.
+    rewrite: Option<compose::Rewrite>,
     /// The Snippets folder, and the ⌘; picker's origin.
     snippets: snippets::Snippets,
     /// The HTML of the message ⌘C last copied, and its fields. Pasting it outside a text field
@@ -415,6 +419,8 @@ impl Mail {
             link_preview: link_preview::LinkPreview::default(),
             attachment_files,
             compose: compose::Compose::default(),
+            ai: None,
+            rewrite: None,
             snippets: snippets::Snippets::default(),
             copied_message: None,
             search: None,

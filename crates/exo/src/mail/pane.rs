@@ -180,6 +180,15 @@ impl Mail {
                 egui::Stroke::new(1.0, palette.border_base_default),
             );
         }
+        // The Improve writing panel comes before everything else. The draft is read once more
+        // first, so the panel never shows a rewrite of text that changed during this frame.
+        if !zero {
+            self.rewrite_tick();
+            if self.rewrite.is_some() {
+                self.show_rewrite_panel(ui, pane, rem, now);
+                return;
+            }
+        }
         // The pane's body, first match wins: the multi-select shortcuts, the Go to…
         // panel while a `g` sequence is pending, then the contact.
         let outlook = self.account.is_outlook();

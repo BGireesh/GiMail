@@ -33,6 +33,7 @@ mod pickers;
 mod reading;
 mod recipients;
 mod remind;
+mod rewrite;
 mod search;
 mod send_later;
 mod settings;

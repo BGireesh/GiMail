@@ -35,6 +35,7 @@ fn main() -> anyhow::Result<()> {
     let mut style = EditorStyle {
         placeholder: None,
         min_height: 32.0,
+        ai: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {

@@ -188,7 +188,7 @@ impl Document {
     /// Gives each element a container id of its own again after an operation moved blocks out
     /// of the middle of one. Blocks share a container only while it runs unbroken from one block
     /// to the next, as an element does.
-    fn split_broken_containers(&mut self) {
+    pub(crate) fn split_broken_containers(&mut self) {
         let mut seen = HashSet::new();
         // The block before's containers, `(id before, id now)`.
         let mut previous: Vec<(ContainerId, ContainerId)> = Vec::new();

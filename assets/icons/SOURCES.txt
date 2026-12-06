@@ -8,6 +8,8 @@ Sources (sha256):
   ca4e32843bd81711894385c2466fb19c55cfd32ef3c58830b2d1df7bd42e6571  npm @fortawesome/fontawesome-free@7.3.1
 
 Outputs (sha256, file: glyph, axes, where its ink goes in the viewBox, color):
+  92be87356ec7bbedc6a88fafa220f60398dc6a15e7d907facb4cfbb1b476e147  ai/sparkle.svg
+      drawn, into 0 0 14 14, #fff
   ec05581999675c0479e27481f5ada1e186d3a56007dd251f354c632db9aca4ee  css/AchievementsModal-share-button-icon-linkedin.svg
       Font Awesome linkedin-in, into 2 2 18 18, #148072
   2b56bb7bdf186f304eeed4acdabb49735b50f846b6005757111da6af28f18e87  css/AchievementsModal-share-button-icon-twitter.svg

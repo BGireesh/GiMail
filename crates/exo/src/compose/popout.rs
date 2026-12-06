@@ -314,7 +314,8 @@ impl crate::Mail {
         let me = self.account.email().to_owned();
         let focused = self.compose.focus.as_deref() == Some(id.as_str())
             && self.compose.alert.is_none()
-            && !self.compose.palette_open;
+            && !self.compose.palette_open
+            && !self.compose.rewrite_typing;
         let thread_people = self.compose.thread_people.as_ref().map(|(_, index)| index);
         let book = self.compose.book.as_ref().map(|(_, index)| index.as_ref());
         let Some(open) = self.compose.drafts.iter_mut().find(|open| open.id == id) else {
@@ -367,7 +368,8 @@ impl crate::Mail {
             pos2(content.right(), content.top()),
             pos2(window.right(), content.bottom()),
         );
-        let slid = self.compose.still_over_right_pane || creating_event;
+        // Also out of the way of the Improve writing panel, as of a new event's form.
+        let slid = self.compose.still_over_right_pane || creating_event || self.rewrite.is_some();
         let slide = crate::thread::popout_slide(content, rem, window_width)
             * exo_ui::motion::transition(
                 ui.ctx(),

@@ -104,7 +104,7 @@ impl Editor {
                     ctx,
                     exo_ui::text_drag::Outgoing {
                         source: id,
-                        html: self.selection_markup(),
+                        html: self.copied_markup(),
                         text: self.selected_text(),
                         image,
                     },

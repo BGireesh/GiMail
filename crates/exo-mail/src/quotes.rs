@@ -13,8 +13,9 @@ use crate::{
 const QUOTED_CLASS: &str = "sh-quoted-content";
 const SIGNATURE_CLASS: &str = "sh-signature";
 
-/// Elements mail clients put signatures in.
-fn is_signature_element(node: &NodeRef) -> bool {
+/// Whether an element with these `id`, `class` and `name` attributes (each empty when it has
+/// none) is one mail clients put signatures in.
+pub fn is_signature_marker(id: &str, class: &str, name: &str) -> bool {
     const IDS: &[&str] = &[
         "psignature",
         "Signature",
@@ -36,11 +37,18 @@ fn is_signature_element(node: &NodeRef) -> bool {
         "superhuman-signature",
         "superhuman-signature-desktop",
     ];
-    let id = dom::attr(node, "id").unwrap_or_default();
-    IDS.contains(&id.as_str())
+    IDS.contains(&id)
         || id.starts_with("WISESTAMP_SIG")
-        || CLASSES.iter().any(|class| dom::has_class(node, class))
-        || dom::attr(node, "name").as_deref() == Some("messageSignatureSection")
+        || class
+            .split_ascii_whitespace()
+            .any(|class| CLASSES.contains(&class))
+        || name == "messageSignatureSection"
+}
+
+/// Elements mail clients put signatures in.
+fn is_signature_element(node: &NodeRef) -> bool {
+    let attr = |name: &str| dom::attr(node, name).unwrap_or_default();
+    is_signature_marker(&attr("id"), &attr("class"), &attr("name"))
 }
 
 /// "On … wrote:" and its translations.

@@ -11,8 +11,10 @@
 //!
 //! Send later picks a time, and Send then schedules the draft for it ([`schedule`]). Remind me
 //! picks a reminder that the message's thread gets at Send, and Undo takes the reminder back
-//! ([`reminder`]). Compose leaves out AI, sharing and every other server feature, as for an
-//! account without them.
+//! ([`reminder`]). Compose leaves out sharing and every other server feature, as for an account
+//! without them. Its one AI feature is Exo's own: Improve writing rewrites the text selected in a
+//! draft with the AI tool chosen in Settings, and shows the rewrite beside the draft before
+//! anything changes ([`rewrite`]).
 
 mod assistant;
 pub(crate) mod auto_bcc;
@@ -38,6 +40,8 @@ pub(crate) mod plain;
 mod popout;
 pub(crate) mod recipients;
 mod reminder;
+mod rewrite;
+mod rewrite_panel;
 mod schedule;
 mod sent;
 mod signature;
@@ -77,6 +81,7 @@ pub(crate) use mailto::fields as mailto_fields;
 pub(crate) use media::{is_just_images, is_paste};
 pub(crate) use picker::pick_files;
 pub(crate) use reminder::team_domains;
+pub(crate) use rewrite::Rewrite;
 pub(crate) use sent::synthetic_message;
 pub(crate) use snippet_editor::Leaving;
 pub(crate) use surfaces::Inline;
@@ -206,6 +211,8 @@ pub(crate) enum Action {
     DeleteQuote,
     /// A click in the body's formatting toolbar or link popover, for its hint.
     Toolbar(exo_editor::ToolbarAction),
+    /// The Improve writing panel, its keys, and ⌘J.
+    Rewrite(rewrite::Step),
     /// The link popover's URL clicked: open it (a `mailto:` in a new draft).
     OpenLink(String),
     /// The toast's Undo on a send.
@@ -440,6 +447,11 @@ pub(crate) struct Compose {
     pub(crate) palette_open: bool,
     /// Share Availability's `You can now hit ⌘ shift A…` may show on a reply this frame.
     availability_tip: bool,
+    /// What the Improve writing panel's keys go by while it's open. ⌘Enter and Escape are its
+    /// keys where [`Compose::rewrite_keys_here`] says ([`rewrite`]).
+    rewrite_keys: Option<rewrite::PanelKeys>,
+    /// The panel's box has the keyboard, so no draft takes it back and a draft's keys are off.
+    rewrite_typing: bool,
     next_tag: u64,
 }
 
@@ -462,6 +474,11 @@ impl Compose {
     pub fn region(&self) -> Option<Region> {
         if self.alert.is_some() {
             return Some(Region::Alert);
+        }
+        // Typing in the Improve writing panel's box is typing in compose, whichever draft or
+        // field had the keyboard, so no key typed there is a list's or a thread's shortcut.
+        if self.rewrite_typing {
+            return Some(Region::ComposeForm);
         }
         let Some(open) = self.focused() else {
             // The new-message pane is a thread pane.
@@ -996,6 +1013,9 @@ impl crate::Mail {
                     form::reveal_quote(open, &aliases, now);
                 }
             }
+            // The AI button has no hint: it opens the Improve writing panel.
+            Action::Toolbar(exo_editor::ToolbarAction::Ai) => self.rewrite_start(),
+            Action::Rewrite(step) => self.rewrite_run(step, now),
             Action::Toolbar(action) => {
                 if let Some((before, keys, after)) = action.hint() {
                     self.commands.hint(

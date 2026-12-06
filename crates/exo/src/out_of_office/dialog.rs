@@ -1982,6 +1982,7 @@ impl Dialog {
                 let style = EditorStyle {
                     placeholder: Some("Enter message".into()),
                     min_height: area.height(),
+                    ai: false,
                 };
                 let (editor, active_date) = if external {
                     (&mut self.external_editor, &mut self.external_date)

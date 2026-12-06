@@ -5,7 +5,7 @@ use exo_commands::{Command, Commands, Region};
 use exo_editor::FormatCommand;
 use exo_store::{Address, Alias, DraftAction};
 
-use super::{Action, AlertThen, Compose, Field, Open, assistant, chips, form, intro};
+use super::{Action, AlertThen, Compose, Field, Open, assistant, chips, form, intro, rewrite};
 use crate::commands;
 
 /// Where compose's shortcuts start a draft from.
@@ -87,7 +87,8 @@ impl Compose {
                 ]),
             );
         }
-        if let Some(open) = self.focused() {
+        // While the Improve writing panel's box has the keyboard, the draft's keys are off.
+        if let Some(open) = self.focused().filter(|_| !self.rewrite_typing) {
             let in_pane = self.pane() == Some(open.id.as_str());
             register_form(
                 commands,
@@ -120,6 +121,20 @@ impl Compose {
                     .regions(&[Region::ComposeForm, Region::RecipientList]),
                 );
             }
+        }
+        // After the form's, so that ⌘Enter and Escape are the panel's while it's open, where
+        // the keyboard is in the rewrite's draft body, in the panel's box, or nowhere.
+        if self.can_start_rewrite() {
+            rewrite::register_start(commands);
+        }
+        if let Some((keys, here)) = self.rewrite_keys_here() {
+            rewrite::register(
+                commands,
+                keys,
+                here,
+                self.rewrite_typing,
+                self.backtick_escape,
+            );
         }
     }
 }

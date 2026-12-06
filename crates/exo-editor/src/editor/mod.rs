@@ -161,6 +161,13 @@ impl Editor {
         html::write(&self.doc)
     }
 
+    /// A number that goes up with every change to the body, and with some that leave its HTML as
+    /// it was (an undo back to the same text). Two equal readings mean nothing changed between
+    /// them.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// The document.
     pub fn document(&self) -> &Document {
         &self.doc

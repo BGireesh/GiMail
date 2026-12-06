@@ -670,6 +670,7 @@ impl EventForm {
         let style = exo_editor::EditorStyle {
             placeholder: None,
             min_height: ABOUT_TEXT.style.line_height,
+            ai: false,
         };
         let edited = self.about.ui(&mut child, &style);
         crate::spelling::note_editor(

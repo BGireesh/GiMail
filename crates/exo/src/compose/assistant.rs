@@ -106,7 +106,8 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn shown(&self) -> bool {
+    /// Whether the dropdown shows: something triggered it and it has rows.
+    pub(super) fn shown(&self) -> bool {
         self.trigger.is_some() && self.rows != Rows::None
     }
 }

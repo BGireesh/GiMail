@@ -74,8 +74,10 @@ impl Mail {
             main.max,
         );
         let mut columns = shell::columns(page, rem, popped_out);
-        // At Inbox Zero the list takes the right pane's room.
-        if zero {
+        // At Inbox Zero the list takes the right pane's room, except while the Improve writing
+        // panel is open, which gets the pane back, painted as usual.
+        let no_pane = zero && self.rewrite.is_none();
+        if no_pane {
             columns.content.max.x = columns.right.max.x;
         }
         self.track_inbox_zero(&ctx, zero, now);
@@ -91,8 +93,8 @@ impl Mail {
             pos2(columns.right.left() + 1.0, columns.right.top()),
             columns.right.max,
         );
-        self.show_right_pane(ui, columns.right, pane, rem, zero, now);
-        self.show_footer(ui, &ctx, pane, rem, zero, now);
+        self.show_right_pane(ui, columns.right, pane, rem, no_pane, now);
+        self.show_footer(ui, &ctx, pane, rem, no_pane, now);
 
         if let Some(wheel) = popout_wheel {
             ctx.input_mut(|input| input.smooth_scroll_delta = wheel);
@@ -225,6 +227,7 @@ impl Mail {
         self.calendar_frame(ctx);
         self.compose_sync();
         self.compose_tick(now);
+        self.rewrite_tick();
         self.notes_files_frame(ctx);
         self.compose_paste_events(ctx);
         self.compose_images(ctx);
