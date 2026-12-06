@@ -2275,6 +2275,7 @@ mod tests {
             folded,
             lines,
             live,
+            ..
         } = &shown[1]
         else {
             panic!("no steps line: {shown:?}");

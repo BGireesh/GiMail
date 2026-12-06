@@ -488,7 +488,9 @@ impl Mail {
             Action::Delete(chat) => self.agent_delete(&chat),
             Action::Answer(button) => match (self.agent.prompt.take(), button) {
                 (Some(Prompt::OpenLink { url, .. }), 0) => self.open_url(&url),
-                (Some(Prompt::DeleteChat { chat, .. }), 0) => self.agent_delete(&chat),
+                (Some(Prompt::DeleteChat { chat, .. }), 0) => {
+                    self.agent_run(Action::Delete(chat), now);
+                }
                 // `Cancel`, and an answer to a prompt that is gone.
                 _ => {}
             },
