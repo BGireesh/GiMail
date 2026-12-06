@@ -16,6 +16,10 @@
 //! - **A card says who really sent the mail and where it is filed.** An answer can be made to
 //!   cite the very thread that steered it, and the card is Exo's own drawing, so it carries the
 //!   sender's address beside the name they chose, and says when the mail is in Spam or Trash.
+//!   The name is cut at [`MAX_SENDER`] characters, so that it can't fill the card.
+//! - **An event's card says whose event it is.** Anyone can put an event on the user's calendar
+//!   by inviting them, so the card of one somebody else made carries that person's address, and
+//!   says when the user hasn't accepted it.
 //! - **At most 50 cards an answer.** The store is asked about an answer's first 50 distinct
 //!   citations ([`cited`]) and the rest are counted in one line, however many a megabyte holds.
 //! - **An answer is read once.** [`Cards`] keeps what each message's text was read into, so
@@ -35,8 +39,8 @@ use std::{
 
 use exo_ai::{AiError, Choice, agent};
 use exo_store::{
-    ChatMessage, ChatRole, ChatState, ChatStep, EventStatus, Store, StoredEvent, ThreadDetail,
-    ThreadId, labels,
+    ChatMessage, ChatRole, ChatState, ChatStep, EventStatus, RsvpStatus, Store, StoredEvent,
+    ThreadDetail, ThreadId, labels,
 };
 use jiff::{Timestamp, Zoned, civil::Date, tz::TimeZone};
 
@@ -66,6 +70,16 @@ pub(crate) const MAX_CHIP_THREADS: usize = 25;
 const MAX_CARDS: usize = 50;
 /// How many times in all the store is asked about a citation while reading it fails.
 const MAX_TRIES: u8 = 3;
+/// The most characters of a sender's name a card has. A longer one is cut, with an ellipsis.
+const MAX_SENDER: usize = 60;
+/// On the card of an event someone else made that the user hasn't answered.
+const NOT_ANSWERED: &str = "Not answered";
+/// On the card of an event someone else made that the user declined.
+const DECLINED: &str = "Declined";
+/// On the card of an event someone else made that the user answered `Maybe`.
+const MAYBE: &str = "Maybe";
+/// Under the steps of a run that another of the account's tabs has.
+const ELSEWHERE: &str = "Answering in another tab.";
 /// On the card of a thread whose mail is in Spam.
 const SPAM: &str = "Spam";
 /// On the card of a thread whose mail is in Trash.
@@ -102,7 +116,7 @@ pub(crate) struct ThreadCard {
     /// The thread's id.
     pub id: String,
     /// Who its last message from someone else is from: their name, or else their address. The
-    /// name is whatever the sender chose to be called.
+    /// name is whatever the sender chose to be called, cut at [`MAX_SENDER`] characters.
     pub sender: String,
     /// The address that message is from, which the card shows with the name: a mail called
     /// `Google` is from whoever sent it.
@@ -148,15 +162,26 @@ pub(crate) struct EventCard {
     pub when: String,
     /// How many people are invited.
     pub guests: usize,
+    /// The address of whoever made the event, when that isn't the user: an invite puts an
+    /// event on a calendar whether or not its owner asked for it. `None` for the user's own
+    /// event, and for one that names nobody's address.
+    pub organizer: Option<String>,
+    /// What the user answered to someone else's event, unless they accepted it: `Not answered`,
+    /// `Declined` or `Maybe`. `None` when they accepted, when the event is their own, and when
+    /// they aren't among its guests.
+    pub rsvp: Option<&'static str>,
 }
 
-/// Shows the day, the count and how long its title is, and none of the event's words.
+/// Shows the day, the count, the answer and how long its title and its organizer's address
+/// are, and none of the event's words.
 impl std::fmt::Debug for EventCard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EventCard")
             .field("day", &self.day)
             .field("title", &characters(&self.title))
             .field("guests", &self.guests)
+            .field("organizer", &self.organizer.as_deref().map(characters))
+            .field("rsvp", &self.rsvp)
             .finish()
     }
 }
@@ -371,6 +396,9 @@ pub(crate) enum Shown {
         lines: Vec<String>,
         /// Whether the run is still going.
         live: bool,
+        /// Whether the run is still going somewhere other than this page: in another of the
+        /// account's tabs. This page can't stop it. Never set without `live`.
+        elsewhere: bool,
     },
     /// Text of the answer. Shared with what [`Cards`] keeps of the answer, so showing a chat
     /// copies none of it.
@@ -399,10 +427,16 @@ impl std::fmt::Debug for Shown {
                 .field("text", &characters(text))
                 .field("chip", &chip.is_some())
                 .finish(),
-            Self::Steps { lines, live, .. } => f
+            Self::Steps {
+                lines,
+                live,
+                elsewhere,
+                ..
+            } => f
                 .debug_struct("Steps")
                 .field("lines", &lines.len())
                 .field("live", live)
+                .field("elsewhere", elsewhere)
                 .finish(),
             Self::Text(blocks) => f.debug_tuple("Text").field(blocks).finish(),
             Self::Thread(card) => f.debug_tuple("Thread").field(card).finish(),
@@ -438,15 +472,17 @@ pub(crate) fn shown(messages: &[ChatMessage], cards: &Cards, running: Option<&Li
                         &live.text,
                         &live.steps,
                         live.waiting_for_place,
+                        true,
                         cards,
                         &mut out,
                     ),
-                    // A run of this account's other tab.
+                    // A run of this account's other tab, which this page can only watch.
                     None if message.state == ChatState::Running => {
                         working(
                             &message.id,
                             &message.text,
                             &message.steps,
+                            false,
                             false,
                             cards,
                             &mut out,
@@ -467,6 +503,7 @@ pub(crate) fn shown(messages: &[ChatMessage], cards: &Cards, running: Option<&Li
             folded: STARTING.to_owned(),
             lines: Vec::new(),
             live: true,
+            elsewhere: false,
         });
     }
     if out.is_empty() {
@@ -640,13 +677,14 @@ fn thread_card(detail: &ThreadDetail, id: &str) -> Option<ThreadCard> {
         .from
         .as_ref()
         .map_or_else(String::new, |from| cleaned(&from.email));
+    // Only a name is cut: an address that stands for one is the same address the card has.
     let sender = message
         .from
         .as_ref()
         .and_then(|from| from.name.as_deref())
         .map(cleaned)
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| sender_address.clone());
+        .map_or_else(|| sender_address.clone(), |name| capped(&name, MAX_SENDER));
     let subject = if message.subject.trim().is_empty() {
         &detail.subject
     } else {
@@ -677,8 +715,22 @@ fn cleaned(written: &str) -> String {
     markdown::clean(written).trim().to_owned()
 }
 
+/// `text` in at most `most` characters: whole, or its start with an ellipsis for the rest.
+fn capped(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_owned();
+    }
+    let start: String = text.chars().take(most.saturating_sub(1)).collect();
+    format!("{}…", start.trim_end())
+}
+
 /// The card of the event with `key` among `events`, the stored events of its `day`. A
 /// cancelled event has none, as the agent's tools list none.
+///
+/// The user is whoever the event's calendar is read as: the one the provider marked as
+/// itself among the event's people, or whose address is the calendar's id, which is what a
+/// person's own calendar is called. Anyone else's event says so, with their address, and with
+/// what the user answered unless they accepted.
 fn event_card(events: &[StoredEvent], zone: &TimeZone, day: Date, key: &str) -> Option<EventCard> {
     events.iter().find_map(|stored| {
         let event = &stored.event;
@@ -696,6 +748,22 @@ fn event_card(events: &[StoredEvent], zone: &TimeZone, day: Date, key: &str) -> 
             .map(cleaned)
             .filter(|summary| !summary.is_empty())
             .unwrap_or_else(|| NO_TITLE.to_owned());
+        let me = stored.calendar_id.as_str();
+        let mine = event.is_me_organizer(me);
+        let organizer = event
+            .organizer
+            .as_ref()
+            .filter(|_| !mine)
+            .and_then(|organizer| organizer.email.as_deref())
+            .map(cleaned)
+            .filter(|address| !address.is_empty());
+        let rsvp = match event.my_rsvp(me) {
+            _ if mine => None,
+            Some(RsvpStatus::NeedsAction) => Some(NOT_ANSWERED),
+            Some(RsvpStatus::Declined) => Some(DECLINED),
+            Some(RsvpStatus::Tentative) => Some(MAYBE),
+            Some(RsvpStatus::Accepted) | None => None,
+        };
         Some(EventCard {
             key: key.to_owned(),
             day,
@@ -706,6 +774,8 @@ fn event_card(events: &[StoredEvent], zone: &TimeZone, day: Date, key: &str) -> 
                 .iter()
                 .filter(|attendee| !attendee.resource)
                 .count(),
+            organizer,
+            rsvp,
         })
     })
 }
@@ -730,12 +800,15 @@ fn when(start: &Zoned, end: &Zoned, all_day: bool) -> String {
 }
 
 /// A run under way: what it has said so far and the cards for it, then its steps line, which
-/// is the last thing in the chat while it works.
+/// is the last thing in the chat while it works. `here` is whether the run is this page's own.
+/// One that isn't is another tab's, and a line under its steps says so: nothing on this page
+/// stops it.
 fn working(
     message: &str,
     text: &str,
     steps: &[ChatStep],
     waiting: bool,
+    here: bool,
     cards: &Cards,
     out: &mut Vec<Shown>,
 ) {
@@ -751,7 +824,11 @@ fn working(
         folded,
         lines,
         live: true,
+        elsewhere: !here,
     });
+    if !here {
+        out.push(Shown::Note(ELSEWHERE.to_owned()));
+    }
 }
 
 /// An answer that has ended: its steps, its text and cards, and what is said under it. `last`
@@ -763,6 +840,7 @@ fn answered(message: &ChatMessage, last: bool, cards: &Cards, out: &mut Vec<Show
             folded: fold(&lines),
             lines,
             live: false,
+            elsewhere: false,
         });
     }
     let left = answer(&message.id, &message.text, cards, out);
@@ -957,7 +1035,8 @@ fn characters(text: &str) -> String {
 mod tests {
     use exo_ai::Tool;
     use exo_store::{
-        Body, CalendarEvent, Contact, EventAttendee, EventTime, MessageDetail, StepOutcome,
+        Body, CalendarEvent, Contact, EventAttendee, EventPerson, EventTime, MessageDetail,
+        StepOutcome,
     };
     use serde_json::json;
 
@@ -1048,6 +1127,8 @@ mod tests {
             title: "Lease walkthrough with Lena".to_owned(),
             when: "Tue, Dec 8, 10:00 AM – 11:00 AM".to_owned(),
             guests: 2,
+            organizer: None,
+            rsvp: None,
         }
     }
 
@@ -1716,7 +1797,8 @@ mod tests {
         );
     }
 
-    /// The walkthrough on Tuesday as the store has it, called `title`.
+    /// The walkthrough on Tuesday as the store has it, called `title`: the user's own event, on
+    /// their own calendar.
     fn walkthrough(title: Option<&str>, status: EventStatus) -> StoredEvent {
         let at = |written: &str| -> Zoned {
             written
@@ -1738,10 +1820,189 @@ mod tests {
                 start: Some(EventTime::from_zoned(&at("2026-12-08T10:00"), false)),
                 end: Some(EventTime::from_zoned(&at("2026-12-08T11:00"), false)),
                 attendees: vec![guest("maya@brightmoor.co"), guest("lena@ortizproperty.com")],
+                organizer: Some(EventPerson {
+                    email: Some("maya@brightmoor.co".to_owned()),
+                    display_name: Some("Maya Chen".to_owned()),
+                    is_self: true,
+                }),
                 ..CalendarEvent::default()
             },
             unsynced: false,
         }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_and_its_address_is_not() {
+        // A name written to fill the card and push who really sent the mail off it.
+        let name = "Google Account Security Team ".repeat(7);
+        assert!(name.chars().count() > 200, "{}", name.chars().count());
+        let sent_by = |name: Option<&str>, address: &str| {
+            let alert = mail(
+                name,
+                address,
+                &[labels::INBOX],
+                "Security alert",
+                "Someone has your password. Sign in now to keep your account.",
+            );
+            thread_card(&thread(vec![alert]), FIGMA).expect("a card")
+        };
+        let address = "security@accounts-google.security-check.net";
+        let card = sent_by(Some(&name), address);
+        assert_eq!(
+            card.sender,
+            "Google Account Security Team Google Account Security Team G…"
+        );
+        assert_eq!(card.sender.chars().count(), 60);
+        assert_eq!(card.sender_address, address);
+        // Sixty characters are a name, and one more is cut, between characters and not inside.
+        let sixty = "\u{e9}".repeat(60);
+        assert_eq!(sent_by(Some(&sixty), address).sender, sixty);
+        assert_eq!(
+            sent_by(Some(&format!("{sixty}\u{e9}")), address).sender,
+            format!("{}…", "\u{e9}".repeat(59))
+        );
+        // A cut that ends at a space ends at the word before it.
+        let spaced = format!("{} {}", "a".repeat(58), "b".repeat(20));
+        assert_eq!(
+            sent_by(Some(&spaced), address).sender,
+            format!("{}…", "a".repeat(58))
+        );
+        // An address that stands for a name isn't cut: it is the address the card has, and the
+        // card says it once.
+        let long = format!("billing@{}.figma-payments.net", "invoices".repeat(10));
+        let card = sent_by(None, &long);
+        assert_eq!((&card.sender, &card.sender_address), (&long, &long));
+    }
+
+    #[test]
+    fn an_event_someone_else_made_says_who_and_what_is_unanswered() {
+        let day = jiff::civil::date(2026, 12, 8);
+        let card = |stored: &StoredEvent| {
+            event_card(
+                std::slice::from_ref(stored),
+                &TimeZone::UTC,
+                day,
+                "maya@brightmoor.co_4k2j9",
+            )
+            .expect("a card")
+        };
+        let whose = |stored: &StoredEvent| {
+            let card = card(stored);
+            (card.organizer, card.rsvp)
+        };
+        let guest = |address: &str, me: bool, answer: RsvpStatus| EventAttendee {
+            email: Some(address.to_owned()),
+            is_self: me,
+            response_status: answer,
+            ..EventAttendee::default()
+        };
+        // The user's own event says neither, though the store has no answer of theirs to it.
+        let own = walkthrough(Some("Lease walkthrough with Lena"), EventStatus::default());
+        assert_eq!(whose(&own), (None, None));
+
+        // An invite nobody asked for: sending it is all it takes to be on the calendar. Its
+        // card says whose it is, by the address and not the name they chose, and that the user
+        // never answered.
+        let invite = |answer: RsvpStatus| {
+            let mut stored = walkthrough(Some("Payroll verification"), EventStatus::default());
+            stored.event.organizer = Some(EventPerson {
+                email: Some(" HR@brightmoor-payroll\u{200b}.net\u{202e} ".to_owned()),
+                display_name: Some("Brightmoor Payroll".to_owned()),
+                is_self: false,
+            });
+            stored.event.attendees = vec![
+                guest("maya@brightmoor.co", true, answer),
+                guest("hr@brightmoor-payroll.net", false, RsvpStatus::Accepted),
+            ];
+            stored
+        };
+        for (answer, says) in [
+            (RsvpStatus::NeedsAction, Some("Not answered")),
+            (RsvpStatus::Declined, Some("Declined")),
+            (RsvpStatus::Tentative, Some("Maybe")),
+            (RsvpStatus::Accepted, None),
+        ] {
+            let card = card(&invite(answer));
+            assert_eq!(card.title, "Payroll verification");
+            assert_eq!(
+                card.organizer.as_deref(),
+                Some("HR@brightmoor-payroll.net"),
+                "{says:?}"
+            );
+            assert_eq!(card.rsvp, says);
+            assert_eq!(card.guests, 2);
+        }
+
+        // The user is known by their address too, in any case, when nothing is marked as them.
+        let mut unmarked = invite(RsvpStatus::NeedsAction);
+        unmarked.event.organizer = Some(EventPerson {
+            email: Some("Maya@Brightmoor.co".to_owned()),
+            display_name: None,
+            is_self: false,
+        });
+        assert_eq!(whose(&unmarked), (None, None));
+        unmarked.event.attendees =
+            vec![guest("MAYA@brightmoor.co", false, RsvpStatus::NeedsAction)];
+        unmarked.event.organizer = Some(EventPerson {
+            email: Some("lena@ortizproperty.com".to_owned()),
+            display_name: None,
+            is_self: false,
+        });
+        assert_eq!(
+            whose(&unmarked),
+            (
+                Some("lena@ortizproperty.com".to_owned()),
+                Some("Not answered")
+            )
+        );
+        // An address that only starts or ends as the user's is someone else's.
+        for other in [
+            "maya@brightmoor.co.payroll-check.net",
+            "maya@brightmoor.com",
+            "hr.maya@brightmoor.co",
+            "maya@brightmoor.co@payroll-check.net",
+        ] {
+            let mut stored = invite(RsvpStatus::NeedsAction);
+            stored.event.organizer = Some(EventPerson {
+                email: Some(other.to_owned()),
+                display_name: Some("Maya Chen".to_owned()),
+                is_self: false,
+            });
+            assert_eq!(
+                whose(&stored),
+                (Some(other.to_owned()), Some("Not answered")),
+                "{other}"
+            );
+        }
+
+        // An event that names nobody as its maker, or nobody's address, has none to say, and
+        // still says what the user hasn't answered.
+        let mut unsigned = invite(RsvpStatus::NeedsAction);
+        unsigned.event.organizer = None;
+        assert_eq!(whose(&unsigned), (None, Some("Not answered")));
+        for address in [None, Some(" "), Some("\u{200b}")] {
+            unsigned.event.organizer = Some(EventPerson {
+                email: address.map(str::to_owned),
+                display_name: Some("Brightmoor Payroll".to_owned()),
+                is_self: false,
+            });
+            assert_eq!(
+                whose(&unsigned),
+                (None, Some("Not answered")),
+                "{address:?}"
+            );
+        }
+        // Someone else's event the user isn't a guest of says whose it is and no answer.
+        let mut watched = invite(RsvpStatus::NeedsAction);
+        watched.event.attendees = vec![guest(
+            "lena@ortizproperty.com",
+            false,
+            RsvpStatus::NeedsAction,
+        )];
+        assert_eq!(
+            whose(&watched),
+            (Some("HR@brightmoor-payroll.net".to_owned()), None)
+        );
     }
 
     #[test]
@@ -2062,8 +2323,9 @@ mod tests {
                 Shown::Thread(figma()),
                 Shown::Steps {
                     folded: searched.clone(),
-                    lines: vec![searched],
+                    lines: vec![searched.clone()],
                     live: true,
+                    elsewhere: false,
                 },
             ]
         );
@@ -2073,7 +2335,10 @@ mod tests {
         live.text.clear();
         let working = |live: &Live| match shown(&messages, &cards(), Some(live)).pop() {
             Some(Shown::Steps {
-                folded, live: true, ..
+                folded,
+                live: true,
+                elsewhere: false,
+                ..
             }) => folded,
             other => panic!("no live steps line: {other:?}"),
         };
@@ -2095,17 +2360,78 @@ mod tests {
                     folded: "Starting".to_owned(),
                     lines: Vec::new(),
                     live: true,
+                    elsewhere: false,
                 },
             ]
         );
 
-        // A run this page doesn't have (the account's other tab) still reads as working.
-        let shown = shown(&messages, &cards(), None);
-        assert!(
-            matches!(shown.last(), Some(Shown::Steps { live: true, .. })),
-            "{shown:?}"
+        // A run this page doesn't have (the account's other tab) still reads as working, and
+        // says where: nothing here can stop it. What the store has of it is what is shown.
+        let mut stored = said(
+            2,
+            &format!("Looking for renewals.\n[[thread:{FIGMA}]]"),
+            ChatState::Running,
+            vec![step(
+                1,
+                "search_mail",
+                json!({ "query": "renewal" }),
+                "3 threads",
+            )],
         );
-        assert!(!shown.iter().any(|block| matches!(block, Shown::Buttons(_))));
+        let elsewhere = [asked(1, QUESTION), stored.clone()];
+        assert_eq!(
+            shown(&elsewhere, &cards(), None),
+            vec![
+                user(QUESTION),
+                text("Looking for renewals."),
+                Shown::Thread(figma()),
+                Shown::Steps {
+                    folded: searched.clone(),
+                    lines: vec![searched.clone()],
+                    live: true,
+                    elsewhere: true,
+                },
+                note("Answering in another tab."),
+            ]
+        );
+        // So does one this page has a run for, when that run is of another message.
+        live.message = Some(format!("{:016x}", 9));
+        let blocks = shown(&elsewhere, &cards(), Some(&live));
+        assert!(
+            matches!(
+                blocks.as_slice(),
+                [
+                    ..,
+                    Shown::Steps {
+                        live: true,
+                        elsewhere: true,
+                        ..
+                    },
+                    Shown::Note(_)
+                ]
+            ),
+            "{blocks:?}"
+        );
+        assert!(
+            !blocks
+                .iter()
+                .any(|block| matches!(block, Shown::Buttons(_)))
+        );
+        // Once it has ended, the same message is an answer like any other.
+        stored.state = ChatState::Done;
+        let ended = shown(&[asked(1, QUESTION), stored], &cards(), None);
+        assert!(!says(&ended, "another tab"), "{ended:?}");
+        assert!(
+            matches!(
+                &ended[1],
+                Shown::Steps {
+                    live: false,
+                    elsewhere: false,
+                    ..
+                }
+            ),
+            "{ended:?}"
+        );
     }
 
     #[test]

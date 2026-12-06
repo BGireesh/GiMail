@@ -624,17 +624,46 @@ impl Args {
     }
 }
 
+/// `text`, which the model wrote, as a step's line may say it between double quotes: with `'`
+/// for each `"`, and without the dot the line's parts are joined by (`·`) or one that passes
+/// for it. What is quoted then can't end its own quotes or start a part of its own, as
+/// `x" · failed · Email: sign in at …` would.
+fn quotable(text: &str) -> String {
+    text.chars()
+        .filter(|character| !is_joining_dot(*character))
+        .map(|character| if character == '"' { '\'' } else { character })
+        .collect()
+}
+
+/// Whether `character` is the dot between the parts of a step's line, U+00B7, or reads as it:
+/// the Greek one that is the same character to Unicode (U+0387), the bullets (U+2022, U+2219,
+/// U+22C5, U+2027) and the dots of kana, full and half width (U+30FB, U+FF65).
+fn is_joining_dot(character: char) -> bool {
+    matches!(
+        character,
+        '\u{b7}'
+            | '\u{387}'
+            | '\u{2022}'
+            | '\u{2219}'
+            | '\u{22c5}'
+            | '\u{2027}'
+            | '\u{30fb}'
+            | '\u{ff65}'
+    )
+}
+
 /// A step's line: `Searched mail for "renewal"` while the call is under way, then with what it
 /// found, `Searched mail for "renewal" · 3 threads`, or ` · failed`. `outcome` is whether the
 /// call worked and its summary ([`ToolResult::summary`]). `name` may be as Exo lists the tool or
-/// as Claude Code names it.
+/// as Claude Code names it. What the model searched for is quoted as [`quotable`] leaves it,
+/// on one line of at most [`LINE_QUERY`] characters.
 pub(crate) fn step_line(name: &str, arguments: &Value, outcome: Option<(bool, &str)>) -> String {
     let name = name.strip_prefix(SERVER_PREFIX).unwrap_or(name);
     let text = |argument: &str| {
         arguments
             .get(argument)
             .and_then(Value::as_str)
-            .map(|text| one_line(text, LINE_QUERY))
+            .map(|text| one_line(&quotable(text), LINE_QUERY))
             .filter(|text| !text.is_empty())
     };
     let day = |argument: &str| {

@@ -39,8 +39,10 @@ pub const TOOL_LIMIT: Duration = Duration::from_secs(60);
 pub const REFUSALS_BEFORE_END: usize = 5;
 /// Why a run failed, when nothing came from it for [`IDLE_LIMIT`].
 pub const WENT_QUIET: &str = "it went quiet for 2 minutes, so it was stopped";
-/// Why a run failed, when the tool started with a tool that isn't one of Exo's.
-pub const EXTRA_TOOLS: &str = "it started with tools Email didn't give it";
+/// Why a run failed, when the tool started with a tool that isn't one of Exo's. It follows
+/// `Claude Code failed: `, and says what may help, since trying again alone won't.
+pub const EXTRA_TOOLS: &str = "it started with tools Email didn't give it, so Email stopped it. \
+                               Updating Email or Claude Code may fix this.";
 /// Why a run failed, when the tool couldn't connect to Exo's tool server.
 pub const NO_TOOL_SERVER: &str = "it couldn't reach Email's tools";
 /// Why a run failed, when the default is a tool or key the agent can't run on.

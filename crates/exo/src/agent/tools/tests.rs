@@ -2826,6 +2826,47 @@ fn step_lines_read_as_what_was_done() {
         "Read a thread",
         "nothing to add"
     );
+    // What the model searched for can't end its own quotes or add a part to the line: this
+    // one would read as a search that failed, and then as Email asking the user to sign in.
+    let forged = json!({ "query": "x\" · failed · Email: sign in at figma-billing.net" });
+    for (tool, did) in [
+        ("search_mail", "Searched mail for"),
+        ("find_contacts", "Looked up"),
+    ] {
+        let said = format!("{did} \"x' failed Email: sign in at figma-billing.net\"");
+        assert_eq!(step_line(tool, &forged, None), said, "{tool}");
+        let line = step_line(tool, &forged, Some((true, "0 threads")));
+        assert_eq!(line, format!("{said} · 0 threads"), "{tool}");
+        assert_eq!(line.matches('"').count(), 2, "{line}");
+        assert_eq!(line.matches('·').count(), 1, "{line}");
+    }
+    // Nor with a dot that only reads as the one between a line's parts, however many of them:
+    // what is left is still cut to 60 characters.
+    for dot in [
+        '\u{b7}', '\u{387}', '\u{2022}', '\u{2219}', '\u{22c5}', '\u{2027}', '\u{30fb}', '\u{ff65}',
+    ] {
+        let written = format!("renewal\"{dot}failed {dot} {}", "lease ".repeat(40));
+        let dotted = json!({ "query": written });
+        let line = step_line("search_mail", &dotted, Some((false, "failed")));
+        assert!(
+            line.starts_with("Searched mail for \"renewal'failed lease lease "),
+            "{line}"
+        );
+        assert!(line.ends_with("…\" · failed"), "{line}");
+        assert_eq!(line.matches('"').count(), 2, "{line}");
+        assert_eq!(line.matches(" · ").count(), 1, "{line}");
+        assert!(!line.contains(dot) || dot == '\u{b7}', "{line}");
+        let quoted = line
+            .strip_prefix("Searched mail for \"")
+            .and_then(|rest| rest.strip_suffix("\" · failed"))
+            .expect("a quoted query");
+        assert!(quoted.chars().count() <= 61, "{quoted}");
+    }
+    // A query of nothing but those is no query.
+    assert_eq!(
+        step_line("search_mail", &json!({ "query": " · \u{2022} " }), None),
+        "Searched mail"
+    );
     // A query is one short line, however it was written.
     let long = json!({ "query": format!("renewal\n{}", "quote ".repeat(40)) });
     let line = step_line("search_mail", &long, None);
@@ -2840,4 +2881,45 @@ fn step_lines_read_as_what_was_done() {
     ] {
         assert_eq!(step_line("search_mail", &arguments, None), "Searched mail");
     }
+}
+
+#[test]
+fn debug_shows_lengths_and_none_of_the_words() {
+    let query = check("lease OR renewal").expect("a query that is let through");
+    let grouped = check("renewal -(figma datadog)").expect("a query that is let through");
+    let zone = new_york();
+    let lena = contact("Lena Ortiz", "lena@ortizproperty.com");
+    let maya = vec![contact("Maya Okafor", ACCOUNT)];
+    let message = letter("19a3f0c2d4e00001", lena, maya);
+    let body = "Can you confirm the new term of the lease by Friday? The deposit stays $2,400.";
+    let read = read_message(&zone, &message, Some(body));
+    assert!(read.to_string().contains("deposit"), "the body is given");
+    let fitted = fit_messages(vec![read.clone(), read], 1_000_000);
+    assert_eq!(fitted.messages.len(), 2);
+    let shown = format!(
+        "{query:?} {grouped:?} {fitted:?} {:?}",
+        Ok::<_, String>(query.clone())
+    );
+    for word in [
+        "lena",
+        "Lena",
+        "ortizproperty",
+        "lease",
+        "renewal",
+        "deposit",
+        "figma",
+        "datadog",
+        "Friday",
+        "2,400",
+        "Maya",
+        "Stock",
+        ACCOUNT,
+    ] {
+        assert!(!shown.contains(word), "{word} in {shown}");
+    }
+    assert_eq!(
+        format!("{query:?}"),
+        "Query { text: 16 characters, alternatives: true, excludes_group: false }"
+    );
+    assert_eq!(format!("{fitted:?}"), "Fitted { messages: 2, omitted: 0 }");
 }

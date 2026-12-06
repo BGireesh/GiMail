@@ -15,7 +15,7 @@
 
 use std::{
     os::unix::fs::PermissionsExt as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
@@ -52,52 +52,17 @@ impl Fixture {
 
     /// [`Fixture::with_ai`], with a request given up on after `ask_limit`.
     pub fn with_ai_limit(&mut self, tool: Tool, ask_limit: Duration) -> StandIns {
-        let dir = self.folder("ai");
-        let (bin, home, state) = (dir.join("bin"), dir.join("home"), dir.join("state"));
-        for folder in [&bin, &home, &state] {
-            std::fs::create_dir_all(folder).expect("a folder");
-        }
-        for (stood_in, script) in [(Tool::Claude, CLAUDE), (Tool::Codex, CODEX)] {
-            let path = bin.join(stood_in.program());
-            std::fs::write(&path, script).expect("the stand-in is written");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("the stand-in may be run");
-        }
-        // What `claude` becomes for a run of the agent.
-        let agent = bin.join("claude-agent");
-        std::fs::write(&agent, format!("#!/bin/sh\n{CLAUDE_AGENT}"))
-            .expect("the stand-in is written");
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
-            .expect("the stand-in may be run");
-        let ctx = self.harness.ctx.clone();
-        let ai = exo_ai::Ai::load(exo_ai::Config {
-            state,
-            home: home.clone(),
-            user: "maya".to_owned(),
-            folders: vec![bin],
-            keys: Arc::new(exo_ai::MemoryKeys::default()),
-            endpoints: exo_ai::Endpoints::mock(self.mock_url().as_str()),
-            runtime: self.runtime.handle().clone(),
-            status_limit: exo_ai::tools::STATUS_LIMIT,
+        let stand_ins = stand_ins(
+            &self.folder("ai"),
+            &self.mock_url(),
+            self.runtime.handle().clone(),
+            self.harness.ctx.clone(),
+            tool,
             ask_limit,
-            changed: Arc::new(move || ctx.request_repaint()),
-        });
-        // Chosen before the switch, so turning on picks nothing itself.
-        ai.set_default(Choice::Tool(tool));
-        ai.set_on(true);
-        // Turning on asks each stand-in whether it is signed in.
-        let started = Instant::now();
-        while ai.is_looking() {
-            assert!(
-                started.elapsed() < PATIENCE,
-                "the stand-ins' sign-in checks never ended"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(ai.default(), Some(Choice::Tool(tool)));
-        self.harness.state_mut().set_ai(ai.clone());
+        );
+        self.harness.state_mut().set_ai(stand_ins.ai.clone());
         self.settle();
-        StandIns { ai, tool, home }
+        stand_ins
     }
 
     /// Gives the app `stand_ins`' AI again, as a relaunch needs: the app that comes back has
@@ -123,6 +88,60 @@ impl Fixture {
             .map(|counted| seen[counted].as_u64().expect("a count"))
             .sum()
     }
+}
+
+/// AI that is on, with stand-ins for both tools signed in and `tool` the default, for an app
+/// that is given it with [`exo::App::set_ai`]. The stand-ins live in `dir`, the providers are
+/// `mock`'s, and `ctx` is repainted when the AI's settings change.
+pub fn stand_ins(
+    dir: &Path,
+    mock: &url::Url,
+    runtime: tokio::runtime::Handle,
+    ctx: egui::Context,
+    tool: Tool,
+    ask_limit: Duration,
+) -> StandIns {
+    let (bin, home, state) = (dir.join("bin"), dir.join("home"), dir.join("state"));
+    for folder in [&bin, &home, &state] {
+        std::fs::create_dir_all(folder).expect("a folder");
+    }
+    for (stood_in, script) in [(Tool::Claude, CLAUDE), (Tool::Codex, CODEX)] {
+        let path = bin.join(stood_in.program());
+        std::fs::write(&path, script).expect("the stand-in is written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("the stand-in may be run");
+    }
+    // What `claude` becomes for a run of the agent.
+    let agent = bin.join("claude-agent");
+    std::fs::write(&agent, format!("#!/bin/sh\n{CLAUDE_AGENT}")).expect("the stand-in is written");
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
+        .expect("the stand-in may be run");
+    let ai = exo_ai::Ai::load(exo_ai::Config {
+        state,
+        home: home.clone(),
+        user: "maya".to_owned(),
+        folders: vec![bin],
+        keys: Arc::new(exo_ai::MemoryKeys::default()),
+        endpoints: exo_ai::Endpoints::mock(mock.as_str()),
+        runtime,
+        status_limit: exo_ai::tools::STATUS_LIMIT,
+        ask_limit,
+        changed: Arc::new(move || ctx.request_repaint()),
+    });
+    // Chosen before the switch, so turning on picks nothing itself.
+    ai.set_default(Choice::Tool(tool));
+    ai.set_on(true);
+    // Turning on asks each stand-in whether it is signed in.
+    let started = Instant::now();
+    while ai.is_looking() {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the stand-ins' sign-in checks never ended"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ai.default(), Some(Choice::Tool(tool)));
+    StandIns { ai, tool, home }
 }
 
 impl StandIns {

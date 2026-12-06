@@ -15,6 +15,14 @@
 //! leaves it going. Once that ending is written the page is told ([`Posted::Settled`]) and reads
 //! the chat again, so what it shows is what the store has.
 //!
+//! A chat has one answer under way at most, and the store keeps it so: it takes no message into
+//! a chat whose answer one of this launch's runs is still writing. A question the page sent
+//! without knowing of such a run, this account's other tab's, comes back to the box
+//! ([`Posted::Busy`]). So that the rule never keeps the user out of a chat nothing is working
+//! on, the page's last answer is ended in the store before a question is added after it
+//! ([`Ended`]): one the page stopped a moment ago, whose ending is still on its way, and one a
+//! run left behind.
+//!
 //! Nothing of a question, an answer, a step or a mail is ever logged from here, and neither is
 //! the text of a store's error, which may repeat what was being written.
 
@@ -149,6 +157,12 @@ pub(crate) struct Running {
     stopping: bool,
     /// Whether it answers the chat's last question again, which is in the chat already.
     again: bool,
+    /// Whether the user typed its question, which then goes back in the box if it never
+    /// reaches the store.
+    by_hand: bool,
+    /// The threads its question went with, each an id and its subject, which go back above the
+    /// box with it.
+    threads: Vec<(String, String)>,
     /// Its task.
     _task: Task,
 }
@@ -181,6 +195,9 @@ enum Posted {
     /// The run never began, or its answer went from under it: the chat is gone, or the store
     /// couldn't be written.
     Gone,
+    /// The run never began, and nothing was written: the chat has an answer under way that the
+    /// page didn't know of, which is this account's other tab's.
+    Busy,
     /// The run's task was ended before the run was, and its answer's ending as stopped has had
     /// its chance to be written. Nothing comes from the run after this.
     Settled {
@@ -208,12 +225,35 @@ enum Question {
     Again,
 }
 
+/// The chat's last answer as the page has it, when the page has it as ended: the store is given
+/// that ending before the next question is added, in case it still has the answer as running.
+struct Ended {
+    /// The answer's message.
+    message: String,
+    /// How the page has it as ended.
+    state: ChatState,
+    /// What it says.
+    text: String,
+    /// The note under it.
+    note: Option<String>,
+}
+
+/// Why a run's question and answer aren't in the store.
+enum NotBegun {
+    /// The chat is gone, it has no question to answer again, or the store couldn't be written.
+    Gone,
+    /// The chat has an answer under way, and nothing was written.
+    Busy,
+}
+
 /// What a run is started with.
 struct Asked {
     /// The chat the question is asked in. `None` makes a new one, titled from the question.
     chat: Option<ChatId>,
     /// What is asked.
     question: Question,
+    /// The chat's last answer, when the page has it as ended.
+    ended: Option<Ended>,
     /// The account's store.
     store: Store,
     /// The AI settings the run goes through.
@@ -240,6 +280,7 @@ fn start(asked: Asked, runtime: &Handle, post: impl Fn(Posted) + Send + Sync + '
     let Asked {
         chat,
         question,
+        ended,
         store,
         ai,
         tools,
@@ -250,6 +291,7 @@ fn start(asked: Asked, runtime: &Handle, post: impl Fn(Posted) + Send + Sync + '
         store.clone(),
         chat,
         question,
+        ended,
         clock.clone(),
         runtime.clone(),
         post.clone(),
@@ -347,7 +389,7 @@ struct Begun {
 /// Ended while it waits for `began`, it leaves what [`begin`] returns to be dropped, which ends
 /// the answer as stopped.
 async fn pump(
-    began: JoinHandle<Option<Begun>>,
+    began: JoinHandle<Result<Begun, NotBegun>>,
     store: Store,
     ai: exo_ai::Ai,
     tools: Toolbox,
@@ -355,9 +397,16 @@ async fn pump(
     clock: Clock,
     post: Post,
 ) {
-    let Ok(Some(begun)) = began.await else {
-        post(Posted::Gone);
-        return;
+    let begun = match began.await {
+        Ok(Ok(begun)) => begun,
+        Ok(Err(NotBegun::Busy)) => {
+            post(Posted::Busy);
+            return;
+        }
+        Ok(Err(NotBegun::Gone)) | Err(_) => {
+            post(Posted::Gone);
+            return;
+        }
     };
     let Begun {
         chat,
@@ -514,8 +563,14 @@ fn history(messages: &[ChatMessage], before: u32) -> Vec<Message> {
 
 /// Puts a running, empty answer in the store, after its question when that is new, in a new
 /// chat titled from the question when `chat` is `None`. For [`Question::Again`] the question is
-/// the chat's last, and nothing but the answer is added. Returns `None` when the chat is gone,
-/// has no question to answer again, or the store couldn't be written.
+/// the chat's last, and nothing but the answer is added. It fails when the chat is gone, has
+/// no question to answer again, or the store couldn't be written ([`NotBegun::Gone`]), and when
+/// the chat has an answer under way ([`NotBegun::Busy`]).
+///
+/// The answer the page has as the chat's last, and as ended, is ended in the store first
+/// (`ended`). The store keeps the first ending an answer is given, so this changes nothing for
+/// one that has ended there, and for one the store still has as running it is what lets the
+/// question in.
 ///
 /// What ends the answer as stopped ([`Ending`]) is made right after the answer's row is
 /// written, with nothing awaited between, and this runs on a task that is never ended early. So
@@ -524,11 +579,22 @@ async fn begin(
     store: Store,
     chat: Option<ChatId>,
     question: Question,
+    ended: Option<Ended>,
     clock: Clock,
     runtime: Handle,
     post: Post,
-) -> Option<Begun> {
+) -> Result<Begun, NotBegun> {
     let now = clock.now().timestamp();
+    if let Some(ended) = ended {
+        let Ended {
+            message,
+            state,
+            text,
+            note,
+        } = ended;
+        // Whether it was written or not, the add says what the store makes of the chat.
+        let _ = finish(&store, &message, state, &text, note.as_deref(), now).await;
+    }
     let (chat, user, asked_at, question, threads) = match question {
         Question::New { text, threads } => {
             let chat = match chat {
@@ -537,7 +603,7 @@ async fn begin(
                     Ok(chat) => chat.id,
                     Err(_) => {
                         log::warn!("agent: a chat couldn't be made in the store");
-                        return None;
+                        return Err(NotBegun::Gone);
                     }
                 },
             };
@@ -555,18 +621,19 @@ async fn begin(
             (chat, Some(user), asked_at, text, threads)
         }
         Question::Again => {
-            let chat = chat?;
+            let chat = chat.ok_or(NotBegun::Gone)?;
             let messages = match store.chat_messages(&chat).await {
-                Ok(messages) => messages?,
+                Ok(messages) => messages.ok_or(NotBegun::Gone)?,
                 Err(_) => {
                     log::warn!("agent: a chat couldn't be read from the store");
-                    return None;
+                    return Err(NotBegun::Gone);
                 }
             };
             let asked = messages
                 .iter()
                 .rev()
-                .find(|message| message.role == ChatRole::User)?;
+                .find(|message| message.role == ChatRole::User)
+                .ok_or(NotBegun::Gone)?;
             // The subjects aren't kept with a question, and a run is told the ids.
             let threads: Vec<(String, String)> = asked
                 .context
@@ -593,7 +660,7 @@ async fn begin(
         post,
         ended: false,
     };
-    Some(Begun {
+    Ok(Begun {
         chat,
         user,
         assistant,
@@ -604,37 +671,54 @@ async fn begin(
     })
 }
 
-/// Adds `new` to the end of `chat` at `now`. `None` when the chat is gone or the store couldn't
-/// be written.
+/// Adds `new` to the end of `chat` at `now`. It isn't added when the chat is gone or the store
+/// couldn't be written ([`NotBegun::Gone`]), or while the chat has an answer under way
+/// ([`NotBegun::Busy`]). The store says only that it added nothing, so the chat is read to tell
+/// the two apart: a chat that is there, with a running answer last, is busy.
 async fn add(
     store: &Store,
     chat: &ChatId,
     new: NewChatMessage,
     now: Timestamp,
-) -> Option<ChatMessage> {
+) -> Result<ChatMessage, NotBegun> {
     match store.add_chat_message(chat, new, now).await {
-        Ok(added) => added,
+        Ok(Some(added)) => Ok(added),
+        Ok(None) => {
+            let busy = matches!(
+                store.chat_messages(chat).await,
+                Ok(Some(messages)) if messages.last().is_some_and(|last| {
+                    last.role == ChatRole::Assistant && last.state == ChatState::Running
+                })
+            );
+            Err(if busy { NotBegun::Busy } else { NotBegun::Gone })
+        }
         Err(_) => {
             log::warn!("agent: a chat's message couldn't be written to the store");
-            None
+            Err(NotBegun::Gone)
         }
     }
 }
 
 impl Mail {
     /// Sends `typed` as a question in the chat that shows, with `threads` as what the user was
-    /// looking at (each an id and its subject). Returns whether it was sent. It isn't while the
-    /// agent can't run, while this chat has an answer under way or hasn't been read from the
-    /// store yet, or when nothing was typed.
+    /// looking at (each an id and its subject). `by_hand` is whether the user typed it: what
+    /// they typed goes back in the box if it never reaches the store. Returns whether it was
+    /// sent. It isn't while the agent can't run, while this chat has an answer under way or
+    /// hasn't been read from the store yet, or when nothing was typed.
     ///
     /// The run reads this tab's account and no other: its tools are built here over this
     /// account's store.
-    pub(crate) fn agent_ask(&mut self, typed: &str, threads: Vec<(String, String)>) -> bool {
+    pub(crate) fn agent_ask(
+        &mut self,
+        typed: &str,
+        threads: Vec<(String, String)>,
+        by_hand: bool,
+    ) -> bool {
         let Some(text) = chat::question(typed) else {
             return false;
         };
         let chip = chat::chip_label(&threads);
-        self.agent_start(text.clone(), chip, Question::New { text, threads })
+        self.agent_start(text.clone(), chip, Question::New { text, threads }, by_hand)
     }
 
     /// `Try again`: answers the last question of the chat that shows once more, when the chat's
@@ -651,13 +735,20 @@ impl Mail {
         let Some(question) = self.agent_last_question() else {
             return false;
         };
-        self.agent_start(question, None, Question::Again)
+        self.agent_start(question, None, Question::Again, false)
     }
 
     /// Starts a run in the chat that shows for `asked`, which the page shows as `question`
     /// sent with `chip` until the store has it. Returns whether it was started: not while the
-    /// agent can't run or nothing can be sent in this chat.
-    fn agent_start(&mut self, question: String, chip: Option<String>, asked: Question) -> bool {
+    /// agent can't run or nothing can be sent in this chat. `by_hand` is whether the user typed
+    /// the question.
+    fn agent_start(
+        &mut self,
+        question: String,
+        chip: Option<String>,
+        asked: Question,
+        by_hand: bool,
+    ) -> bool {
         if gate::gate(self.ai.as_ref()).is_some() || self.agent_cannot_send() {
             return false;
         }
@@ -683,11 +774,27 @@ impl Mail {
         }
         let chat = self.agent.chat.clone();
         let again = matches!(asked, Question::Again);
+        let threads = match &asked {
+            Question::New { threads, .. } => threads.clone(),
+            Question::Again => Vec::new(),
+        };
+        // The chat's last answer, as the page has it ended. The store may not have that yet.
+        let ended = self
+            .agent_messages()
+            .last()
+            .filter(|last| last.role == ChatRole::Assistant && last.state != ChatState::Running)
+            .map(|last| Ended {
+                message: last.id.clone(),
+                state: last.state,
+                text: last.text.clone(),
+                note: last.note.clone(),
+            });
         let ui = self.ui_sender();
         let task = start(
             Asked {
                 chat: chat.clone(),
                 question: asked,
+                ended,
                 store,
                 ai,
                 tools,
@@ -707,9 +814,13 @@ impl Mail {
                 live,
                 stopping: false,
                 again,
+                by_hand,
+                threads,
                 _task: task,
             },
         );
+        self.agent.unsent = None;
+        self.agent.stamp += 1;
         true
     }
 
@@ -795,6 +906,7 @@ impl Mail {
         let Some(run) = self.agent.runs.remove(&number) else {
             return;
         };
+        self.agent.stamp += 1;
         // Dropping the rest of it ends its task, which writes the answer as stopped and then
         // says so (`Posted::Settled`), and the chat is read again. Until then the answer shows
         // as stopped with what the page had of it. A run that had ended in the store by now
@@ -811,6 +923,7 @@ impl Mail {
             .runs
             .retain(|_, run| run.chat.as_ref() != Some(chat));
         self.agent.chats.retain(|kept| &kept.id != chat);
+        self.agent.stamp += 1;
         // A list the store was asked for before this still has the chat: it is dropped.
         self.agent.chats_version += 1;
         if self.agent.chat.as_ref() == Some(chat) {
@@ -831,6 +944,7 @@ impl Mail {
     /// ended, or that its ending is written, the chat that shows is read again: the page then
     /// shows what the store has, whatever it was made to show when the run was let go.
     fn agent_posted(&mut self, number: u64, posted: Posted) {
+        self.agent.stamp += 1;
         match posted {
             Posted::Began {
                 chat,
@@ -891,9 +1005,23 @@ impl Mail {
                 self.agent.chats_version += 1;
             }
             Posted::Gone => {
-                self.agent.runs.remove(&number);
+                // A question that never reached the store isn't lost: the user is told, and
+                // has it back to send again.
+                if let Some(run) = self.agent.runs.remove(&number)
+                    && run.live.message.is_none()
+                {
+                    self.agent_unsent(number, run, Some(super::UNSAVED));
+                }
                 if self.agent.new_run == Some(number) {
                     self.agent.new_run = None;
+                }
+                self.agent.messages_version += 1;
+                self.agent.chats_version += 1;
+            }
+            // The chat is read again, and then shows the answer that is under way.
+            Posted::Busy => {
+                if let Some(run) = self.agent.runs.remove(&number) {
+                    self.agent_unsent(number, run, None);
                 }
                 self.agent.messages_version += 1;
                 self.agent.chats_version += 1;
@@ -907,6 +1035,33 @@ impl Mail {
                 self.agent.chats_version += 1;
             }
         }
+    }
+
+    /// Gives back what `run`, the page's run `number`, was sent with, when nothing of it reached
+    /// the store and its chat still shows: its threads above the box when nothing is there,
+    /// and its question in the box when the user typed it and the box is empty. `says` is what
+    /// the line under the box says of it.
+    fn agent_unsent(&mut self, number: u64, run: Running, says: Option<&'static str>) {
+        let shows = match &run.chat {
+            Some(chat) => self.agent.chat.as_ref() == Some(chat),
+            None => self.agent.chat.is_none() && self.agent.new_run == Some(number),
+        };
+        if !shows {
+            return;
+        }
+        let Running {
+            live,
+            by_hand,
+            threads,
+            ..
+        } = run;
+        if self.agent.chip.is_empty() {
+            self.agent.chip = threads;
+        }
+        if by_hand && self.agent.typed.is_empty() {
+            self.agent.typed = live.question;
+        }
+        self.agent.unsent = says;
     }
 
     /// Makes the answer of a run that has ended say so in the chat that shows, when that is the
@@ -1561,7 +1716,8 @@ mod tests {
             [
                 QUESTION.to_owned(),
                 format!("text: {LOOKING}"),
-                "working: Thinking".to_owned()
+                "working: Thinking".to_owned(),
+                "note: Answering in another tab.".to_owned()
             ]
         );
         mail.agent_run(Action::Send, 0.0);
@@ -1633,6 +1789,249 @@ mod tests {
             ],
             "the answer left behind still reads as stopped"
         );
+        end(mail, &dir);
+    }
+
+    /// Adds a question and an answer that is being written to `chat`, behind the page's back,
+    /// as this account's other tab does. Returns the answer's message.
+    fn other_tab_asks(mail: &Mail, chat: &ChatId) -> String {
+        let (store, chat) = (mail.account.loader().store, chat.clone());
+        mail.account.runtime().block_on(async move {
+            let now = Timestamp::now();
+            let asked = NewChatMessage {
+                role: ChatRole::User,
+                text: "what did Figma charge in October?".to_owned(),
+                context: Vec::new(),
+                state: ChatState::Done,
+            };
+            store
+                .add_chat_message(&chat, asked, now)
+                .await
+                .expect("the question is written")
+                .expect("the chat is there");
+            let answer = NewChatMessage {
+                role: ChatRole::Assistant,
+                text: LOOKING.to_owned(),
+                context: Vec::new(),
+                state: ChatState::Running,
+            };
+            store
+                .add_chat_message(&chat, answer, now)
+                .await
+                .expect("the answer is written")
+                .expect("the chat is there")
+                .id
+        })
+    }
+
+    #[test]
+    fn a_question_sent_into_another_tab_s_answer_comes_back_to_the_box() {
+        let script = Script::new().answer(ANSWER);
+        let (mut mail, _home, dir) = page("busy", &script);
+        send(&mut mail, QUESTION);
+        wait(&mut mail, "the run to end", |mail| {
+            (!mail.agent_running()).then_some(())
+        });
+        let chat = mail.agent.chat.clone().expect("the chat");
+        assert_eq!(stored(&mail)[0].1.len(), 2);
+
+        // The other tab asks in the same chat, and this page hasn't read that yet: to it the
+        // chat's last answer has ended, and a question can be sent.
+        let theirs = other_tab_asks(&mail, &chat);
+        over_lena_s_thread(&mut mail);
+        send(&mut mail, FOLLOW_UP);
+        assert_eq!(mail.agent.typed, "", "it was sent, as far as the page knew");
+        assert_eq!(mail.agent_chip(), None);
+
+        // The store takes nothing into the middle of the other tab's answer. The question and
+        // what it went with are back where they were, to send once that answer has ended.
+        wait(&mut mail, "the run to be refused", |mail| {
+            mail.agent.runs.is_empty().then_some(())
+        });
+        assert_eq!(
+            mail.agent.typed, FOLLOW_UP,
+            "the question is back in the box"
+        );
+        assert_eq!(mail.agent_chip().as_deref(), Some("This thread"));
+        let kept = stored(&mail);
+        assert_eq!(kept[0].1.len(), 4, "nothing was added");
+        assert_eq!(
+            kept[0].1.last().map(|last| last.id.clone()),
+            Some(theirs.clone())
+        );
+        assert_eq!(
+            kept[0].1.last().map(|last| last.state),
+            Some(ChatState::Running)
+        );
+        // The chat is read again, and says whose answer is under way.
+        let transcript = wait(&mut mail, "the other tab's answer to show", |mail| {
+            Some(mail.agent_transcript())
+                .filter(|lines| lines.contains(&"note: Answering in another tab.".to_owned()))
+        });
+        assert!(
+            !transcript.contains(&FOLLOW_UP.to_owned()),
+            "{transcript:?}"
+        );
+        assert!(!mail.agent_running());
+        // Sent again while that answer is still being written, it stays typed.
+        mail.agent_run(Action::Send, 0.0);
+        assert_eq!(mail.agent.typed, FOLLOW_UP);
+        assert!(mail.agent.runs.is_empty());
+
+        // Once the other tab's answer has ended, the question goes.
+        let store = mail.account.loader().store;
+        mail.account
+            .runtime()
+            .block_on(async move {
+                store
+                    .finish_chat_message(&theirs, ChatState::Done, ANSWER, None, Timestamp::now())
+                    .await
+            })
+            .expect("the other tab's run ends");
+        wait(&mut mail, "the other tab's answer to end", |mail| {
+            (!mail
+                .agent_transcript()
+                .contains(&"note: Answering in another tab.".to_owned()))
+            .then_some(())
+        });
+        mail.agent_run(Action::Send, 0.0);
+        assert!(mail.agent_running());
+        assert_eq!(mail.agent.typed, "");
+        wait(&mut mail, "the run to end", |mail| {
+            (!mail.agent_running()).then_some(())
+        });
+        let kept = stored(&mail);
+        assert_eq!(kept[0].1.len(), 6, "the question and its answer");
+        assert_eq!(kept[0].1[4].text, FOLLOW_UP);
+        end(mail, &dir);
+    }
+
+    #[test]
+    fn a_question_sent_right_after_stop_is_not_kept_out_by_the_stopped_answer() {
+        let script = Script::new().say(LOOKING).hold().answer(ANSWER);
+        let (mut mail, home, dir) = page("stop-then-ask", &script);
+        send(&mut mail, QUESTION);
+        held(&mut mail, &home);
+        // `Stop`, and the next question in the same breath: the store still has the answer as
+        // running, since nothing the run's task does on its way out has been waited for.
+        mail.agent_run(Action::Stop, 0.0);
+        assert!(!mail.agent_running());
+        Script::new().answer(ANSWER).write(&home);
+        send(&mut mail, FOLLOW_UP);
+        assert!(mail.agent_running(), "the next question is sent");
+        wait(&mut mail, "the follow-up's run to end", |mail| {
+            (!mail.agent_running()).then_some(())
+        });
+        assert_eq!(mail.agent.typed, "", "it didn't come back");
+        let kept = stored(&mail);
+        let states: Vec<ChatState> = kept[0].1.iter().map(|message| message.state).collect();
+        assert_eq!(
+            states,
+            [
+                ChatState::Done,
+                ChatState::Stopped,
+                ChatState::Done,
+                ChatState::Done
+            ],
+            "the stopped answer, then the question and its answer"
+        );
+        assert_eq!(kept[0].1[3].text, ANSWER);
+        end(mail, &dir);
+    }
+
+    #[test]
+    fn a_question_the_store_never_took_comes_back_with_a_line_that_says_so() {
+        let script = Script::new().answer(ANSWER);
+        let (mut mail, _home, dir) = page("unsaved", &script);
+        send(&mut mail, QUESTION);
+        wait(&mut mail, "the run to end", |mail| {
+            (!mail.agent_running()).then_some(())
+        });
+        let chat = mail.agent.chat.clone().expect("the chat");
+        // The chat is deleted behind the page's back, as in this account's other tab.
+        let store = mail.account.loader().store;
+        mail.account
+            .runtime()
+            .block_on(async move { store.delete_chat(&chat).await })
+            .expect("the chat is deleted");
+        over_lena_s_thread(&mut mail);
+        send(&mut mail, FOLLOW_UP);
+        assert_eq!(mail.agent.typed, "");
+        assert_eq!(mail.agent.unsent, None);
+
+        wait(&mut mail, "the run to be gone", |mail| {
+            mail.agent.runs.is_empty().then_some(())
+        });
+        assert_eq!(
+            mail.agent.typed, FOLLOW_UP,
+            "the question is back in the box"
+        );
+        assert_eq!(mail.agent_chip().as_deref(), Some("This thread"));
+        assert_eq!(
+            mail.agent.unsent,
+            Some("That couldn't be saved. Try again.")
+        );
+        assert!(stored(&mail).is_empty(), "nothing was written");
+
+        // The chat is read again, and the store doesn't have it: a new chat shows.
+        wait(&mut mail, "the chat to be read as gone", |mail| {
+            mail.agent.chat.is_none().then_some(())
+        });
+        // Sent again, in the new chat the view now shows, it goes, and the line with it.
+        mail.agent_run(Action::Send, 0.0);
+        assert!(mail.agent_running());
+        assert_eq!(mail.agent.unsent, None);
+        wait(&mut mail, "the run to end", |mail| {
+            (!mail.agent_running()).then_some(())
+        });
+        assert_eq!(stored(&mail)[0].1.len(), 2);
+        end(mail, &dir);
+    }
+
+    #[test]
+    fn a_chat_that_cannot_be_read_says_so_after_three_tries_and_offers_retry() {
+        let script = Script::new().answer(ANSWER);
+        let (mut mail, _home, dir) = page("unread", &script);
+        let (chat, _answer) = other_tab_s_chat(&mail);
+        wait(&mut mail, "the view's first reads", |mail| {
+            (!mail.agent_busy()).then_some(())
+        });
+        mail.agent_run(Action::Show(chat.clone()), 0.0);
+        // The store fails each read of it, as it does when its file can't be read.
+        for tried in 1..=3u8 {
+            assert!(mail.agent_transcript().is_empty(), "still on its way");
+            assert!(mail.agent_busy(), "try {tried}");
+            let version = mail.agent.messages_version;
+            mail.agent.messages_asked = Some((chat.clone(), version));
+            mail.agent_messages_failed(&chat, version);
+            assert_eq!(mail.agent.failed_reads, tried);
+        }
+        assert_eq!(
+            mail.agent_transcript(),
+            ["note: Couldn't load this chat.", "buttons: Retry"]
+        );
+        assert!(!mail.agent_busy(), "nothing is waited for");
+        // It isn't asked for again, however many frames are drawn, and nothing is sent in it.
+        mail.agent.messages_retry = None;
+        for _ in 0..3 {
+            mail.agent_tick();
+        }
+        assert_eq!(mail.agent.messages_asked, None);
+        send(&mut mail, FOLLOW_UP);
+        assert!(mail.agent.runs.is_empty());
+        assert_eq!(mail.agent.typed, FOLLOW_UP);
+        // A failure of a read that is no longer the one wanted counts for nothing.
+        mail.agent_messages_failed(&chat, mail.agent.messages_version + 7);
+        assert_eq!(mail.agent.failed_reads, 3);
+
+        // `Retry` reads it again, and this time the store answers.
+        mail.agent_run(Action::Retry, 0.0);
+        assert!(mail.agent_transcript().is_empty());
+        let transcript = wait(&mut mail, "the chat to be read", |mail| {
+            Some(mail.agent_transcript()).filter(|lines| !lines.is_empty())
+        });
+        assert_eq!(transcript[0], QUESTION);
+        assert_eq!(mail.agent.failed_reads, 0);
         end(mail, &dir);
     }
 
@@ -2028,5 +2427,38 @@ mod tests {
             assert!(!shown.contains(word), "{shown}");
         }
         assert!(shown.contains("steps: 0"), "{shown}");
+    }
+
+    #[test]
+    fn an_action_s_debug_names_it_and_shows_nothing_it_carries() {
+        let chat = || ChatId("4f8a1c2b9d3e7a60".to_owned());
+        let actions = [
+            Action::Show(chat()),
+            Action::Rename(chat()),
+            Action::AskDelete(chat()),
+            Action::Delete(chat()),
+            Action::OpenThread(ThreadId::new(LENA)),
+            Action::OpenEvent {
+                key: "maya@brightmoor.co_4k2j9".to_owned(),
+                day: jiff::civil::date(2026, 12, 8),
+            },
+            Action::OpenAll(vec![
+                "renewal-1214@figma.com".to_owned(),
+                "CAF3k9-lease@mail.ortizproperty.com".to_owned(),
+            ]),
+            Action::Suggest(2),
+            Action::Answer(0),
+            Action::PromptSelect(-1),
+            Action::Send,
+        ];
+        assert_eq!(
+            format!("{actions:?}"),
+            "[Show, Rename, AskDelete, Delete, OpenThread, OpenEvent, OpenAll, Suggest, \
+             Answer, PromptSelect, Send]"
+        );
+        // As the app's own action carries it, too.
+        let shown = format!("{:?}", crate::commands::Action::Agent(Action::Show(chat())));
+        assert!(!shown.contains("4f8a"), "{shown}");
+        assert!(shown.contains("Show"), "{shown}");
     }
 }

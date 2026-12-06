@@ -704,3 +704,86 @@ async fn a_message_that_has_ended_is_left_as_it_ended() {
         "the step the stop cut off stays unfinished"
     );
 }
+
+#[tokio::test]
+async fn nothing_is_added_while_this_launch_is_still_writing_the_chats_answer() {
+    let mut harness = Harness::synced().await;
+    let chat = create(&harness.store, "Renewals to answer", 0).await;
+    add(
+        &harness.store,
+        &chat.id,
+        question("are there renewal emails I haven't responded to?"),
+        1,
+    )
+    .await;
+    let running = add(&harness.store, &chat.id, answer("Three renewals are"), 1).await;
+    let before = rows(&harness, "agent_messages");
+
+    // A second tab of the account, which shares the store, sends into the chat: its question
+    // first, as a run does, and then the answer to be.
+    let other_tab = harness.store.clone();
+    for new in [question("and anything from Lena Ortiz?"), answer("")] {
+        let refused = other_tab
+            .add_chat_message(&chat.id, new, at(2))
+            .await
+            .expect("the store answers");
+        assert_eq!(refused, None, "the first answer is still being written");
+    }
+    assert_eq!(
+        rows(&harness, "agent_messages"),
+        before,
+        "nothing is written"
+    );
+    // The chat is still there, which is how this differs from a chat that is gone.
+    let stored = messages(&harness.store, &chat.id).await;
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[1].state, ChatState::Running);
+    assert_eq!(
+        harness
+            .store
+            .chats()
+            .await
+            .expect("lists")
+            .first()
+            .map(|chat| chat.updated),
+        Some(at(1)),
+        "and a refusal doesn't move it"
+    );
+
+    // Another chat isn't held up by it.
+    let other = create(&harness.store, "Monday prep", 3).await;
+    add(&harness.store, &other.id, question("what's on Monday?"), 3).await;
+
+    // Once the answer has ended, the next question goes in after it.
+    harness
+        .store
+        .finish_chat_message(
+            &running.id,
+            ChatState::Stopped,
+            "Three renewals are",
+            None,
+            at(4),
+        )
+        .await
+        .expect("stops");
+    let asked = add(
+        &harness.store,
+        &chat.id,
+        question("and anything from Lena Ortiz?"),
+        5,
+    )
+    .await;
+    assert_eq!(asked.number, 3);
+    let again = add(&harness.store, &chat.id, answer(""), 5).await;
+    assert_eq!(again.number, 4);
+
+    // An answer an earlier launch left running is in nobody's way: it reads as stopped, and
+    // the chat takes a question.
+    harness.reopen().await;
+    let later = add(&harness.store, &chat.id, question("and from Figma?"), 6).await;
+    assert_eq!(later.number, 5);
+    assert_eq!(
+        messages(&harness.store, &chat.id).await[3].state,
+        ChatState::Stopped
+    );
+}

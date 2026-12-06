@@ -230,7 +230,7 @@ Newsletters, mail from no-reply senders and threads the user marked done are lef
 
 /// One piece of a query, cut as the store's lexer cuts it (`TOKEN`,
 /// crates/exo-store/src/query/parse.rs lines 19 to 23).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Piece<'a> {
     /// One of `- ( ) { } !`.
     Mark(char),
@@ -240,6 +240,19 @@ enum Piece<'a> {
     Field(&'a str),
     /// Anything else, up to white space, a comma, a semicolon, a quote or a bracket.
     Word(&'a str),
+}
+
+/// Shows which kind of piece it is and how long, and none of the query's words.
+impl std::fmt::Debug for Piece<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, said) = match self {
+            Self::Mark(_) => return f.write_str("Mark"),
+            Self::Phrase(said) => ("Phrase", said),
+            Self::Field(said) => ("Field", said),
+            Self::Word(said) => ("Word", said),
+        };
+        write!(f, "{kind}({} characters)", said.chars().count())
+    }
 }
 
 /// The pieces of `query`, each with where it starts. White space, commas and semicolons are
@@ -282,7 +295,7 @@ fn pieces(query: &str) -> Vec<(Piece<'_>, usize)> {
 }
 
 /// A query [`checked`] let through.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Query {
     /// The query to run: as it was written, but for its dates, which are given as the moment
     /// their day starts in the account's zone.
@@ -291,6 +304,21 @@ pub(super) struct Query {
     pub(super) alternatives: bool,
     /// Whether it excludes a whole group in brackets.
     pub(super) excludes_group: bool,
+}
+
+/// Shows how long the query is and what kind it is, and none of its words: the model wrote it
+/// after reading mail, and it names whom and what the user asked about.
+impl std::fmt::Debug for Query {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Query")
+            .field(
+                "text",
+                &format_args!("{} characters", self.text.chars().count()),
+            )
+            .field("alternatives", &self.alternatives)
+            .field("excludes_group", &self.excludes_group)
+            .finish()
+    }
 }
 
 /// What a query is checked against.
@@ -865,12 +893,22 @@ fn lists_cut(message: &Value) -> bool {
 }
 
 /// A thread's messages after [`fit_messages`].
-#[derive(Debug)]
 pub(super) struct Fitted {
     /// The messages that are given, oldest first.
     pub(super) messages: Vec<Value>,
     /// How many messages lost their body or went altogether.
     pub(super) omitted: usize,
+}
+
+/// Shows how many messages there are and how many were left out, and nothing of the mail: each
+/// message is its senders, its subject and its body.
+impl std::fmt::Debug for Fitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fitted")
+            .field("messages", &self.messages.len())
+            .field("omitted", &self.omitted)
+            .finish()
+    }
 }
 
 /// Fits `messages`, oldest first and each as [`read_message`] gave it, into `room` characters

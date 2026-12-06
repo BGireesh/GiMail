@@ -8,7 +8,12 @@
 //! The transcript is one column, scrolled by hand as the app's other panes are. It stays on
 //! its end while an answer grows, until the user scrolls away from it. Its text can be selected
 //! and copied. A link in an answer shows where it goes beside what it says, as
-//! `the lease (ortizproperty.com)`.
+//! `the lease (ortizproperty.com)`, unless what it says names that very place. The pointer on
+//! a link shows its address at the view's bottom left, as it does over a link in a mail, and a
+//! click on one is reported, not acted on: the page asks before it opens anything ([`prompt`]).
+//!
+//! A window too narrow for the chats list has a `Chats` button in the header instead, which
+//! shows the list over the transcript until a chat is picked or something else is pressed.
 //!
 //! An answer may be a megabyte. Its text is laid out once and kept ([`Texts`]), in pieces of at
 //! most a few thousand characters ([`split`]), and only the pieces in view are painted.
@@ -23,8 +28,8 @@ use std::{
 };
 
 use egui::{
-    Color32, CursorIcon, Galley, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder,
-    Vec2, pos2, text::LayoutJob, vec2,
+    Color32, CursorIcon, Event, Galley, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
 };
 use exo_store::{Chat, ChatId};
 use exo_ui::{Family, Font, TextStyle};
@@ -32,10 +37,10 @@ use jiff::Zoned;
 
 use super::{
     Action, cards,
-    chat::{SUGGESTIONS, Shown},
+    chat::{MAX_QUESTION, SUGGESTIONS, Shown},
     chats_list,
     input::{self, Input},
-    markdown::{Block, Inline},
+    markdown::{self, Block, Inline},
     steps::Steps,
 };
 
@@ -105,6 +110,12 @@ const WELCOME: TextStyle = TextStyle::new(Font::new(Family::Sans, 600), 20.0, 28
 
 /// The header's title for a chat nothing has been sent in.
 const NEW_CHAT: &str = "New chat";
+/// A narrow window's button for the list of chats.
+const CHATS: &str = "Chats";
+/// What typed with the transcript holding the keyboard stays the view's own key, and isn't
+/// typed into the box: `1` closes the view, `2` goes on to the week, and `/` only moves the
+/// keyboard to the box.
+const OWN_KEYS: [&str; 3] = ["1", "2", "/"];
 /// The empty chat's heading.
 const ASK: &str = "Ask about your mail and calendar";
 
@@ -139,10 +150,18 @@ pub(super) struct Frame<'a> {
     pub chat: Option<&'a ChatId>,
     /// Whether the chat that shows has a run of this page's under way.
     pub running: bool,
+    /// Whether nothing can be sent in the chat that shows: it is still being read, or another
+    /// tab's run is answering in it.
+    pub cannot_send: bool,
+    /// What the line under the input box says: that the chat is being read, or that the last
+    /// question couldn't be saved.
+    pub says: Option<&'a str>,
     /// Whether the input box has the keyboard.
     pub typing: bool,
     /// Whether the transcript has the keyboard: the view has it, and its box doesn't.
     pub reading: bool,
+    /// Whether a chat's title is being edited in the list, where ⌘C is the title's.
+    pub renaming: bool,
     /// Whether the view has the keyboard at all, and nothing over it does.
     pub keys: bool,
     /// What the next question goes with.
@@ -168,6 +187,15 @@ pub(super) struct State {
     pub(super) links: Vec<(String, Rect)>,
     /// Whether the chats list was drawn last frame.
     pub(super) listed: bool,
+    /// Whether the window was too narrow last frame for the chats list to stand beside the
+    /// transcript.
+    pub(super) narrow: bool,
+    /// Whether a narrow window shows the chats list over the transcript.
+    over: bool,
+    /// The address of the link the pointer was on last frame.
+    pub(super) hovered: Option<String>,
+    /// That address at the view's bottom left, as the page shows a mail's link.
+    preview: crate::link_preview::LinkPreview,
     /// The chats list.
     pub(super) list: chats_list::State,
     /// The input box.
@@ -187,6 +215,43 @@ pub(super) struct State {
     selection: exo_ui::TextSelection,
     /// The transcript's text, laid out.
     texts: Texts,
+}
+
+impl State {
+    /// Puts the transcript back on its end, to stay there as it grows: something was sent.
+    pub(super) fn follow(&mut self) {
+        self.away = false;
+    }
+
+    /// Shows the chats list over a narrow window's transcript, or puts it away.
+    pub(super) fn toggle_list(&mut self) {
+        self.over = !self.over;
+    }
+
+    /// Puts a narrow window's chats list away.
+    pub(super) fn put_list_away(&mut self) {
+        self.over = false;
+    }
+
+    /// Takes in that the view drew only its gate: nothing of it takes a click, no title is
+    /// being edited, and no link is under the pointer.
+    pub(super) fn under_gate(&mut self) {
+        self.buttons.clear();
+        self.cards.clear();
+        self.links.clear();
+        self.listed = false;
+        self.over = false;
+        self.list.hidden();
+        self.hovered = None;
+    }
+
+    /// The transcript's text as it is laid out, a piece to a string, in no order (for tests).
+    pub(super) fn laid_out(&self) -> Vec<String> {
+        let laid = self.texts.laid.values();
+        laid.flat_map(|laid| &laid.pieces)
+            .map(|piece| piece.galley.text().to_owned())
+            .collect()
+    }
 }
 
 /// A piece of laid-out text.
@@ -440,8 +505,10 @@ fn runs(ctx: &egui::Context, inlines: &[Inline], bold: bool, italic: bool, out: 
             }),
             Inline::Link { text, url, host } => {
                 out.push(plain(text, palette.link_text_primary, Some(url.clone())));
-                // Where it goes, unless that is what it says.
-                if !text.to_ascii_lowercase().contains(host.as_str()) {
+                // Where it goes, unless a word of what it says is that very place. A text that
+                // only has the place somewhere in it (`notfigma.com`, `figma.com.pay.net`)
+                // doesn't say it.
+                if !markdown::names_host(text, host) {
                     out.push(plain(
                         &format!(" ({host})"),
                         palette.text_base_subdued,
@@ -646,33 +713,50 @@ pub(super) fn show(
     state.cards.clear();
     state.links.clear();
 
-    // The chats list, down the left of a window wide enough for it.
-    state.listed = rect.right() >= NARROW;
+    // The chats list, down the left of a window wide enough for it. A narrower one has a
+    // button for it in the header, and shows it over the transcript, under the header.
+    let wide = rect.right() >= NARROW;
+    state.narrow = !wide;
+    if wide {
+        state.over = false;
+    }
+    state.listed = wide || state.over;
+    if !state.listed {
+        state.list.hidden();
+    }
     let mut pane = rect;
-    if state.listed {
+    if wide {
         let list = Rect::from_min_max(
             rect.min,
             pos2(rect.left() + chats_list::WIDTH, rect.bottom()),
         );
         pane.min.x = list.right();
-        for done in chats_list::show(
-            ui,
-            &mut state.list,
-            list,
-            frame.chats,
-            frame.chat,
-            &mut state.buttons,
-        ) {
-            did.push(match done {
-                chats_list::Did::Show(chat) => Did::Run(Action::Show(chat)),
-                chats_list::Did::Rename(chat) => Did::Run(Action::Rename(chat)),
-                chats_list::Did::Delete(chat) => Did::Run(Action::Delete(chat)),
-                chats_list::Did::Renamed(chat, title) => Did::Renamed(chat, title),
-            });
-        }
+        chats(ui, state, list, frame, &mut did);
     }
 
-    // The header: the chat's title, and `New chat`.
+    // A press on the view that isn't in the input area takes the keyboard from the box. It is
+    // reported first, so that what the press is on can give the keyboard back.
+    let pressed = ui.input(|input| input.pointer.primary_pressed());
+
+    // The header: `Chats` in a narrow window, the chat's title, and `New chat`.
+    let header_top = pane.top() + (HEADER - BUTTON_HEIGHT) / 2.0;
+    let mut title_left = pane.left() + MARGIN;
+    let mut chats_button = None;
+    if !wide {
+        let (drawn, clicked) = button(
+            ui,
+            exo_ui::id(&ctx, "agent-chats"),
+            pos2(title_left, header_top),
+            CHATS,
+            false,
+        );
+        state.buttons.push(("chats".to_owned(), drawn));
+        if clicked {
+            did.push(Did::Run(Action::Chats));
+        }
+        title_left = drawn.right() + GAP;
+        chats_button = Some(drawn);
+    }
     let title = frame
         .chat
         .and_then(|shown| frame.chats.iter().find(|chat| &chat.id == shown))
@@ -681,10 +765,7 @@ pub(super) fn show(
     let (new_chat, clicked) = button(
         ui,
         exo_ui::id(&ctx, "agent-new-chat"),
-        pos2(
-            pane.right() - MARGIN - new_width,
-            pane.top() + (HEADER - BUTTON_HEIGHT) / 2.0,
-        ),
+        pos2(pane.right() - MARGIN - new_width, header_top),
         NEW_CHAT,
         true,
     );
@@ -694,13 +775,10 @@ pub(super) fn show(
     }
     TITLE.paint_line(
         ui.painter(),
-        pos2(
-            pane.left() + MARGIN,
-            pane.top() + (HEADER - TITLE.line_height) / 2.0,
-        ),
+        pos2(title_left, pane.top() + (HEADER - TITLE.line_height) / 2.0),
         title,
         palette.ink(0.8, 0.85),
-        Some((new_chat.left() - pane.left() - 2.0 * MARGIN).max(0.0)),
+        Some((new_chat.left() - title_left - MARGIN).max(0.0)),
     );
     ui.painter().hline(
         pane.left()..=pane.right(),
@@ -711,9 +789,22 @@ pub(super) fn show(
     // The input area, at the pane's foot, as wide as the column.
     let width = (pane.width() - 2.0 * MARGIN).clamp(1.0, COLUMN);
     let left = (pane.center().x - width / 2.0).round();
+    // A key that types, pressed with the transcript holding the keyboard, is typed in the box,
+    // which takes the keyboard for the rest.
+    if frame.reading {
+        let taken = typed_over(ui);
+        if !taken.is_empty() {
+            let room = MAX_QUESTION.saturating_sub(typed.chars().count());
+            typed.extend(taken.chars().take(room));
+            input::caret_to_end(&ctx, typed);
+            did.push(Did::Run(Action::FocusInput));
+        }
+    }
     let input = Input {
         typing: frame.typing,
         running: frame.running,
+        cannot_send: frame.cannot_send,
+        says: frame.says,
         chip: frame.chip,
         notice: frame.notice,
         last_question: frame.last_question,
@@ -728,12 +819,10 @@ pub(super) fn show(
         pos2(pane.right(), input_area.top()),
     );
 
-    // A press on the view that isn't in the input area takes the keyboard from the box.
-    let pressed = ui.input(|input| input.pointer.primary_pressed());
     let foot = Rect::from_min_max(pos2(pane.left(), input_area.top()), pane.max);
     if pressed && frame.typing && ui.rect_contains_pointer(rect) && !ui.rect_contains_pointer(foot)
     {
-        did.push(Did::Run(Action::LeaveInput));
+        did.insert(0, Did::Run(Action::LeaveInput));
     }
 
     transcript(ui, state, viewport, left, width, frame, &mut did);
@@ -754,7 +843,121 @@ pub(super) fn show(
     if done.send {
         did.push(Did::Run(Action::Send));
     }
+
+    // The address of the link under the pointer, at the view's bottom left.
+    state
+        .preview
+        .show(ui.painter(), rect, state.hovered.as_deref(), frame.time);
+
+    // A narrow window's chats list, over the transcript and the box. A press anywhere else
+    // puts it away, but for its own button, which does that itself.
+    if state.over && !wide {
+        let list = Rect::from_min_max(
+            pos2(rect.left(), rect.top() + HEADER),
+            pos2(rect.left() + chats_list::WIDTH, rect.bottom()),
+        );
+        let on_button = chats_button.is_some_and(|drawn| ui.rect_contains_pointer(drawn));
+        if pressed && !on_button && !ui.rect_contains_pointer(list) {
+            state.over = false;
+        }
+        // The list takes the pointer from what it covers.
+        let _ = ui.interact(list, exo_ui::id(&ctx, "agent-chats-over"), Sense::click());
+        chats(ui, state, list, frame, &mut did);
+    }
     did
+}
+
+/// Draws the chats list over `list` and adds what the user did in it to `did`.
+fn chats(ui: &mut Ui, state: &mut State, list: Rect, frame: &Frame<'_>, did: &mut Vec<Did>) {
+    for done in chats_list::show(
+        ui,
+        &mut state.list,
+        list,
+        frame.chats,
+        frame.chat,
+        &mut state.buttons,
+    ) {
+        did.push(match done {
+            chats_list::Did::Show(chat) => Did::Run(Action::Show(chat)),
+            chats_list::Did::Rename(chat) => Did::Run(Action::Rename(chat)),
+            // Asked about first.
+            chats_list::Did::Delete(chat) => Did::Run(Action::AskDelete(chat)),
+            chats_list::Did::Renamed(chat, title) => Did::Renamed(chat, title),
+        });
+    }
+}
+
+/// What was typed this frame that goes in the input box though the transcript has the
+/// keyboard: every character that prints, typed with no modifier but Shift. The view's own keys
+/// ([`OWN_KEYS`]) stay its own, and Enter types nothing.
+fn typed_over(ui: &Ui) -> String {
+    ui.input(|input| {
+        let held = input.modifiers;
+        if held.command || held.ctrl || held.alt || held.mac_cmd {
+            return String::new();
+        }
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Text(text)
+                    if !OWN_KEYS.contains(&text.as_str())
+                        && !text.chars().any(char::is_control) =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Asks something in the app's alert, in the middle of `area`, over everything: `title`, then
+/// `paragraphs`, then `buttons` from the right with the one at `selected` marked. A paragraph
+/// is laid out whole, however long its words are: a link's address is one word, and is read to
+/// its end before it is opened. Returns the button that was clicked, with a click outside the
+/// alert as a click on the last, which is `Cancel`.
+pub(super) fn prompt(
+    ctx: &egui::Context,
+    area: Rect,
+    title: &str,
+    buttons: &[&str],
+    selected: usize,
+    paragraphs: &[&str],
+) -> Option<usize> {
+    let style = exo_ui::ALERT_TEXT;
+    let laid: Vec<Arc<Galley>> = paragraphs
+        .iter()
+        .map(|paragraph| {
+            let mut job = LayoutJob::default();
+            job.append(paragraph, 0.0, style.format(exo_ui::ALERT_TEXT_INK));
+            job.wrap.max_width = exo_ui::ALERT_TEXT_WIDTH;
+            exo_ui::layout(ctx, job)
+        })
+        .collect();
+    let tall = |galley: &Arc<Galley>| galley.rows.len().max(1) as f32 * style.line_height;
+    let height = laid.iter().map(tall).sum::<f32>()
+        + laid.len().saturating_sub(1) as f32 * exo_ui::ALERT_PARAGRAPH_GAP;
+    let alert = exo_ui::Alert {
+        title,
+        text: "",
+        actions: buttons,
+        selected,
+    };
+    let (clicked, outside) =
+        alert.show_body_modal(ctx, "agent-prompt", area, height, |ui, text| {
+            let mut top = text.top();
+            for galley in &laid {
+                exo_ui::paint_text(
+                    ui.painter(),
+                    pos2(text.left(), top),
+                    Arc::clone(galley),
+                    &style,
+                );
+                top += tall(galley) + exo_ui::ALERT_PARAGRAPH_GAP;
+            }
+        });
+    clicked.or_else(|| outside.then(|| buttons.len().saturating_sub(1)))
 }
 
 /// Draws the transcript in `viewport`, its column `width` wide from `left`.
@@ -810,10 +1013,12 @@ fn transcript(
                 folded,
                 lines,
                 live,
+                elsewhere,
             } => Steps {
                 folded: folded.as_str(),
                 lines: lines.as_slice(),
                 live: *live,
+                stop: *live && !*elsewhere,
                 unfolded: state.unfolded.contains(&steps),
             }
             .height(),
@@ -905,7 +1110,11 @@ fn transcript(
     state.selection.begin();
     // The links in view: each an address and a box, to take clicks over the selectable text.
     let mut links: Vec<(String, Rect)> = Vec::new();
-    for (index, at) in placed.iter().enumerate() {
+    // How many cards of each thread or event, and how many `Open all` lines for each first
+    // message, have been drawn so far. A card takes clicks by what it is of and which of those
+    // it is, so it is the same card to the pointer when a block appears above it.
+    let mut drawn: HashMap<&str, usize> = HashMap::new();
+    for at in &placed {
         let top = origin + at.top;
         let visible = in_view(at.top, at.height);
         match at.block {
@@ -959,33 +1168,41 @@ fn transcript(
                 folded,
                 lines,
                 live,
+                elsewhere,
             } => {
                 if !visible {
                     continue;
                 }
-                let drawn = Steps {
+                // Another tab's run isn't this page's to stop.
+                let line = Steps {
                     folded: folded.as_str(),
                     lines: lines.as_slice(),
                     live: *live,
+                    stop: *live && !*elsewhere,
                     unfolded: state.unfolded.contains(&at.steps),
                 }
                 .show(
                     ui,
-                    exo_ui::id(&ctx, ("agent-steps", index)),
+                    exo_ui::id(&ctx, ("agent-steps", at.steps)),
                     pos2(left, top),
                     width,
                     frame.time,
                 );
-                if let Some(fold) = drawn.fold {
+                if let Some(fold) = line.fold {
                     state.buttons.push((format!("steps-{}", at.steps), fold));
                 }
-                if let Some(stop) = drawn.stop {
+                if let Some(stop) = line.stop {
                     state.buttons.push(("steps-stop".to_owned(), stop));
                 }
-                if drawn.toggled && !state.unfolded.remove(&at.steps) {
-                    state.unfolded.insert(at.steps);
+                if line.toggled {
+                    if !state.unfolded.remove(&at.steps) {
+                        state.unfolded.insert(at.steps);
+                    }
+                    // The click took the keyboard from the box, as one anywhere outside it
+                    // does, and nothing here wants it.
+                    did.push(Did::Run(Action::FocusInput));
                 }
-                if drawn.stopped {
+                if line.stopped {
                     did.push(Did::Run(Action::Stop));
                 }
             }
@@ -1006,7 +1223,8 @@ fn transcript(
                     continue;
                 }
                 let rect = Rect::from_min_size(pos2(left, top), vec2(width, at.height));
-                let id = exo_ui::id(&ctx, ("agent-card", index));
+                let which = nth(&mut drawn, card.id.as_str());
+                let id = exo_ui::id(&ctx, ("agent-card", card.id.as_str(), which));
                 state.cards.push((card.id.clone(), rect));
                 if cards::thread(ui, id, rect, card, frame.now) {
                     did.push(Did::Run(Action::OpenThread(exo_store::ThreadId::new(
@@ -1019,7 +1237,8 @@ fn transcript(
                     continue;
                 }
                 let rect = Rect::from_min_size(pos2(left, top), vec2(width, at.height));
-                let id = exo_ui::id(&ctx, ("agent-card", index));
+                let which = nth(&mut drawn, card.key.as_str());
+                let id = exo_ui::id(&ctx, ("agent-event", card.key.as_str(), which));
                 state.cards.push((card.key.clone(), rect));
                 if cards::event(ui, id, rect, card) {
                     did.push(Did::Run(Action::OpenEvent {
@@ -1043,10 +1262,12 @@ fn transcript(
                 );
                 let hit = Rect::from_min_size(pos2(left, top), vec2(said, at.height));
                 state.buttons.push(("open-all".to_owned(), hit));
+                let first = ids.first().map_or("", String::as_str);
+                let which = nth(&mut drawn, first);
                 let clicked = ui
                     .interact(
                         hit,
-                        exo_ui::id(&ctx, ("agent-open-all", index)),
+                        exo_ui::id(&ctx, ("agent-open-all", first, which)),
                         Sense::click(),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -1081,7 +1302,9 @@ fn transcript(
                 let mut x = left;
                 for (says, action) in buttons {
                     let name = named(says);
-                    let id = exo_ui::id(&ctx, ("agent-button", index, name.as_str()));
+                    // Buttons are under the chat's last answer and nowhere else, so a name is
+                    // one button.
+                    let id = exo_ui::id(&ctx, ("agent-button", name.as_str()));
                     let (rect, clicked) = button(ui, id, pos2(x, top), says, false);
                     x = rect.right() + PROMPT_GAP;
                     state.buttons.push((name, rect));
@@ -1148,7 +1371,8 @@ fn transcript(
     let _ = state
         .selection
         .interact(ui, exo_ui::id(&ctx, "agent-transcript-text"));
-    // ⌘C copies what is selected, unless a field has the keyboard and the copy is its own.
+    // ⌘C copies what is selected, unless a field has the keyboard and the copy is its own:
+    // the input box, or a chat's title being edited.
     let copies = ui.input(|input| {
         input
             .events
@@ -1157,20 +1381,24 @@ fn transcript(
     });
     if copies
         && !frame.typing
+        && !frame.renaming
         && let Some(text) = state.selection.text()
     {
         ctx.copy_text(text);
     }
+    state.hovered = None;
     for (index, (url, rect)) in links.into_iter().enumerate() {
-        let clicked = ui
+        let response = ui
             .interact(
                 rect,
                 exo_ui::id(&ctx, ("agent-link", index)),
                 Sense::click(),
             )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked();
-        if clicked {
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if response.hovered() {
+            state.hovered = Some(url.clone());
+        }
+        if response.clicked() {
             did.push(Did::Link(url.clone()));
         }
         // An address on two lines is one link: its first box is where it is said to be.
@@ -1186,6 +1414,14 @@ fn transcript(
         content,
     );
     state.texts.end();
+}
+
+/// Which of the things called `of` this one is, from 0, among those `drawn` so far, which it is
+/// added to.
+fn nth<'a>(drawn: &mut HashMap<&'a str, usize>, of: &'a str) -> usize {
+    let count = drawn.entry(of).or_insert(0);
+    *count += 1;
+    *count - 1
 }
 
 /// Paints `laid` with its top left at `at` in a column `width` wide: every piece is given to

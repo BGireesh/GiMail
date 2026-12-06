@@ -1,7 +1,8 @@
 //! The chats list: the account's chats down the view's left, newest first.
 //!
 //! A click on a row shows its chat. The row under the pointer, and the row of the chat that
-//! shows, has a `…` whose menu is `Rename` and `Delete`. `Rename` edits the title in the row:
+//! shows, has a `…` whose menu is `Rename` and `Delete`. The menu opens under the `…`, or over
+//! it where it would pass the list's foot ([`menu_top`]). `Rename` edits the title in the row:
 //! Enter keeps it, and Escape leaves it as it was. Only the rows in view are drawn, however
 //! many chats there are.
 
@@ -34,6 +35,8 @@ const MENU_WIDTH: f32 = 120.0;
 /// A menu row's height, and the room above the first (`exo_ui::Menu`'s).
 const MENU_ROW: f32 = 32.0;
 const MENU_PADDING: f32 = 11.0;
+/// Between the `…` and its menu.
+const MENU_GAP: f32 = 4.0;
 /// The most characters a title has.
 const MAX_TITLE: usize = 80;
 /// The list's header.
@@ -83,6 +86,14 @@ impl State {
             fresh: true,
         });
     }
+
+    /// Takes in that the list isn't drawn: its menu closes, and a title being edited is left
+    /// as it was, since a field that isn't drawn would keep the keyboard with nothing to show
+    /// for it.
+    pub(super) fn hidden(&mut self) {
+        self.menu = None;
+        self.renaming = None;
+    }
 }
 
 /// What the user did in the list this frame.
@@ -104,6 +115,16 @@ pub(super) fn titled(typed: &str) -> Option<String> {
     let title: String = line.join(" ").chars().take(MAX_TITLE).collect();
     let title = title.trim_end();
     (!title.is_empty()).then(|| title.to_owned())
+}
+
+/// Where the top of a menu `height` tall goes for a `…` between `above` and `below`, in a list
+/// that ends at `foot`: under the `…`, or over it when the menu would pass the foot there.
+pub(super) fn menu_top(above: f32, below: f32, height: f32, foot: f32) -> f32 {
+    if below + MENU_GAP + height > foot {
+        above - MENU_GAP - height
+    } else {
+        below + MENU_GAP
+    }
 }
 
 /// Draws the list over `rect`: `chats`, newest first, with the row of the chat that `shown`
@@ -316,11 +337,13 @@ pub(super) fn show(
                 items: &MENU,
                 highlighted,
             };
-            let width = list.size(&ctx).x.max(MENU_WIDTH);
+            let size = list.size(&ctx);
+            let width = size.x.max(MENU_WIDTH);
+            let top = menu_top(more.top(), more.bottom(), size.y, rect.bottom());
             let menu = list.show_at_least(
                 ui,
                 exo_ui::id(&ctx, "agent-chat-menu"),
-                pos2(more.right() - width, more.bottom() + 4.0),
+                pos2(more.right() - width, top),
                 MENU_WIDTH,
             );
             for (index, name) in MENU_NAMES.into_iter().enumerate() {
@@ -369,6 +392,32 @@ mod tests {
         let kept = titled(&long).expect("a title");
         assert_eq!(kept.chars().count(), 80);
         assert!(long.starts_with(&kept));
+    }
+
+    #[test]
+    fn a_menu_goes_over_its_row_where_it_would_pass_the_foot() {
+        // The menu's two rows and its padding.
+        let height = 2.0 * MENU_ROW + 2.0 * MENU_PADDING;
+        // Room under the `…`: the menu hangs from it.
+        assert_eq!(menu_top(100.0, 116.0, height, 800.0), 120.0);
+        assert_eq!(menu_top(100.0, 116.0, height, 120.0 + height), 120.0);
+        // A pixel short, it stands on the `…` and ends above it.
+        let top = menu_top(100.0, 116.0, height, 119.0 + height);
+        assert_eq!(top, 96.0 - height);
+        assert!(top + height <= 100.0);
+        // The last row of a list that fills a short window.
+        let top = menu_top(184.0, 200.0, height, 210.0);
+        assert!(top + height <= 184.0, "{top}");
+    }
+
+    #[test]
+    fn a_list_that_is_not_drawn_keeps_no_menu_and_no_edit() {
+        let mut state = State::default();
+        let chat = ChatId("4f8a1c2b9d3e7a60".to_owned());
+        state.rename(chat.clone(), "Lena's lease renewal");
+        state.menu = Some((chat, 1));
+        state.hidden();
+        assert!(state.menu.is_none() && state.renaming.is_none());
     }
 
     #[test]

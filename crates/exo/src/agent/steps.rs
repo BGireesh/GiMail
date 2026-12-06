@@ -2,7 +2,7 @@
 //!
 //! An answer's steps are one line under the question ([`Shown::Steps`](super::chat::Shown)),
 //! with a caret that unfolds them to a line each. While the run goes, the line is the step
-//! under way beside a spinner, with `Stop` after it.
+//! under way beside a spinner, with `Stop` after it when the run is this page's to stop.
 
 use egui::{CursorIcon, Id, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 use exo_ui::{Family, Font, TextStyle};
@@ -28,6 +28,8 @@ pub(super) struct Steps<'a> {
     pub lines: &'a [String],
     /// Whether the run is still going.
     pub live: bool,
+    /// Whether the live line has `Stop`: the run is this page's, and not another tab's.
+    pub stop: bool,
     /// Whether the lines show under the folded one.
     pub unfolded: bool,
 }
@@ -73,7 +75,7 @@ impl Steps<'_> {
             stopped: false,
         };
         let stop_width = LINE.width(&ctx, STOP);
-        let room = if self.live {
+        let room = if self.live && self.stop {
             width - INDENT - STOP_GAP - stop_width
         } else {
             width - INDENT
@@ -83,6 +85,9 @@ impl Steps<'_> {
         if self.live {
             exo_ui::paint_spinner(painter, mark, now, ink);
             let said = LINE.paint_line(painter, text_at, self.folded, ink, Some(room));
+            if !self.stop {
+                return drawn;
+            }
             let stop = Rect::from_min_size(
                 pos2(text_at.x + said + STOP_GAP, text_at.y),
                 vec2(stop_width, LINE.line_height),
@@ -146,6 +151,7 @@ mod tests {
             folded: "Searched mail for \"renewal\" · 2 threads · Read a thread",
             lines: &lines,
             live,
+            stop: live,
             unfolded,
         };
         assert_eq!(steps(false, false).height(), 20.0);
@@ -156,6 +162,7 @@ mod tests {
             folded: "Thinking",
             lines: &[],
             live: false,
+            stop: false,
             unfolded: true,
         };
         assert_eq!(none.height(), 20.0);

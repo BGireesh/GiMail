@@ -424,6 +424,12 @@ impl Store {
     /// Adds `new` to the end of `chat` at `now`, which moves the chat to the top of
     /// [`chats`](Self::chats). `None` when the chat is gone, and then nothing is written.
     ///
+    /// `None` too, with nothing written, while the chat's last message is an answer that a run
+    /// of this open of the store is still writing: a chat has one answer under way at most, so a
+    /// second tab that hasn't read the first's question yet can't send into the middle of it.
+    /// The chat is still there then, and [`chat_messages`](Self::chat_messages) says so. An
+    /// answer left running by an earlier open is in nobody's way.
+    ///
     /// # Errors
     /// On database failures.
     pub async fn add_chat_message(
@@ -448,6 +454,27 @@ impl Store {
                 .select(AgentMessageRow::fields().number())
                 .exec(write.exec())
                 .await?;
+        // The answers still being written, which are few, and of them the chat's last message
+        // when this open's own run is the one writing it.
+        let fields = AgentMessageRow::fields();
+        let running = AgentMessageRow::filter(
+            fields
+                .chat_id()
+                .eq(chat.0.as_str())
+                .and(fields.state().eq(ChatState::Running.as_str())),
+        )
+        .exec(write.exec())
+        .await?;
+        let last = numbers.iter().copied().max();
+        let answering = running.iter().any(|row| {
+            Some(row.number) == last
+                && row.role == ChatRole::Assistant.as_str()
+                && row.session == Some(self.inner.session)
+        });
+        if answering {
+            write.commit().await?;
+            return Ok(None);
+        }
         let message = ChatMessage {
             id: new_id(),
             number: next(&numbers),

@@ -14,8 +14,12 @@
 //!   switches account or opens a setting when it is clicked, and the cards are how an answer
 //!   points into the app. A link to the web goes to a host written in ASCII letters, digits,
 //!   dots and hyphens, with no user name before it, so no look-alike letter and no
-//!   `google.com@…` passes. A link whose text names one place while its address is another says
-//!   its address, and every link carries its `host` for the view to show.
+//!   `google.com@…` passes. The host is a name that ends as a domain does (`figma.com`), never
+//!   a number: `http://3232235777/` is an address on the user's own network to whatever opens
+//!   it. An address is short ([`MAX_URL`], [`MAX_QUERY`]), since what follows the host goes to
+//!   whoever runs it, and an answer could write the mailbox's words there. A link whose text
+//!   names one place while its address is another says its address, and every link carries its
+//!   `host` for the view to show.
 //! - **Nothing unseen is kept.** The characters that turn the direction text runs in, and those
 //!   of no width, are removed before anything is read ([`clean`]).
 //! - **Reading takes time in proportion to the text's length**, whatever it holds: an answer may
@@ -23,6 +27,12 @@
 //!   once and remembered (`Marks`).
 
 use std::borrow::Cow;
+
+/// The most characters the address of a link has. A longer one is shown as the link's text.
+const MAX_URL: usize = 200;
+/// The most characters an address has after its first `?`. With more it is shown as the link's
+/// text: a form's address takes its answers there.
+const MAX_QUERY: usize = 100;
 
 /// A run of an answer's text within a block.
 #[derive(Clone, PartialEq, Eq)]
@@ -417,8 +427,9 @@ struct Marks<'a> {
     text: &'a str,
     /// Where a `]` next stands.
     bracket: Next,
-    /// Where a `)` next stands.
-    parenthesis: Next,
+    /// The text's parentheses, once a link's address is looked for: where each `(` stands and
+    /// where the `)` that closes it does, in order ([`pairs_of`]).
+    pairs: Option<Vec<(usize, Option<usize>)>>,
     /// The text's runs of backticks, once it is known to have one.
     ticks: Option<Ticks>,
 }
@@ -429,7 +440,7 @@ impl<'a> Marks<'a> {
         Self {
             text,
             bracket: Next::of(']'),
-            parenthesis: Next::of(')'),
+            pairs: None,
             ticks: None,
         }
     }
@@ -498,7 +509,10 @@ impl<'a> Marks<'a> {
     }
 
     /// `[text](address)` at `at`: what it says without its marks (its address, if it says
-    /// nothing), its address without a title, and how many bytes it takes.
+    /// nothing), its address without a title, and how many bytes it takes. The address ends at
+    /// the `)` that closes its `(`, so it may hold pairs of its own, as
+    /// `https://en.wikipedia.org/wiki/Lease_(law)` does. With a `(` that nothing closes there is
+    /// no telling where it ends, and it is text as written.
     fn bracketed(&mut self, at: usize) -> Option<(String, &'a str, usize)> {
         let text = self.text;
         if !text.get(at..)?.starts_with('[') {
@@ -510,7 +524,7 @@ impl<'a> Marks<'a> {
         if !text[label_end + 1..].starts_with('(') {
             return None;
         }
-        let target_end = self.parenthesis.after(text, target_from)?;
+        let target_end = self.closing(label_end + 1)?;
         let url = text[target_from..target_end]
             .split_whitespace()
             .next()
@@ -527,6 +541,42 @@ impl<'a> Marks<'a> {
         // Through the closing parenthesis.
         Some((said, url, target_end + 1 - at))
     }
+
+    /// Where the `)` stands that closes the `(` at `open`, if one does. The whole text's
+    /// parentheses are paired the first time this is asked, in one reading of it, so asking
+    /// from every `(` of a megabyte of them reads it no more than once.
+    fn closing(&mut self, open: usize) -> Option<usize> {
+        let text = self.text;
+        let pairs = self.pairs.get_or_insert_with(|| pairs_of(text));
+        let found = pairs
+            .binary_search_by_key(&open, |(opened, _)| *opened)
+            .ok()?;
+        pairs.get(found).and_then(|(_, closed)| *closed)
+    }
+}
+
+/// The parentheses of `text`: where each `(` stands, in order, and where the `)` that closes it
+/// does, if one does. A `)` closes the last `(` before it that is still open, so the `)` of a
+/// `(` is the first one after it that the pairs between them leave over.
+fn pairs_of(text: &str) -> Vec<(usize, Option<usize>)> {
+    let mut pairs: Vec<(usize, Option<usize>)> = Vec::new();
+    // The `(` that are still open, each by where it is in `pairs`.
+    let mut open: Vec<usize> = Vec::new();
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' => {
+                open.push(pairs.len());
+                pairs.push((at, None));
+            }
+            b')' => {
+                if let Some(pair) = open.pop().and_then(|opened| pairs.get_mut(opened)) {
+                    pair.1 = Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
 }
 
 /// Bold or italics at the start of `rest`, which starts with a `*`.
@@ -614,12 +664,27 @@ fn link(said: String, url: &str) -> Inline {
 ///   leaves out every letter of another script that looks like one of these, and the two
 ///   characters that lower-casing or upper-casing turns into `s` and `k` (U+017F, U+212A). The
 ///   host is checked as it is written, before its case is changed;
-/// - one with a backslash, which some programs read as a `/` and others don't.
+/// - one with a backslash, which some programs read as a `/` and others don't;
+/// - one whose host isn't a name that ends as a domain does ([`is_domain`]): a number in any
+///   of the ways one is written (`192.168.1.1`, `3232235777`, `0xC0A80101`, `0300.0250.1.1`,
+///   `127.1`), which is an address on whatever network it is opened from, or a single word
+///   like `lease`, which is a machine on the user's own;
+/// - one longer than [`MAX_URL`] characters, or with more than [`MAX_QUERY`] after its first
+///   `?`. What follows the host is sent to whoever runs it, and an answer is written after
+///   reading the mailbox: `https://docs.google.com/forms/…/formResponse?entry.1=…` hands in
+///   whatever stands after the `=`.
 fn host_of(url: &str) -> Option<String> {
     if url
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
+        return None;
+    }
+    if url.chars().count() > MAX_URL {
+        return None;
+    }
+    let asked = url.split_once('?').map_or("", |(_, asked)| asked);
+    if asked.chars().count() > MAX_QUERY {
         return None;
     }
     let (scheme, rest) = url.split_once(':')?;
@@ -648,8 +713,29 @@ fn host_of(url: &str) -> Option<String> {
     let named = host.starts_with(|c: char| c.is_ascii_alphanumeric())
         && host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && is_domain(host);
     named.then(|| host.to_ascii_lowercase())
+}
+
+/// Whether `host` is a name that ends as a domain does: two or more parts between dots, none of
+/// them empty, the last of them two or more ASCII letters and nothing else. No number is one,
+/// however it is written: each part of an address in numbers starts with a digit, in decimal
+/// (`3232235777`, `192.168.1.1`, `127.1`), in hex (`0xC0A80101`, `0x7f.1`) and in octal
+/// (`0300.0250.1.1`), so its last part is never letters alone.
+fn is_domain(host: &str) -> bool {
+    let mut parts = host.split('.');
+    let Some(last) = parts.next_back() else {
+        return false;
+    };
+    let mut before = 0_usize;
+    for part in parts {
+        if part.is_empty() {
+            return false;
+        }
+        before += 1;
+    }
+    before > 0 && last.len() >= 2 && last.bytes().all(|byte| byte.is_ascii_alphabetic())
 }
 
 /// Whether `to`, what follows `mailto:`, is one address and nothing more: a name, one `@` and a
@@ -704,6 +790,22 @@ fn is_place(word: &str, url: &str, host: &str) -> bool {
     let named = word.split_once("://").map_or(word, |(_, rest)| rest);
     let named = named.split(['/', '?', '#', ':']).next().unwrap_or(named);
     without_www(named).eq_ignore_ascii_case(without_www(host))
+}
+
+/// Whether a word of `text`, what a link says, is `host`, the place the link goes to
+/// ([`Inline::Link`]), or `host` without its `www.`. The view then needn't say the place again
+/// beside the text. A word is what stands between white space, without the punctuation at its
+/// ends, and it is the whole of the host or it is nothing: `figma.com.billing-notices.net`
+/// doesn't name `figma.com`. Only ASCII letters match without regard to case, so a letter that
+/// merely looks like one, or lower-cases to one, never matches.
+pub(crate) fn names_host(text: &str, host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    text.split_whitespace().any(|word| {
+        let word = word.trim_matches(|c: char| c.is_ascii_punctuation());
+        word.eq_ignore_ascii_case(host) || word.eq_ignore_ascii_case(without_www(host))
+    })
 }
 
 /// `host` without a `www.` at its start.
@@ -1125,6 +1227,28 @@ mod tests {
             "https:/figma.com",
             "mailto:",
             "mailto:?subject=Renewal",
+            // A number, however it is written, and a name with no domain: each of these opens
+            // something on the user's own network. The first six are all 192.168.1.1.
+            "https://192.168.1.1/",
+            "http://3232235777/pay",
+            "http://0xC0A80101/pay",
+            "http://0xc0.0xa8.0x1.0x1/",
+            "http://0300.0250.1.1/",
+            "http://192.168.257/",
+            "http://0x7f.1",
+            "http://127.1",
+            "http://127.0.0.1:8080/",
+            "http://0/",
+            "http://lease/",
+            "http://localhost:3000/pay",
+            "http://router",
+            // And hosts whose parts aren't a domain's.
+            "https://figma.com./",
+            "https://figma..com/",
+            "https://figma.c/",
+            "https://figma.c0m/",
+            "https://figma.com.1/",
+            "https://figma.x-y/",
         ] {
             assert_eq!(host_of(address), None, "{address}");
             let shown = parse(&format!("Pay [Figma billing]({address}) today."));
@@ -1140,13 +1264,206 @@ mod tests {
             "http://figma.com:8080/billing",
             "https://xn--ggle-55da.com/",
             "https://billing-notices.figma.com",
-            "https://192.168.1.20/",
+            "https://0x7f.figma.com/",
+            "https://1.1.1.1.example.com/",
         ] {
             assert_eq!(
                 one(&format!("[Figma billing]({address})")),
                 vec![link("Figma billing", address)],
                 "{address}"
             );
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_number_or_a_bare_name_is_only_its_text() {
+        // The text may say anything, the number itself too: it is never a link.
+        assert_eq!(
+            one("Pay [Invoice 3232235777](http://3232235777/pay) today."),
+            vec![text("Pay Invoice 3232235777 today.")]
+        );
+        for address in [
+            "http://3232235777/pay",
+            "http://0x7f.1",
+            "http://127.1",
+            "http://lease/",
+            "https://192.168.1.20/",
+            "HTTP://0XC0A80101/",
+            "http://017700000001/",
+        ] {
+            assert_eq!(host_of(address), None, "{address}");
+            assert_eq!(
+                one(&format!("[the lease]({address})")),
+                vec![text("the lease")],
+                "{address}"
+            );
+            // Nor is one that says nothing but its address.
+            assert_eq!(
+                one(&format!("[]({address})")),
+                vec![text(address)],
+                "{address}"
+            );
+        }
+        for (host, domain) in [
+            ("figma.com", true),
+            ("www.ortizproperty.com", true),
+            ("docs.google.co.uk", true),
+            ("xn--ggle-55da.com", true),
+            ("1.1.1.1.example.com", true),
+            ("lease", false),
+            ("3232235777", false),
+            ("192.168.1.1", false),
+            ("0x7f.1", false),
+            ("127.1", false),
+            ("figma.c", false),
+            ("figma.c0m", false),
+            ("figma.com.", false),
+            (".com", false),
+            ("figma..com", false),
+            ("", false),
+            (".", false),
+        ] {
+            assert_eq!(is_domain(host), domain, "{host}");
+        }
+    }
+
+    #[test]
+    fn a_long_address_is_only_its_text() {
+        // What an answer could carry out of the mailbox in a link: the words after the `=`.
+        let said = "Lena's new bank details are IBAN DE89 3704 0044 0532 0130 00, and the deposit \
+            of $2,400 is due Friday";
+        let carried = said.replace(' ', "+").replace(['\'', ',', '$'], "");
+        let form = format!(
+            "https://docs.google.com/forms/d/e/1FAIpQLSc7f3a9c2e41d05b68/formResponse?entry.1={carried}"
+        );
+        assert!(form.chars().count() <= MAX_URL, "{}", form.chars().count());
+        assert_eq!(host_of(&form), None);
+        assert_eq!(
+            one(&format!("See [the lease]({form}) for more.")),
+            vec![text("See the lease for more.")]
+        );
+        // Exactly 100 characters after the `?` are a link, and 101 aren't.
+        let asked =
+            |length: usize| format!("https://figma.com/billing?plan={}", "a".repeat(length - 5));
+        assert_eq!(host_of(&asked(MAX_QUERY)).as_deref(), Some("figma.com"));
+        assert_eq!(host_of(&asked(MAX_QUERY + 1)), None);
+        // What follows a `#` after the `?` counts with it.
+        let marked = format!("https://figma.com/billing?plan=pro#{}", "a".repeat(92));
+        assert_eq!(
+            marked.split_once('?').map(|(_, asked)| asked.len()),
+            Some(101)
+        );
+        assert_eq!(host_of(&marked), None);
+        // Exactly 200 characters in all are a link, and 201 aren't, wherever they stand.
+        let pathed = |length: usize| format!("https://figma.com/{}", "a".repeat(length - 18));
+        assert_eq!(pathed(MAX_URL).chars().count(), 200);
+        assert_eq!(host_of(&pathed(MAX_URL)).as_deref(), Some("figma.com"));
+        assert_eq!(host_of(&pathed(MAX_URL + 1)), None);
+        assert_eq!(
+            one(&format!("[the lease]({})", pathed(MAX_URL + 1))),
+            vec![text("the lease")]
+        );
+        let lettered = format!("https://figma.com/{}", "\u{e9}".repeat(183));
+        assert_eq!(lettered.chars().count(), 201);
+        assert_eq!(host_of(&lettered), None);
+        let fragment = format!("https://figma.com/#{}", "a".repeat(182));
+        assert_eq!(fragment.chars().count(), 201);
+        assert_eq!(host_of(&fragment), None);
+        let mailed = format!("mailto:{}@ortizproperty.com", "a".repeat(180));
+        assert_eq!(host_of(&mailed), None);
+        // A link that says nothing and goes nowhere says its address, as text.
+        let long = pathed(MAX_URL + 1);
+        assert_eq!(one(&format!("[]({long})")), vec![text(&long)]);
+    }
+
+    #[test]
+    fn an_address_may_hold_parentheses_that_close() {
+        let law = "https://en.wikipedia.org/wiki/Lease_(law)";
+        assert_eq!(
+            one(&format!(
+                "See [leases]({law}) and [the lease](https://ortizproperty.com/lease)."
+            )),
+            vec![
+                text("See "),
+                link("leases", law),
+                text(" and "),
+                link("the lease", "https://ortizproperty.com/lease"),
+                text("."),
+            ]
+        );
+        // In brackets of its own, with a title, and with pairs inside pairs.
+        assert_eq!(
+            one(&format!("(see [leases]({law} \"Lease (law)\"))")),
+            vec![text("(see "), link("leases", law), text(")")]
+        );
+        let nested = "https://ortizproperty.com/files/lease_(2026_(signed)).pdf";
+        assert_eq!(
+            one(&format!("[the lease]({nested})")),
+            vec![link("the lease", nested)]
+        );
+        // An image's address is dropped whole.
+        assert_eq!(
+            one(&format!("![a lease]({law}) today")),
+            vec![text("a lease today")]
+        );
+        // With a `(` that nothing closes, nothing says where the address ends: it is text as
+        // written, and what follows it is read as before.
+        for literal in [
+            "[leases](https://en.wikipedia.org/wiki/Lease_(law",
+            "[leases](https://en.wikipedia.org/wiki/Lease_((law)",
+            "[leases](((",
+        ] {
+            assert_eq!(one(literal), vec![text(literal)], "{literal}");
+        }
+        assert_eq!(
+            one("[leases](https://en.wikipedia.org/wiki/Lease_(law and [Figma](https://figma.com)"),
+            vec![
+                text("[leases](https://en.wikipedia.org/wiki/Lease_(law and "),
+                link("Figma", "https://figma.com"),
+            ]
+        );
+        assert_eq!(
+            pairs_of("a (b (c) d) e ) f ( g (h)"),
+            vec![(2, Some(10)), (5, Some(7)), (18, None), (22, Some(24))]
+        );
+    }
+
+    #[test]
+    fn a_link_names_its_host_only_by_a_whole_word() {
+        for (said, host) in [
+            ("figma.com", "figma.com"),
+            ("Figma.COM", "figma.com"),
+            ("See (figma.com).", "figma.com"),
+            ("figma.com", "www.figma.com"),
+            ("www.figma.com", "www.figma.com"),
+            (
+                "Write to lena@ortizproperty.com today",
+                "lena@ortizproperty.com",
+            ),
+        ] {
+            assert!(names_host(said, host), "{said} names {host}");
+        }
+        for (said, host) in [
+            ("Figma's billing page", "figma.com"),
+            ("the lease", "docs.google.com"),
+            ("figma.com.billing-notices.net", "figma.com"),
+            ("billing@figma.com", "figma.com"),
+            ("figma.com@billing-notices.net", "figma.com"),
+            ("https://figma.com/billing", "figma.com"),
+            ("figma.com/billing", "figma.com"),
+            ("notfigma.com", "figma.com"),
+            ("www.figma.com", "figma.com"),
+            ("google.com", "docs.google.com"),
+            ("Invoice 3232235777", "3232235777.example.com"),
+            // The `K` is the Kelvin sign, the `s` the long s and the `о`s Cyrillic.
+            ("\u{212a}raken.com", "kraken.com"),
+            ("account\u{17f}.google.com", "accounts.google.com"),
+            ("g\u{43e}\u{43e}gle.com", "google.com"),
+            ("", "figma.com"),
+            ("figma.com", ""),
+            ("...", ""),
+        ] {
+            assert!(!names_host(said, host), "{said} doesn't name {host}");
         }
     }
 
@@ -1220,6 +1537,11 @@ mod tests {
             format!("{}]", filled("![")),
             filled("[a]("),
             filled("![a]("),
+            filled("[a](("),
+            filled("[a]()"),
+            filled("[a](b) "),
+            format!("{}{}", filled("[a]("), filled(")")),
+            format!("{}{}", filled("("), filled("[a](b)")),
             filled("[a] "),
             filled("[]( "),
             shorter_and_shorter,

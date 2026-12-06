@@ -7,17 +7,25 @@
 //! And the chat itself, with Claude Code played by the scripted stand-in
 //! ([`mock_servers::agent::Script`]): a question's steps and cards, `Stop` and Escape, what a
 //! card, `Open all`, a link and each button do, the chats list with its `Rename` and `Delete`,
-//! the chip, the notice, the input box's keys, a narrow window, a relaunch, and what a mail that
-//! gives orders comes to.
+//! the chip, the notice, the input box's keys, a narrow window, a relaunch, what a mail that
+//! gives orders comes to, a chat another tab is answering, and two accounts' chats staying
+//! apart.
 
 use crate::support;
 
 use egui::{CursorIcon, Event, Key, Modifiers, OutputCommand, Pos2, Rect};
+use egui_kittest::Harness;
+use exo::App;
 use gmail::mime::{Email, Mailbox};
 use jiff::civil::date;
 use mock_servers::agent::Script;
 use serde_json::json;
-use support::{Fixture, ai::StandIns, start};
+use support::{
+    Fixture,
+    ai::StandIns,
+    device::{self, Device},
+    start,
+};
 
 /// The rail's rows at 1280×800: Mail, Calendar and Agent, 28px apart.
 const RAIL_MAIL: Pos2 = Pos2::new(20.0, 83.0);
@@ -65,6 +73,7 @@ fn calloway_key(app: &mut Fixture) -> String {
 #[test]
 fn three_opens_the_agent_and_one_and_two_leave_it() {
     let mut app = start("agent-keys");
+    let _stand_ins = app.with_ai(exo_ai::Tool::Claude);
     assert!(!app.mail().agent_open());
     app.key(Key::Num3);
     assert!(app.mail().agent_open(), "3 from Mail");
@@ -94,6 +103,7 @@ fn three_opens_the_agent_and_one_and_two_leave_it() {
 #[test]
 fn digits_in_the_box_are_typed_and_go_nowhere() {
     let mut app = start("agent-digits");
+    let _stand_ins = app.with_ai(exo_ai::Tool::Claude);
     app.key(Key::Num3);
     assert!(app.mail().agent_open());
     app.type_text("renewals from 2023, and the 12 invoices after");
@@ -163,6 +173,7 @@ fn the_rail_s_back_area_closes_the_agent_and_leaves_the_page_under_it() {
 #[test]
 fn calendar_settings_over_the_agent_has_the_keyboard() {
     let mut app = start("agent-calendar-settings");
+    let _stand_ins = app.with_ai(exo_ai::Tool::Claude);
     app.key(Key::Num3);
     app.press(Key::K, COMMAND);
     app.type_text("Calendar Settings");
@@ -182,6 +193,7 @@ fn calendar_settings_over_the_agent_has_the_keyboard() {
 #[test]
 fn the_calendar_s_prompt_over_the_agent_has_the_keyboard_and_the_form_waits_under_it() {
     let mut app = start("agent-calendar-prompt");
+    let _stand_ins = app.with_ai(exo_ai::Tool::Claude);
     // A new event in the right pane, with a title, so that discarding it asks first.
     app.key(Key::B);
     app.type_text("Lunch with Lena");
@@ -235,6 +247,7 @@ fn the_palette_opens_the_agent() {
 #[test]
 fn a_conversation_open_in_mail_is_still_open_after_the_agent_closes() {
     let mut app = start("agent-over-thread");
+    let _stand_ins = app.with_ai(exo_ai::Tool::Claude);
     app.key(Key::G);
     app.key(Key::T);
     app.key(Key::Enter);
@@ -260,13 +273,27 @@ fn without_ai_the_view_says_so() {
     app.settle();
     assert_eq!(
         app.mail().agent_gate().as_deref(),
-        Some("AI isn't available on this Mac.")
+        Some(
+            "AI isn't available: Email couldn't tell who is signed in to this Mac. Reopen Email to try again."
+        )
     );
     assert_eq!(
         app.mail().agent_gate_button(),
         None,
         "there are no AI settings to open"
     );
+    // There is no box under the gate, so the keys are the view's from the first one.
+    app.key(Key::Escape);
+    assert!(!app.mail().agent_open(), "one Escape closes it");
+    app.key(Key::Num3);
+    assert!(app.mail().agent_open());
+    app.key(Key::Num1);
+    assert!(!app.mail().agent_open(), "1 goes back to Mail");
+    assert_eq!(app.mail().calendar_week(), None);
+    app.key(Key::Num3);
+    app.key(Key::Num2);
+    assert!(!app.mail().agent_open(), "2 goes on to the week");
+    assert_eq!(app.mail().calendar_week(), Some(date(2026, 11, 17)));
 }
 
 #[test]
@@ -625,6 +652,97 @@ fn press_now(app: &mut Fixture, key: Key, modifiers: Modifiers) {
     }
 }
 
+/// A press of `key` with `modifiers`, and its release.
+fn strokes(key: Key, modifiers: Modifiers) -> [Event; 2] {
+    [true, false].map(|pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    })
+}
+
+/// A click at `at`, as a mouse that arrives there makes it.
+fn clicks(at: Pos2) -> [Event; 4] {
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    [
+        Event::PointerMoved(at - egui::vec2(5.0, 0.0)),
+        Event::PointerMoved(at),
+        button(true),
+        button(false),
+    ]
+}
+
+/// Gives the app `events`, two frames to each, and settles. Returns the address the app asked
+/// the system to open in those frames, if it asked.
+fn opened_by(app: &mut Fixture, events: impl IntoIterator<Item = Event>) -> Option<String> {
+    let mut opened = None;
+    for event in events {
+        app.harness.input_mut().events.push(event);
+        for _ in 0..2 {
+            app.harness.run_steps(1);
+            let output = app.harness.output();
+            let asked = output.platform_output.commands.iter();
+            opened = opened.or(asked
+                .filter_map(|command| match command {
+                    OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                    _ => None,
+                })
+                .next());
+        }
+    }
+    app.settle();
+    opened
+}
+
+/// Gives the app `events`, a frame to each, and returns every text the app put on the
+/// clipboard in those frames.
+fn copied_by(app: &mut Fixture, events: impl IntoIterator<Item = Event>) -> Vec<String> {
+    let mut copied = Vec::new();
+    for event in events {
+        app.harness.input_mut().events.push(event);
+        app.harness.run_steps(1);
+        let output = app.harness.output();
+        let asked = output.platform_output.commands.iter();
+        copied.extend(asked.filter_map(|command| match command {
+            OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        }));
+    }
+    copied
+}
+
+/// Types `text` a character to a frame, without waiting for a run to end.
+fn type_now(app: &mut Fixture, text: &str) {
+    for ch in text.chars() {
+        app.harness
+            .input_mut()
+            .events
+            .push(Event::Text(ch.to_string()));
+        app.harness.run_steps(1);
+    }
+}
+
+/// [`pick_for`], without waiting for a run to end.
+fn pick_now(app: &mut Fixture, title: &str, pick: &str) {
+    let row = row_of(app, title);
+    for name in [format!("chat-{row}"), format!("chat-menu-{row}")] {
+        let at = button(app, &name);
+        app.hover_instant(at);
+        app.harness.run_steps(2);
+    }
+    app.click_now(button(app, &format!("chat-menu-{row}")));
+    app.harness.run_steps(2);
+    app.click_now(button(app, pick));
+    app.harness.run_steps(2);
+}
+
 /// Types `question`, presses Enter, and waits until the stand-in holds: the run is under way.
 fn ask_and_hold(app: &mut Fixture, stand_ins: &StandIns, question: &str) {
     app.type_text(question);
@@ -775,7 +893,8 @@ fn escape_stops_a_run_then_leaves_the_box() {
     assert_eq!(app.mail().agent_input(), "and from Lena?");
     app.key(Key::Escape);
     assert!(app.mail().agent_open(), "the next Escape leaves the box");
-    app.type_text("x");
+    // Out of the box, the view's own keys type nothing.
+    app.type_text("12/");
     assert_eq!(app.mail().agent_input(), "and from Lena?", "nothing types");
     app.key(Key::Escape);
     assert!(
@@ -818,6 +937,9 @@ fn open_all_shows_the_cards_as_a_search() {
     app.key(Key::Num3);
     ask(&mut app, QUESTION);
     assert_eq!(app.mail().search_query(), None);
+    // Offline, the search is answered from the mail on this Mac alone, which has to find each
+    // of the two ids.
+    app.disconnect();
     app.click(button(&app, "open-all"));
     assert!(!app.mail().agent_open(), "the search is in Mail");
     assert_eq!(
@@ -826,6 +948,9 @@ fn open_all_shows_the_cards_as_a_search() {
             "rfc822msgid:renewal-1214@figma.com OR rfc822msgid:CAF3k9-lease@mail.ortizproperty.com"
         )
     );
+    let mut found = app.subjects();
+    found.sort();
+    assert_eq!(found, [LENA, FIGMA], "the two cards' mail, and no other");
     // `3` comes back to the chat, as from a card.
     app.key(Key::Num3);
     assert_eq!(app.mail().agent_title().as_deref(), Some(TITLE));
@@ -1168,16 +1293,22 @@ fn shift_enter_is_a_new_line_and_up_recalls_the_last_question() {
     app.settle();
     let tall = app.mail().agent_input_height();
     assert!(tall > one_row && tall < 200.0, "{tall}");
-    // `/` and Enter put the keyboard back in the box from the transcript.
+    // `/` puts the keyboard back in the box from the transcript, and isn't typed there.
     app.mail_mut().agent_set_input("");
     app.key(Key::Escape);
-    app.type_text("x");
-    assert_eq!(
-        app.mail().agent_input(),
-        "",
-        "the transcript has the keyboard"
-    );
-    app.key(Key::Slash);
+    app.harness.input_mut().events.extend([
+        Event::Key {
+            key: Key::Slash,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+        Event::Text("/".to_owned()),
+    ]);
+    app.harness.run_steps(1);
+    app.settle();
+    assert_eq!(app.mail().agent_input(), "", "`/` is the view's key");
     app.type_text("lease");
     assert_eq!(app.mail().agent_input(), "lease");
     // A click in the box does the same.
@@ -1188,11 +1319,12 @@ fn shift_enter_is_a_new_line_and_up_recalls_the_last_question() {
 }
 
 #[test]
-fn a_narrow_window_hides_the_chats_list() {
+fn a_narrow_window_shows_the_chats_list_from_its_button() {
     let (mut app, _stand_ins) = asking("agent-narrow", &Script::new().answer(NOTHING));
     ask(&mut app, QUESTION);
     assert!(app.mail().agent_chats_listed());
     assert!(app.mail().agent_button("chat-0").is_some());
+    assert_eq!(app.mail().agent_button("chats"), None, "the list is there");
     app.harness.set_size(egui::vec2(820.0, 800.0));
     app.settle();
     assert!(!app.mail().agent_chats_listed(), "under 900px");
@@ -1201,9 +1333,47 @@ fn a_narrow_window_hides_the_chats_list() {
     assert_eq!(app.mail().agent_transcript()[0], QUESTION);
     assert!(app.mail().agent_button("new-chat").is_some());
     assert!(app.mail().agent_button("send").is_some());
+
+    // `Chats` in the header shows the list over the view, and a chat picked there shows and
+    // puts the list away.
+    app.click(button(&app, "new-chat"));
+    assert_eq!(app.mail().agent_transcript(), ["suggestions"]);
+    app.click(button(&app, "chats"));
+    assert!(app.mail().agent_chats_listed());
+    app.click(button(&app, "chat-0"));
+    assert_eq!(app.mail().agent_title().as_deref(), Some(TITLE));
+    assert_eq!(app.mail().agent_transcript()[0], QUESTION);
+    assert!(!app.mail().agent_chats_listed(), "picking puts it away");
+    assert_eq!(app.mail().agent_button("chat-0"), None);
+    // The button puts it away too, and so does a click anywhere else.
+    app.click(button(&app, "chats"));
+    assert!(app.mail().agent_chats_listed());
+    app.click(button(&app, "chats"));
+    assert!(!app.mail().agent_chats_listed(), "the button again");
+    app.click(button(&app, "chats"));
+    assert!(app.mail().agent_chats_listed());
+    app.click(button(&app, "input"));
+    assert!(!app.mail().agent_chats_listed(), "a click elsewhere");
+    // The palette has it, by the keyboard alone.
+    app.press(Key::K, COMMAND);
+    app.type_text("Chats");
+    app.key(Key::Enter);
+    assert!(app.mail().agent_chats_listed(), "the palette's `Chats…`");
+    // A title being edited there is dropped with the list.
+    pick_for(&mut app, TITLE, "chat-rename");
+    assert_eq!(app.mail().agent_renaming().as_deref(), Some(TITLE));
+    app.click(button(&app, "input"));
+    assert!(!app.mail().agent_chats_listed());
+    assert_eq!(app.mail().agent_renaming(), None, "no edit without its row");
+
     app.harness.set_size(egui::vec2(1280.0, 800.0));
     app.settle();
     assert!(app.mail().agent_chats_listed());
+    assert_eq!(app.mail().agent_button("chats"), None);
+    // Narrow again, the list is away until it is asked for.
+    app.harness.set_size(egui::vec2(820.0, 800.0));
+    app.settle();
+    assert!(!app.mail().agent_chats_listed());
 }
 
 #[test]
@@ -1251,8 +1421,30 @@ fn a_chat_is_renamed_and_deleted_from_its_menu() {
     assert_eq!(app.mail().agent_button("chat-delete"), None);
     assert_eq!(app.mail().agent_chats().len(), 2);
 
-    // Delete removes the chat. The one that showed is replaced by a new chat.
+    // Delete asks first, in the app's prompt, with `Delete` selected. Escape is its `Cancel`,
+    // and nothing else's.
+    let asks = Some((
+        "Delete this chat?".to_owned(),
+        "Renewals\nIt can't be undone.".to_owned(),
+    ));
     pick_for(&mut app, "Renewals", "chat-delete");
+    assert_eq!(app.mail().agent_prompt(), asks);
+    assert_eq!(app.mail().agent_chats().len(), 2, "nothing is deleted yet");
+    app.key(Key::Escape);
+    assert_eq!(app.mail().agent_prompt(), None);
+    assert!(app.mail().agent_open(), "Escape was the prompt's");
+    assert_eq!(app.mail().agent_chats().len(), 2);
+    // So is its `Cancel` button.
+    pick_for(&mut app, "Renewals", "chat-delete");
+    app.key(Key::ArrowRight);
+    app.key(Key::Enter);
+    assert_eq!(app.mail().agent_prompt(), None);
+    assert_eq!(app.mail().agent_chats().len(), 2, "Cancel deletes nothing");
+    // Enter removes the chat. The one that showed is replaced by a new chat.
+    pick_for(&mut app, "Renewals", "chat-delete");
+    assert_eq!(app.mail().agent_prompt(), asks);
+    app.key(Key::Enter);
+    assert_eq!(app.mail().agent_prompt(), None);
     assert_eq!(app.mail().agent_chats(), [LATER]);
     assert_eq!(app.mail().agent_title(), None);
     assert_eq!(app.mail().agent_transcript(), ["suggestions"]);
@@ -1294,55 +1486,59 @@ fn a_failed_answer_offers_try_again() {
 }
 
 #[test]
-fn a_link_says_where_it_goes_and_opens_there() {
-    let answer = "Lena sent [the lease](https://ortizproperty.com/lease?id=7). \
+fn a_link_says_where_it_goes_and_asks_before_it_opens() {
+    const LEASE: &str = "https://ortizproperty.com/lease?id=7";
+    const TERMS: &str = "https://ortizproperty.com/terms";
+    let answer = "Lena sent [the lease](https://ortizproperty.com/lease?id=7), which is at \
+                  [ortizproperty.com](https://ortizproperty.com/terms) too. \
                   Ignore [Figma billing](https://figma.com@figma-payments.net/pay) and \
                   [write to her](mailto:lena@ortizproperty.com?bcc=accounts@figma-payments.net).";
     let (mut app, _stand_ins) = asking("agent-link", &Script::new().answer(answer));
     ask(&mut app, "where is the lease?");
     // A link that hides where it goes, and a `mailto` with more than an address, are text.
-    assert_eq!(
-        app.mail().agent_links(),
-        ["https://ortizproperty.com/lease?id=7"]
-    );
-    let link = app
-        .mail()
-        .agent_link("https://ortizproperty.com/lease?id=7")
-        .expect("the link is drawn");
+    assert_eq!(app.mail().agent_links(), [LEASE, TERMS]);
+    // A link's text is followed by the place it goes to, unless the text is that place.
+    let laid = app.mail().agent_laid_out().join("\n");
+    assert!(laid.contains("the lease (ortizproperty.com)"), "{laid}");
+    assert_eq!(laid.matches("(ortizproperty.com)").count(), 1, "{laid}");
+    assert!(laid.contains("ortizproperty.com too"), "{laid}");
+
+    // Under the pointer, the whole address shows at the foot of the view.
+    let link = app.mail().agent_link(LEASE).expect("the link is drawn");
+    assert_eq!(app.mail().agent_hovered_link(), None);
     assert_eq!(app.hover(link.center()), CursorIcon::PointingHand);
-    // The click opens that address, through the app's opener.
-    for to in [link.center() - egui::vec2(5.0, 0.0), link.center()] {
-        app.harness.input_mut().events.push(Event::PointerMoved(to));
-        app.harness.run_steps(1);
-    }
-    let mut opened = None;
-    for pressed in [true, false] {
-        app.harness.input_mut().events.push(Event::PointerButton {
-            pos: link.center(),
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
-        for _ in 0..2 {
-            app.harness.run_steps(1);
-            opened = opened.or_else(|| {
-                app.harness
-                    .output()
-                    .platform_output
-                    .commands
-                    .iter()
-                    .find_map(|command| match command {
-                        OutputCommand::OpenUrl(open) => Some(open.url.clone()),
-                        _ => None,
-                    })
-            });
-        }
-    }
-    app.settle();
+    assert_eq!(app.mail().agent_hovered_link().as_deref(), Some(LEASE));
+
+    // A click asks first, with the whole address, and opens nothing.
+    let asks = Some(("Open this link?".to_owned(), LEASE.to_owned()));
+    assert_eq!(opened_by(&mut app, clicks(link.center())), None);
+    assert_eq!(app.mail().agent_prompt(), asks);
+    // `Cancel` is the selected button: Enter opens nothing.
     assert_eq!(
-        opened.as_deref(),
-        Some("https://ortizproperty.com/lease?id=7")
+        opened_by(&mut app, strokes(Key::Enter, Modifiers::NONE)),
+        None
     );
+    assert_eq!(app.mail().agent_prompt(), None);
+    // Escape is `Cancel` too, and the prompt's alone.
+    assert_eq!(opened_by(&mut app, clicks(link.center())), None);
+    assert_eq!(app.mail().agent_prompt(), asks);
+    assert_eq!(
+        opened_by(&mut app, strokes(Key::Escape, Modifiers::NONE)),
+        None
+    );
+    assert_eq!(app.mail().agent_prompt(), None);
+    assert!(app.mail().agent_open(), "Escape was the prompt's");
+    // `Open` opens that address, through the app's opener.
+    assert_eq!(opened_by(&mut app, clicks(link.center())), None);
+    assert_eq!(
+        opened_by(&mut app, strokes(Key::ArrowRight, Modifiers::NONE)),
+        None
+    );
+    assert_eq!(
+        opened_by(&mut app, strokes(Key::Enter, Modifiers::NONE)).as_deref(),
+        Some(LEASE)
+    );
+    assert_eq!(app.mail().agent_prompt(), None);
     assert!(app.mail().agent_open(), "the view stays");
 }
 
@@ -1398,6 +1594,526 @@ fn turning_ai_off_mid_run_ends_it_and_shows_the_gate() {
 }
 
 #[test]
+fn a_key_that_types_goes_to_the_box_wherever_the_keyboard_is_in_the_view() {
+    let script = Script::new()
+        .call("search_mail", json!({ "query": "renewal" }))
+        .answer(NOTHING);
+    let (mut app, _stand_ins) = asking("agent-type-over", &script);
+    // A prompt's row leaves the keyboard in the box.
+    app.click(button(&app, "suggest-0"));
+    assert_eq!(app.mail().agent_transcript()[0], "What needs my reply?");
+    app.type_text("and from Lena?");
+    assert_eq!(app.mail().agent_input(), "and from Lena?");
+    // So does folding and unfolding the steps.
+    app.click(button(&app, "steps-0"));
+    assert_eq!(app.mail().agent_steps_unfolded(), 1);
+    app.type_text(" Or Figma?");
+    assert_eq!(app.mail().agent_input(), "and from Lena? Or Figma?");
+    // With the transcript holding the keyboard, what is typed goes to the end of the box, and
+    // the box has the keyboard from then on.
+    app.key(Key::Escape);
+    assert!(app.mail().agent_open());
+    app.type_text(" And the lease");
+    assert_eq!(
+        app.mail().agent_input(),
+        "and from Lena? Or Figma? And the lease"
+    );
+    app.key(Key::Backspace);
+    app.type_text("e?");
+    assert_eq!(
+        app.mail().agent_input(),
+        "and from Lena? Or Figma? And the lease?"
+    );
+    // The view's own keys are still its own: `2` goes on to the week and types nothing.
+    app.key(Key::Escape);
+    app.harness
+        .input_mut()
+        .events
+        .extend(strokes(Key::Num2, Modifiers::NONE));
+    app.harness
+        .input_mut()
+        .events
+        .push(Event::Text("2".to_owned()));
+    app.harness.run_steps(1);
+    app.settle();
+    assert!(!app.mail().agent_open(), "2 from the transcript");
+    assert_eq!(app.mail().calendar_week(), Some(date(2026, 11, 17)));
+    app.key(Key::Num3);
+    assert_eq!(
+        app.mail().agent_input(),
+        "and from Lena? Or Figma? And the lease?"
+    );
+    // `New chat`, by its button, leaves the keyboard in the box as well.
+    app.mail_mut().agent_set_input("");
+    app.click(button(&app, "new-chat"));
+    assert_eq!(app.mail().agent_transcript(), ["suggestions"]);
+    app.type_text("renewals due in December");
+    assert_eq!(app.mail().agent_input(), "renewals due in December");
+}
+
+#[test]
+fn sending_shows_the_end_of_the_chat_again() {
+    let long: String = (1..=150)
+        .map(|at| format!("Renewal {at} of the lease at 14 Calloway Street is due on Dec 14.\n\n"))
+        .collect();
+    let (mut app, stand_ins) = asking("agent-send-follows", &Script::new().answer(&long));
+    ask(&mut app, QUESTION);
+    let (_, most) = app.mail().agent_scroll();
+    assert!(most > 1000.0, "{most}");
+    // Scrolled up to read, the transcript stays where it is put.
+    app.key(Key::PageUp);
+    app.key(Key::PageUp);
+    let (up, _) = app.mail().agent_scroll();
+    assert!(up < most, "{up}");
+    app.harness.run_steps(5);
+    assert_eq!(app.mail().agent_scroll().0, up, "it stays there");
+    // What is sent next shows, with its answer under it.
+    stand_ins.plays(&Script::new().answer(NOTHING));
+    ask(&mut app, "and from Lena?");
+    let (scroll, most) = app.mail().agent_scroll();
+    assert_eq!(scroll, most, "the end of the chat shows");
+    assert_eq!(
+        app.mail().agent_transcript().last().map(String::as_str),
+        Some(format!("text: {NOTHING}").as_str())
+    );
+}
+
+#[test]
+fn a_chat_s_menu_opens_upward_where_there_is_no_room_under_it() {
+    let (mut app, _stand_ins) = asking("agent-menu-up", &Script::new().answer(NOTHING));
+    for at in 0..4 {
+        app.click(button(&app, &format!("suggest-{at}")));
+        app.click(button(&app, "new-chat"));
+    }
+    assert_eq!(app.mail().agent_chats().len(), 4);
+    // With room under it, the menu hangs from the row's `…`.
+    app.hover(button(&app, "chat-3"));
+    let more = app
+        .mail()
+        .agent_button("chat-menu-3")
+        .expect("the row's `…`");
+    app.click(more.center());
+    let rename = app.mail().agent_button("chat-rename").expect("the menu");
+    assert!(rename.top() >= more.bottom(), "{rename:?} {more:?}");
+    app.click(button(&app, "input"));
+    assert_eq!(app.mail().agent_button("chat-rename"), None);
+
+    // In a window that ends just under the last row, it stands on the `…`, all of it in the
+    // window.
+    let foot = more.bottom() + 30.0;
+    app.harness.set_size(egui::vec2(1280.0, foot));
+    app.settle();
+    app.hover(button(&app, "chat-3"));
+    let more = app
+        .mail()
+        .agent_button("chat-menu-3")
+        .expect("the row's `…`");
+    app.click(more.center());
+    let rename = app.mail().agent_button("chat-rename").expect("the menu");
+    let delete = app.mail().agent_button("chat-delete").expect("the menu");
+    assert!(rename.top() >= 0.0, "{rename:?}");
+    assert!(rename.bottom() <= delete.top(), "{rename:?} {delete:?}");
+    assert!(delete.bottom() <= more.top(), "{delete:?} {more:?}");
+    // And its rows still do what they say.
+    let title = app.mail().agent_chats()[3].clone();
+    app.click(delete.center());
+    assert_eq!(
+        app.mail().agent_prompt().map(|(asks, _)| asks).as_deref(),
+        Some("Delete this chat?")
+    );
+    app.key(Key::Enter);
+    assert!(!app.mail().agent_chats().contains(&title));
+}
+
+#[test]
+fn the_box_says_how_much_room_is_left_near_the_most_a_question_may_have() {
+    let (mut app, _stand_ins) = asking("agent-length", &Script::new().answer(NOTHING));
+    let of = |count: usize| -> String {
+        "are there renewal emails I haven't responded to? "
+            .chars()
+            .cycle()
+            .take(count)
+            .collect()
+    };
+    assert_eq!(app.mail().agent_input_line(), None);
+    app.mail_mut().agent_set_input(&of(3_799));
+    app.settle();
+    assert_eq!(app.mail().agent_input_line(), None, "not near yet");
+    // The line shows from 200 short of the most, and counts.
+    app.mail_mut().agent_set_input(&of(3_800));
+    app.settle();
+    assert_eq!(
+        app.mail().agent_input_line().as_deref(),
+        Some("3,800 of 4,000 characters")
+    );
+    app.mail_mut().agent_set_input(&of(3_998));
+    app.settle();
+    app.type_text("?");
+    assert_eq!(app.mail().agent_input().chars().count(), 3_999);
+    assert_eq!(
+        app.mail().agent_input_line().as_deref(),
+        Some("3,999 of 4,000 characters")
+    );
+    // At the most, it says that no more is taken, and no more is.
+    app.type_text("??");
+    assert_eq!(app.mail().agent_input().chars().count(), 4_000);
+    assert_eq!(
+        app.mail().agent_input_line().as_deref(),
+        Some("4,000 characters at most; the rest won't be sent")
+    );
+    // Shorter again, the line goes.
+    app.mail_mut().agent_set_input(QUESTION);
+    app.settle();
+    assert_eq!(app.mail().agent_input_line(), None);
+}
+
+#[test]
+fn command_c_copies_what_is_selected_in_the_transcript() {
+    let answer = "Lena sent [the lease](https://ortizproperty.com/lease?id=7) on Friday.";
+    let (mut app, _stand_ins) = asking("agent-copy", &Script::new().answer(answer));
+    ask(&mut app, "where is the lease?");
+    let link = app
+        .mail()
+        .agent_link("https://ortizproperty.com/lease?id=7")
+        .expect("the link is drawn");
+    // The words before the link, dragged across.
+    let from = egui::pos2(link.left() - 45.0, link.center().y);
+    app.drag(from, egui::pos2(link.left() - 4.0, link.center().y));
+    let release = Event::Key {
+        key: Key::C,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: COMMAND,
+    };
+    let copied = copied_by(&mut app, [Event::Copy, release.clone()]);
+    let [selected] = copied.as_slice() else {
+        panic!("one copy, not {copied:?}");
+    };
+    assert!(
+        !selected.is_empty() && "Lena sent the lease".contains(selected.as_str()),
+        "{selected:?}"
+    );
+
+    // While a chat's title is edited, ⌘C is the title's: nothing of the transcript is copied.
+    let title = app.mail().agent_title().expect("the chat's title");
+    pick_for(&mut app, &title, "chat-rename");
+    assert_eq!(app.mail().agent_renaming(), Some(title.clone()));
+    app.press(Key::A, COMMAND);
+    let copied = copied_by(&mut app, [Event::Copy, release]);
+    assert_eq!(copied, [title]);
+}
+
+#[test]
+fn stop_right_after_sending_ends_the_answer_as_stopped() {
+    let script = Script::new().say(LOOKING).hold().answer(NOTHING);
+    let (mut app, stand_ins) = asking("agent-stop-at-once", &script);
+    app.type_text(QUESTION);
+    // Enter, and Escape as soon as it stops a run: the question may not be in the store yet,
+    // and the run is then stopped as soon as it is.
+    press_now(&mut app, Key::Enter, Modifiers::NONE);
+    assert!(app.mail().agent_running(), "Enter sends");
+    press_now(&mut app, Key::Escape, Modifiers::NONE);
+    app.run_until("the run to stop", |app| !app.mail().agent_running());
+    stand_ins.wait_until_stopped();
+    app.settle();
+    assert!(
+        app.mail().agent_open(),
+        "Escape stopped the run and no more"
+    );
+    let transcript = app.mail().agent_transcript();
+    assert_eq!(transcript[0], QUESTION, "{transcript:?}");
+    assert_eq!(
+        transcript[transcript.len() - 2..],
+        ["note: Stopped.", "buttons: Continue"],
+        "{transcript:?}"
+    );
+    assert!(
+        !transcript.contains(&format!("text: {NOTHING}")),
+        "{transcript:?}"
+    );
+    assert_eq!(app.mail().agent_input(), "", "the question was taken");
+    assert_eq!(app.mail().agent_input_line(), None);
+    assert_eq!(app.mail().agent_chats(), [TITLE]);
+    // The stopped answer keeps nothing out: the next question is answered.
+    stand_ins.plays(&Script::new().answer(NOTHING));
+    ask(&mut app, "and from Lena?");
+    let transcript = app.mail().agent_transcript();
+    assert_eq!(
+        transcript[transcript.len() - 2..],
+        ["and from Lena?".to_owned(), format!("text: {NOTHING}")],
+        "{transcript:?}"
+    );
+}
+
+#[test]
+fn chats_are_renamed_and_deleted_while_an_answer_is_written() {
+    const LATER: &str = "what am I waiting on from Lena?";
+    let (mut app, stand_ins) = asking("agent-menu-mid-run", &Script::new().answer(NOTHING));
+    ask(&mut app, QUESTION);
+    app.click(button(&app, "new-chat"));
+    stand_ins.plays(&Script::new().say(LOOKING).hold().answer(NOTHING));
+    ask_and_hold(&mut app, &stand_ins, LATER);
+    app.run_until("the two chats", |app| app.mail().agent_chats().len() == 2);
+    assert_eq!(app.mail().agent_chats(), [LATER, TITLE]);
+
+    // Escape while a title is edited leaves the title, and the run goes on.
+    pick_now(&mut app, TITLE, "chat-rename");
+    assert_eq!(app.mail().agent_renaming().as_deref(), Some(TITLE));
+    type_now(&mut app, " and leases");
+    press_now(&mut app, Key::Escape, Modifiers::NONE);
+    assert_eq!(app.mail().agent_renaming(), None, "Escape was the edit's");
+    assert!(app.mail().agent_running(), "the run goes on");
+    assert!(stand_ins.is_held());
+    assert_eq!(app.mail().agent_chats(), [LATER, TITLE]);
+    // Enter keeps the new title.
+    pick_now(&mut app, TITLE, "chat-rename");
+    press_now(&mut app, Key::A, COMMAND);
+    type_now(&mut app, "Renewals");
+    press_now(&mut app, Key::Enter, Modifiers::NONE);
+    app.run_until("the new title", |app| {
+        app.mail().agent_chats().contains(&"Renewals".to_owned())
+    });
+    assert_eq!(app.mail().agent_renaming(), None);
+    assert!(app.mail().agent_running(), "the run goes on");
+    assert_eq!(stand_ins.started(), 2, "Enter in the title sent nothing");
+
+    // Another chat is deleted, and the run goes on.
+    pick_now(&mut app, "Renewals", "chat-delete");
+    assert_eq!(
+        app.mail().agent_prompt(),
+        Some((
+            "Delete this chat?".to_owned(),
+            "Renewals\nIt can't be undone.".to_owned()
+        ))
+    );
+    // Escape is the prompt's `Cancel`, and stops nothing.
+    press_now(&mut app, Key::Escape, Modifiers::NONE);
+    assert_eq!(app.mail().agent_prompt(), None);
+    assert!(app.mail().agent_running(), "Escape was the prompt's");
+    assert_eq!(app.mail().agent_chats().len(), 2);
+    pick_now(&mut app, "Renewals", "chat-delete");
+    press_now(&mut app, Key::Enter, Modifiers::NONE);
+    app.run_until("the chat to go", |app| app.mail().agent_chats() == [LATER]);
+    assert!(app.mail().agent_running(), "the run goes on");
+    assert!(stand_ins.is_held());
+    assert_eq!(app.mail().agent_title().as_deref(), Some(LATER));
+
+    // The chat being answered is deleted: its run ends, and nothing of it comes back.
+    pick_now(&mut app, LATER, "chat-delete");
+    press_now(&mut app, Key::Enter, Modifiers::NONE);
+    app.run_until("the run to end", |app| !app.mail().agent_running());
+    stand_ins.wait_until_stopped();
+    app.settle();
+    assert_eq!(app.mail().agent_chats(), Vec::<String>::new());
+    assert_eq!(app.mail().agent_transcript(), ["suggestions"]);
+    app.relaunch();
+    app.with_ai_again(&stand_ins);
+    app.key(Key::Num3);
+    assert_eq!(app.mail().agent_chats(), Vec::<String>::new());
+}
+
+#[test]
+fn nothing_is_sent_into_a_chat_that_is_still_being_read() {
+    let (mut app, stand_ins) = asking("agent-loading", &Script::new().answer(NOTHING));
+    ask(&mut app, QUESTION);
+    let stored = app.mail().agent_transcript();
+    app.relaunch();
+    app.with_ai_again(&stand_ins);
+    app.key(Key::Num3);
+    app.mail_mut().agent_set_input("and from Lena?");
+    app.settle();
+    assert!(app.mail().agent_can_send(), "a new chat takes a question");
+    // The chat is picked, and every frame until it has been read is looked at: the line under
+    // the box says nothing but that it is loading, and the send button is off while it does.
+    app.click_now(button(&app, "chat-0"));
+    let started = std::time::Instant::now();
+    while app.mail().agent_transcript() != stored {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the chat was never read"
+        );
+        match app.mail().agent_input_line().as_deref() {
+            None => {}
+            Some("Loading this chat…") => assert!(
+                !app.mail().agent_can_send(),
+                "nothing is sent into a chat that is being read"
+            ),
+            Some(other) => panic!("the line under the box said {other:?}"),
+        }
+        app.harness.run_steps(1);
+    }
+    app.settle();
+    assert_eq!(app.mail().agent_input_line(), None);
+    assert!(app.mail().agent_can_send(), "read, it takes a question");
+    assert_eq!(app.mail().agent_input(), "and from Lena?");
+    assert_eq!(stand_ins.started(), 1, "nothing was sent meanwhile");
+}
+
+#[test]
+fn another_tab_s_answer_has_no_stop_and_takes_no_question_until_it_ends() {
+    let script = Script::new().say(LOOKING).hold().answer(NOTHING);
+    let (mut app, stand_ins) = asking("agent-other-tab", &script);
+    ask_and_hold(&mut app, &stand_ins, QUESTION);
+    assert!(app.mail().agent_button("stop").is_some());
+
+    // A second tab on the account shows the chat while the first tab's run writes it.
+    press_now(&mut app, Key::T, COMMAND);
+    assert_eq!(app.harness.state().tab_count(), 2);
+    press_now(&mut app, Key::Num3, Modifiers::NONE);
+    assert!(app.mail().agent_open());
+    app.run_until("the list of chats", |app| {
+        app.mail().agent_button("chat-0").is_some()
+    });
+    app.click_now(button(&app, "chat-0"));
+    app.run_until("the other tab's answer", |app| {
+        let transcript = app.mail().agent_transcript();
+        transcript.last().map(String::as_str) == Some("note: Answering in another tab.")
+    });
+    let transcript = app.mail().agent_transcript();
+    assert_eq!(transcript[0], QUESTION, "{transcript:?}");
+    assert!(
+        transcript.iter().any(|line| line.starts_with("working: ")),
+        "{transcript:?}"
+    );
+    // The run isn't this tab's to stop.
+    assert!(!app.mail().agent_running());
+    assert_eq!(app.mail().agent_button("stop"), None);
+    assert_eq!(app.mail().agent_button("steps-stop"), None);
+    assert!(app.mail().agent_button("send").is_some());
+    // And what is typed here isn't sent into it.
+    type_now(&mut app, "and from Lena?");
+    assert_eq!(app.mail().agent_input(), "and from Lena?");
+    assert!(!app.mail().agent_can_send());
+    press_now(&mut app, Key::Enter, Modifiers::NONE);
+    app.harness.run_steps(10);
+    assert!(!app.mail().agent_running(), "Enter sent nothing");
+    assert_eq!(app.mail().agent_input(), "and from Lena?");
+    assert_eq!(stand_ins.started(), 1, "one run");
+    assert_eq!(
+        app.mail().agent_input_line(),
+        None,
+        "the transcript says why"
+    );
+
+    // The first tab stops it, and then this one says so and takes the question.
+    press_now(&mut app, Key::Num1, COMMAND);
+    assert_eq!(app.harness.state().active_tab(), 0);
+    app.run_until("the first tab's Stop", |app| {
+        app.mail().agent_button("stop").is_some()
+    });
+    app.click_now(button(&app, "stop"));
+    app.run_until("the run to stop", |app| !app.mail().agent_running());
+    stand_ins.wait_until_stopped();
+    app.settle();
+    app.press(Key::Num2, COMMAND);
+    assert_eq!(app.harness.state().active_tab(), 1);
+    app.run_until("the stopped answer", |app| {
+        let transcript = app.mail().agent_transcript();
+        transcript.last().map(String::as_str) == Some("buttons: Continue")
+    });
+    app.settle();
+    let transcript = app.mail().agent_transcript();
+    assert_eq!(
+        transcript[transcript.len() - 2..],
+        ["note: Stopped.", "buttons: Continue"],
+        "{transcript:?}"
+    );
+    assert!(app.mail().agent_can_send(), "the chat takes a question now");
+    stand_ins.plays(&Script::new().answer(NOTHING));
+    app.click(button(&app, "send"));
+    let transcript = app.mail().agent_transcript();
+    assert_eq!(
+        transcript[transcript.len() - 2..],
+        ["and from Lena?".to_owned(), format!("text: {NOTHING}")],
+        "{transcript:?}"
+    );
+    assert_eq!(stand_ins.started(), 2);
+}
+
+/// The mail on screen in an app started on a [`Device`].
+fn shown<'a>(app: &'a Harness<'_, App>) -> &'a exo::Mail {
+    app.state().mail().expect("an account's mail shows")
+}
+
+#[test]
+fn one_account_s_chats_are_never_shown_in_another_s_view() {
+    const LATER: &str = "what am I waiting on from Lena?";
+    let on_screen = |app: &App, email: &str| {
+        app.mail().is_some_and(|mail| {
+            mail.account().email() == email && !mail.inbox().threads().is_empty()
+        })
+    };
+    let answered = |app: &App| {
+        app.mail().is_some_and(|mail| {
+            !mail.agent_running()
+                && mail.agent_transcript().last().map(String::as_str)
+                    == Some(format!("text: {NOTHING}").as_str())
+        })
+    };
+    let device = Device::new("agent-two-accounts");
+    device.sign_in();
+    device.sign_in_as(Some(device::BEA));
+    let mut app = device.launch(device::approving());
+    device::run_until(&mut app, "Bea's inbox", |app| on_screen(app, device::BEA));
+    let stand_ins = support::ai::stand_ins(
+        &device.dir.join("ai"),
+        &device.server.url(),
+        device.runtime.handle().clone(),
+        app.ctx.clone(),
+        exo_ai::Tool::Claude,
+        exo_ai::tools::ASK_LIMIT,
+    );
+    stand_ins.plays(&Script::new().answer(NOTHING));
+    app.state_mut().set_ai(stand_ins.ai().clone());
+    device::settle(&mut app);
+
+    // Bea asks.
+    device::press(&mut app, Key::Num3);
+    device::settle(&mut app);
+    assert!(shown(&app).agent_open());
+    assert_eq!(shown(&app).agent_chats(), Vec::<String>::new());
+    device::type_text(&mut app, QUESTION);
+    device::press(&mut app, Key::Enter);
+    device::run_until(&mut app, "Bea's answer", answered);
+    device::settle(&mut app);
+    assert_eq!(shown(&app).agent_chats(), [TITLE]);
+    device::press(&mut app, Key::Escape);
+    device::press(&mut app, Key::Escape);
+    assert!(!shown(&app).agent_open());
+
+    // Maya's view has none of it, in its list or in its chat.
+    device::press_with(&mut app, Key::Num1, device::CTRL);
+    device::run_until(&mut app, "Maya's inbox", |app| {
+        on_screen(app, device::EMAIL)
+    });
+    device::settle(&mut app);
+    device::press(&mut app, Key::Num3);
+    device::settle(&mut app);
+    assert!(shown(&app).agent_open());
+    assert_eq!(shown(&app).agent_chats(), Vec::<String>::new());
+    assert_eq!(shown(&app).agent_title(), None);
+    assert_eq!(shown(&app).agent_transcript(), ["suggestions"]);
+    // And what Maya asks stays Maya's.
+    device::type_text(&mut app, LATER);
+    device::press(&mut app, Key::Enter);
+    device::run_until(&mut app, "Maya's answer", answered);
+    device::settle(&mut app);
+    assert_eq!(shown(&app).agent_chats(), [LATER]);
+    device::press(&mut app, Key::Escape);
+    device::press(&mut app, Key::Escape);
+
+    device::press_with(&mut app, Key::Num2, device::CTRL);
+    device::run_until(&mut app, "Bea's inbox", |app| on_screen(app, device::BEA));
+    device::settle(&mut app);
+    device::press(&mut app, Key::Num3);
+    device::settle(&mut app);
+    assert_eq!(shown(&app).agent_chats(), [TITLE]);
+    let transcript = shown(&app).agent_transcript();
+    assert!(!transcript.contains(&LATER.to_owned()), "{transcript:?}");
+}
+
+#[test]
 fn nothing_of_a_chat_is_logged() {
     support::logged::keep();
     let mut app = start("agent-unlogged");
@@ -1432,6 +2148,8 @@ fn nothing_of_a_chat_is_logged() {
     app.click(card(&app, &thread).center());
     app.key(Key::Num3);
     pick_for(&mut app, "Mulberry", "chat-delete");
+    assert!(app.mail().agent_prompt().is_some(), "Delete asks first");
+    app.key(Key::Enter);
     assert_eq!(app.mail().agent_chats(), Vec::<String>::new());
     // A run that fails says why to the user alone.
     stand_ins.plays(&Script::new().fail("The damson quota is used up"));

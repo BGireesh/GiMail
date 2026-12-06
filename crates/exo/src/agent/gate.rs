@@ -1,7 +1,7 @@
 //! What stands in the Agent view's place while the agent can't run.
 //!
-//! [`gate`] reads the app's AI settings and says which [`Gate`] applies, if any: AI isn't
-//! available on this Mac, AI is off, no AI tool is chosen, or what's chosen isn't Claude Code.
+//! [`gate`] reads the app's AI settings and says which [`Gate`] applies, if any: Email couldn't
+//! set AI up on this Mac, AI is off, no AI tool is chosen, or what's chosen isn't Claude Code.
 //! [`show`] draws its sentence in the middle of the view, with `Open AI settings` under it when
 //! the settings can fix it. While one applies the view has no chats and no input box, and
 //! nothing is started.
@@ -16,11 +16,16 @@ const LINE: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 14.0, 20.0)
 const GAP: f32 = 8.0;
 /// The button that opens the AI settings.
 const SETTINGS: &str = "Open AI settings";
+/// What the view says when the app has no AI settings: why, and the one thing that may help.
+const NO_SETTINGS: &str = "AI isn't available: Email couldn't tell who is signed in to this Mac. Reopen Email to try again.";
 
 /// Why the agent can't run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gate {
-    /// The app has no AI settings.
+    /// The app has no AI settings: when it opened, the Mac didn't say where the user's home
+    /// folder is or who the user is, and without both no AI tool can be found or run. Settings
+    /// has no AI page then, so there is nothing to open, and only opening Email again asks the
+    /// Mac again.
     NoSettings,
     /// The AI switch is off.
     Off,
@@ -34,7 +39,7 @@ impl Gate {
     /// What the view says in place of the chat.
     pub(crate) fn sentence(&self) -> String {
         match self {
-            Self::NoSettings => "AI isn't available on this Mac.".to_owned(),
+            Self::NoSettings => NO_SETTINGS.to_owned(),
             Self::Off => "AI is off.".to_owned(),
             Self::NothingChosen => "No AI tool is chosen.".to_owned(),
             Self::NeedsClaude(choice) => format!(
@@ -166,7 +171,11 @@ mod tests {
     fn without_ai_settings_the_gate_says_ai_isn_t_available() {
         let gate = gate(None).expect("gated");
         assert_eq!(gate, Gate::NoSettings);
-        assert_eq!(gate.sentence(), "AI isn't available on this Mac.");
+        assert_eq!(
+            gate.sentence(),
+            "AI isn't available: Email couldn't tell who is signed in to this Mac. \
+             Reopen Email to try again."
+        );
         assert_eq!(gate.button(), None, "there are no AI settings to open");
     }
 

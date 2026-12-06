@@ -13,7 +13,8 @@
 //! `markdown`, and a question is run and kept in `runs`, with what the run is told in `prompt`.
 //! The drawing is in `view`, with the list of chats in `chats_list`, the cards in `cards`, the
 //! steps line in `steps` and the input box in `input`: `view` reports what the user did, and
-//! [`Mail::agent_show`] carries it out.
+//! [`Mail::agent_show`] carries it out. Opening a link on the web and deleting a chat are asked
+//! about first ([`Prompt`]), in the app's alert, over the view.
 //!
 //! What the view shows is read from the account's store, off the frame: [`Mail::agent_tick`]
 //! asks for the list of chats, the messages of the chat that shows and a card for each thread
@@ -52,6 +53,7 @@ use exo_commands::Region;
 use exo_store::{Chat, ChatId, ChatMessage, ChatRole, ChatState, ThreadId};
 use jiff::civil::Date;
 
+pub(crate) use self::keys::Keys;
 use self::{
     chat::{Cards, Found, Shown},
     cite::Cite,
@@ -61,6 +63,19 @@ use crate::{
     Mail, calendar, commands, settings,
     tabs::{Route, View},
 };
+
+/// How many times in a row the chat that shows may fail to be read before the view says so and
+/// stops asking, until `Retry`.
+const READ_TRIES: u8 = 3;
+
+/// What the view says in place of a chat the store couldn't be read for.
+const UNREAD: &str = "Couldn't load this chat.";
+
+/// What the line under the input box says after a question couldn't be put in the store.
+const UNSAVED: &str = "That couldn't be saved. Try again.";
+
+/// What the line under the input box says while the chat that shows is being read.
+const LOADING: &str = "Loading this chat…";
 
 /// How often a chat is read again while its answer is being written by a run that isn't this
 /// page's: this account's other tab's.
@@ -120,7 +135,7 @@ struct Watched {
 }
 
 /// Something the Agent view does.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     /// `3`, the rail's third row, `Open Agent`: show the view.
     Open,
@@ -146,8 +161,19 @@ pub(crate) enum Action {
     TryAgain,
     /// The chats list's `Rename`: edit this chat's title in place.
     Rename(ChatId),
-    /// The chats list's `Delete`: delete this chat, stopping its run first.
+    /// The chats list's `Delete`: ask whether to delete this chat.
+    AskDelete(ChatId),
+    /// Delete this chat, stopping its run first: what the answer to [`Action::AskDelete`] does.
     Delete(ChatId),
+    /// A button of the view's prompt, by its place: `Open` or `Delete` is 0 and `Cancel` is 1.
+    Answer(usize),
+    /// An arrow key or Tab in the view's prompt: move its selection by this many buttons.
+    PromptSelect(isize),
+    /// A narrow window's `Chats`, and the palette's `Chats…`: show the list of chats over the
+    /// view, or put it away.
+    Chats,
+    /// `Retry`, under a chat that couldn't be read: read it again.
+    Retry,
     /// A thread card: open that conversation in Mail.
     OpenThread(ThreadId),
     /// An event card: open that event in the calendar.
@@ -163,6 +189,115 @@ pub(crate) enum Action {
     DropChip,
     /// A gate's or a failure's `Open AI settings`.
     OpenSettings,
+}
+
+/// Shows which action it is, and nothing it carries: a chat's id, a thread's, an event's key
+/// and a search's `Message-ID`s all say something of the user's mail.
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Open => "Open",
+            Self::Close => "Close",
+            Self::NewChat => "NewChat",
+            Self::Show(_) => "Show",
+            Self::Send => "Send",
+            Self::Stop => "Stop",
+            Self::FocusInput => "FocusInput",
+            Self::LeaveInput => "LeaveInput",
+            Self::Suggest(_) => "Suggest",
+            Self::Continue => "Continue",
+            Self::TryAgain => "TryAgain",
+            Self::Rename(_) => "Rename",
+            Self::AskDelete(_) => "AskDelete",
+            Self::Delete(_) => "Delete",
+            Self::Answer(_) => "Answer",
+            Self::PromptSelect(_) => "PromptSelect",
+            Self::Chats => "Chats",
+            Self::Retry => "Retry",
+            Self::OpenThread(_) => "OpenThread",
+            Self::OpenEvent { .. } => "OpenEvent",
+            Self::OpenAll(_) => "OpenAll",
+            Self::DropChip => "DropChip",
+            Self::OpenSettings => "OpenSettings",
+        })
+    }
+}
+
+/// What the view asks before it does something that can't be taken back, in the app's alert.
+enum Prompt {
+    /// A click on a link in an answer: whether to open this address in the browser.
+    OpenLink {
+        /// The address, whole.
+        url: String,
+        /// The selected button: `Open` is 0 and `Cancel` is 1.
+        selected: usize,
+    },
+    /// The chats list's `Delete`: whether to delete this chat.
+    DeleteChat {
+        /// The chat.
+        chat: ChatId,
+        /// Its title.
+        title: String,
+        /// The selected button: `Delete` is 0 and `Cancel` is 1.
+        selected: usize,
+    },
+}
+
+/// Shows which prompt it is and how long its text is, and no address or title.
+impl std::fmt::Debug for Prompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpenLink { url, selected } => f
+                .debug_struct("OpenLink")
+                .field("url", &url.chars().count())
+                .field("selected", selected)
+                .finish(),
+            Self::DeleteChat {
+                title, selected, ..
+            } => f
+                .debug_struct("DeleteChat")
+                .field("title", &title.chars().count())
+                .field("selected", selected)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl Prompt {
+    /// The link prompt's title and buttons.
+    const OPEN: (&'static str, [&'static str; 2]) = ("Open this link?", ["Open", "Cancel"]);
+    /// The delete prompt's title and buttons, and what it says under the chat's title.
+    const DELETE: (&'static str, [&'static str; 2]) = ("Delete this chat?", ["Delete", "Cancel"]);
+    const DELETE_TEXT: &'static str = "It can't be undone.";
+
+    /// The selected button.
+    fn selected(&self) -> usize {
+        match self {
+            Self::OpenLink { selected, .. } | Self::DeleteChat { selected, .. } => *selected,
+        }
+    }
+
+    /// Moves the selection by `step` buttons, round the two.
+    fn select(&mut self, step: isize) {
+        match self {
+            Self::OpenLink { selected, .. } | Self::DeleteChat { selected, .. } => {
+                *selected = exo_ui::Alert::move_selection(*selected, 2, step, true);
+            }
+        }
+    }
+
+    /// The prompt's title, its buttons, and the paragraphs of its text. The first paragraph is
+    /// the link's address or the chat's title, which may be one long word.
+    fn says(&self) -> (&'static str, [&'static str; 2], Vec<&str>) {
+        match self {
+            Self::OpenLink { url, .. } => (Self::OPEN.0, Self::OPEN.1, vec![url.as_str()]),
+            Self::DeleteChat { title, .. } => (
+                Self::DELETE.0,
+                Self::DELETE.1,
+                vec![title.as_str(), Self::DELETE_TEXT],
+            ),
+        }
+    }
 }
 
 /// The Agent view's state on a page.
@@ -211,6 +346,18 @@ pub(crate) struct Agent {
     left_behind: HashMap<String, Option<Seen>>,
     /// When the chat that shows may be asked for again, after the store couldn't be read.
     messages_retry: Option<Instant>,
+    /// How many times in a row the store couldn't be read for the chat that shows. At
+    /// [`READ_TRIES`] the view says so and asks no more, until `Retry`.
+    failed_reads: u8,
+    /// What the line under the input box says of a question that couldn't be put in the store,
+    /// until the next is sent or another chat shows.
+    unsent: Option<&'static str>,
+    /// What the view is asking, over itself: whether to open a link, or to delete a chat.
+    prompt: Option<Prompt>,
+    /// Raised whenever the chat that shows, its run or its cards may have changed.
+    stamp: u64,
+    /// The [`stamp`](Self::stamp) the chat's citations were last looked through at.
+    cited_at: Option<u64>,
     /// What the store said of the citations of the chat that shows.
     cards: Cards,
     /// Raised when `cards` is emptied, so an answer for another chat's citation is dropped.
@@ -255,10 +402,24 @@ impl Mail {
             Action::Close => self.agent_close(),
             Action::NewChat => {
                 self.agent_show_chat(None);
+                self.agent.unsent = None;
+                self.agent.view.put_list_away();
                 self.agent.input = true;
             }
-            // A chat the store doesn't have shows as a new one, once the store has said so.
-            Action::Show(chat) => self.agent_show_chat(Some(chat)),
+            // A chat the store doesn't have shows as a new one, once the store has said so. A
+            // narrow window's list of chats is put away once one is picked.
+            Action::Show(chat) => {
+                self.agent_show_chat(Some(chat));
+                self.agent.unsent = None;
+                self.agent.view.put_list_away();
+            }
+            Action::Chats => self.agent.view.toggle_list(),
+            Action::Retry => {
+                self.agent.failed_reads = 0;
+                self.agent.messages_retry = None;
+                self.agent.messages_asked = None;
+                self.agent.messages_version += 1;
+            }
             Action::FocusInput => {
                 self.agent.view.list.renaming = None;
                 self.agent.input = true;
@@ -273,29 +434,69 @@ impl Mail {
                 commands::Action::Settings(settings::Action::Open(settings::Dialog::Ai)),
                 now,
             ),
-            // What isn't sent stays typed.
+            // What isn't sent stays typed. What is sent shows: the transcript goes back to its
+            // end, wherever it was scrolled.
             Action::Send => {
                 let typed = self.agent.typed.clone();
-                if self.agent_send(&typed) {
+                if self.agent_send(&typed, true) {
                     self.agent.typed.clear();
+                    self.agent.view.follow();
                 }
             }
+            // A click on a prompt or a button took the keyboard from the box, as a click
+            // anywhere outside it does. It goes back, for the next question.
             Action::Suggest(at) => {
-                if let Some(prompt) = chat::SUGGESTIONS.get(at) {
-                    self.agent_send(prompt);
+                if let Some(prompt) = chat::SUGGESTIONS.get(at)
+                    && self.agent_send(prompt, false)
+                {
+                    self.agent.view.follow();
                 }
+                self.agent.input = true;
             }
             // Not with what the user is looking at: that belongs to the next question they
             // type, and stays for it.
             Action::Continue => {
-                self.agent_ask(runs::CONTINUE, Vec::new());
+                if self.agent_ask(runs::CONTINUE, Vec::new(), false) {
+                    self.agent.view.follow();
+                }
+                self.agent.input = true;
             }
             // The question is in the chat already, with the threads it went with.
             Action::TryAgain => {
-                self.agent_ask_again();
+                if self.agent_ask_again() {
+                    self.agent.view.follow();
+                }
+                self.agent.input = true;
             }
             Action::Stop => self.agent_stop(),
+            // Asked first, with the chat's title: a deleted chat can't be brought back.
+            Action::AskDelete(chat) => {
+                let title = self
+                    .agent
+                    .chats
+                    .iter()
+                    .find(|listed| listed.id == chat)
+                    .map(|listed| listed.title.clone());
+                if let Some(title) = title {
+                    self.agent.prompt = Some(Prompt::DeleteChat {
+                        chat,
+                        title,
+                        selected: 0,
+                    });
+                }
+            }
             Action::Delete(chat) => self.agent_delete(&chat),
+            Action::Answer(button) => match (self.agent.prompt.take(), button) {
+                (Some(Prompt::OpenLink { url, .. }), 0) => self.open_url(&url),
+                (Some(Prompt::DeleteChat { chat, .. }), 0) => self.agent_delete(&chat),
+                // `Cancel`, and an answer to a prompt that is gone.
+                _ => {}
+            },
+            Action::PromptSelect(step) => {
+                if let Some(prompt) = self.agent.prompt.as_mut() {
+                    prompt.select(step);
+                }
+            }
             Action::DropChip => self.agent.chip.clear(),
             // The title is edited in the chat's row, which has the keyboard until Enter or
             // Escape.
@@ -357,9 +558,12 @@ impl Mail {
         });
     }
 
-    /// Opens a link of an answer, as a click on a link in a mail does: a `mailto` address
-    /// starts a new message to it, and an address on the web opens in the browser. The link
-    /// is one an answer may have ([`markdown`]), so it is one of the two.
+    /// Takes a click on a link of an answer. A `mailto` address starts a new message to it, as
+    /// a click on one in a mail does, and the message shows who it is to before anything is
+    /// sent. An address on the web is asked about first, with the whole of it to read
+    /// ([`Prompt::OpenLink`]): what an answer says a link is and where the link goes are both
+    /// the agent's words, and the agent has read mail anyone may have sent. The link is one an
+    /// answer may have ([`markdown`]), so it is one of the two.
     fn agent_open_link(&mut self, url: &str) {
         if url
             .get(..7)
@@ -368,14 +572,19 @@ impl Mail {
             self.agent_close();
             self.compose_mailto(url, false);
         } else {
-            self.open_url(url);
+            // `Cancel` is selected, so Enter opens nothing.
+            self.agent.prompt = Some(Prompt::OpenLink {
+                url: url.to_owned(),
+                selected: 1,
+            });
         }
     }
 
     /// Sends `typed` with what the user was looking at, which then belongs to that question
-    /// and no later one. Returns whether it was sent.
-    fn agent_send(&mut self, typed: &str) -> bool {
-        let sent = self.agent_ask(typed, self.agent.chip.clone());
+    /// and no later one. `by_hand` is whether the user typed it, and not a prompt's row.
+    /// Returns whether it was sent.
+    fn agent_send(&mut self, typed: &str, by_hand: bool) -> bool {
+        let sent = self.agent_ask(typed, self.agent.chip.clone(), by_hand);
         if sent {
             self.agent.chip.clear();
         }
@@ -423,6 +632,8 @@ impl Mail {
         self.agent.polled = None;
         self.agent.watched = None;
         self.agent.messages_retry = None;
+        self.agent.failed_reads = 0;
+        self.agent.stamp += 1;
         self.agent.cards.clear();
         self.agent.cards_version += 1;
         self.agent.looking.clear();
@@ -438,9 +649,27 @@ impl Mail {
         }
     }
 
-    /// The chat that shows, as the blocks the view draws. Empty while a chat is being read.
+    /// Whether the chat that shows is a stored one whose messages haven't been read yet.
+    fn agent_unread(&self) -> bool {
+        self.agent.chat.is_some() && self.agent.held != self.agent.chat
+    }
+
+    /// Whether the store couldn't be read for the chat that shows, [`READ_TRIES`] times in a
+    /// row, and isn't asked again until `Retry`.
+    fn agent_unreadable(&self) -> bool {
+        self.agent_unread() && self.agent.failed_reads >= READ_TRIES
+    }
+
+    /// The chat that shows, as the blocks the view draws. Empty while a chat is being read, and
+    /// for one that couldn't be read a line that says so over `Retry`.
     pub(crate) fn agent_shown(&self) -> Vec<Shown> {
-        if self.agent.chat.is_some() && self.agent.held != self.agent.chat {
+        if self.agent_unreadable() {
+            return vec![
+                Shown::Note(UNREAD.to_owned()),
+                Shown::Buttons(vec![("Retry", Action::Retry)]),
+            ];
+        }
+        if self.agent_unread() {
             return Vec::new();
         }
         let (messages, cards) = (self.agent_messages(), &self.agent.cards);
@@ -509,6 +738,9 @@ impl Mail {
         let Some(chat) = self.agent.chat.clone() else {
             return;
         };
+        if self.agent_unreadable() {
+            return;
+        }
         if self.agent_watch_theirs() {
             if self.agent.polled.is_none_or(|at| at.elapsed() >= POLL) {
                 self.agent.polled = Some(Instant::now());
@@ -593,8 +825,10 @@ impl Mail {
     }
 
     /// Takes in that the store couldn't be read for `chat`: when that read is still the one
-    /// wanted, it is asked for again a [`POLL`] from now, so a chat is never left unread.
-    fn agent_messages_failed(&mut self, chat: &ChatId, version: u64) {
+    /// wanted, it is asked for again a [`POLL`] from now. After [`READ_TRIES`] in a row the
+    /// view says the chat couldn't be loaded and offers `Retry`, so a chat is never left
+    /// looking as if it were still on its way.
+    pub(super) fn agent_messages_failed(&mut self, chat: &ChatId, version: u64) {
         let wanted = self
             .agent
             .messages_asked
@@ -603,6 +837,7 @@ impl Mail {
         if wanted {
             self.agent.messages_asked = None;
             self.agent.messages_retry = Some(Instant::now() + POLL);
+            self.agent.failed_reads = self.agent.failed_reads.saturating_add(1);
         }
     }
 
@@ -619,6 +854,8 @@ impl Mail {
         if self.agent.chat.as_ref() != Some(chat) || self.agent.messages_version != version {
             return;
         }
+        self.agent.failed_reads = 0;
+        self.agent.stamp += 1;
         match found {
             Some(mut messages) => {
                 for message in &mut messages {
@@ -645,8 +882,14 @@ impl Mail {
     }
 
     /// Asks the store about each citation of the chat that shows that it hasn't been asked
-    /// about: the answers', the run's so far, and the thread a question was sent with.
+    /// about: the answers', the run's so far, and the thread a question was sent with. The
+    /// chat is looked through only when it, its run or its cards have changed since it last
+    /// was ([`Agent::stamp`]): an answer may be a megabyte, and most frames change nothing.
     fn agent_read_cards(&mut self) {
+        if self.agent.cited_at == Some(self.agent.stamp) {
+            return;
+        }
+        self.agent.cited_at = Some(self.agent.stamp);
         let wanted: Vec<Cite> = chat::cited(self.agent_messages(), self.agent_live())
             .into_iter()
             .filter(|cite| !self.agent.cards.knows(cite) && !self.agent.looking.contains(cite))
@@ -683,6 +926,8 @@ impl Mail {
         }
         self.agent.looking.remove(&cite);
         self.agent.cards.set(cite, found);
+        // One that couldn't be read is asked about again.
+        self.agent.stamp += 1;
     }
 
     /// Asks the store, once, which AI choice the user was last told mail is sent to.
@@ -712,18 +957,51 @@ impl Mail {
     pub(crate) fn agent_close(&mut self) {
         self.agent.open = false;
         self.agent.input = false;
+        self.agent.prompt = None;
     }
 
-    /// The region the Agent view gives the keyboard to while it's up: its input box while that
-    /// has it, else the view itself.
+    /// The region the Agent view gives the keyboard to while it's up: its prompt while it asks
+    /// something, its input box while that has the keyboard, else the view itself. While the
+    /// agent can't run there is no box, so the view has it: `1`, `2` and one Escape leave.
     pub(crate) fn agent_region(&self) -> Option<Region> {
+        if !self.agent.open {
+            return None;
+        }
+        if self.agent.prompt.is_some() {
+            return Some(Region::Alert);
+        }
         // A title being edited has the keyboard as the box has it: every key types.
-        let typing = self.agent.input || self.agent.view.list.renaming.is_some();
-        self.agent.open.then_some(if typing {
+        let typing = (self.agent.input || self.agent.view.list.renaming.is_some())
+            && gate::gate(self.ai.as_ref()).is_none();
+        Some(if typing {
             Region::AgentInput
         } else {
             Region::Agent
         })
+    }
+
+    /// What the Agent view's keys are bound for this frame ([`keys::register`]). `prompt` is
+    /// whether the view's own prompt is what has the keyboard, with nothing of the app's over
+    /// it.
+    pub(crate) fn agent_keys(&self, compose: bool, prompt: bool) -> Keys {
+        Keys {
+            open: self.agent.open,
+            compose,
+            // While a chat's title is being edited, Escape leaves the title and stops nothing.
+            running: self.agent_running() && self.agent.view.list.renaming.is_none(),
+            prompt: self
+                .agent
+                .prompt
+                .as_ref()
+                .filter(|_| prompt)
+                .map(Prompt::selected),
+            narrow: self.agent.view.narrow && gate::gate(self.ai.as_ref()).is_none(),
+        }
+    }
+
+    /// Whether the Agent view is asking something in its prompt.
+    pub(crate) fn agent_asking(&self) -> bool {
+        self.agent.open && self.agent.prompt.is_some()
     }
 
     /// Whether the Agent view is up.
@@ -745,7 +1023,7 @@ impl Mail {
             return false;
         }
         self.agent.chats_read != Some(self.agent.chats_version)
-            || (self.agent.chat.is_some() && self.agent.held != self.agent.chat)
+            || (self.agent_unread() && !self.agent_unreadable())
             || !self.agent.looking.is_empty()
             || self.agent.notice.is_none()
     }
@@ -866,16 +1144,46 @@ impl Mail {
         self.agent.typed.clone()
     }
 
+    /// What the line under the input box said last frame, if there was one (for tests): that
+    /// the chat is being read, that a question couldn't be saved, or how long what is typed is.
+    pub fn agent_input_line(&self) -> Option<String> {
+        self.agent.view.input.said.clone()
+    }
+
+    /// Whether the send button was drawn last frame as one a click sends with (for tests).
+    pub fn agent_can_send(&self) -> bool {
+        self.agent.view.input.lit
+    }
+
+    /// What the view's prompt asks, if it is up (for tests): its title, and its text with a
+    /// line to a paragraph.
+    pub fn agent_prompt(&self) -> Option<(String, String)> {
+        let prompt = self.agent.prompt.as_ref().filter(|_| self.agent.open)?;
+        let (title, _, paragraphs) = prompt.says();
+        Some((title.to_owned(), paragraphs.join("\n")))
+    }
+
+    /// The address of the link the pointer was on last frame (for tests), which the view shows
+    /// at its bottom left.
+    pub fn agent_hovered_link(&self) -> Option<String> {
+        self.agent.view.hovered.clone()
+    }
+
+    /// The transcript's text as it is laid out, a piece to a string, in no order (for tests).
+    pub fn agent_laid_out(&self) -> Vec<String> {
+        self.agent.view.laid_out()
+    }
+
     /// How tall the input box was drawn last frame (for tests).
     pub fn agent_input_height(&self) -> f32 {
         self.agent.view.input.height
     }
 
     /// Where the view's button called `name` was drawn last frame, if it was (for tests):
-    /// `send` or `stop`, `input`, `new-chat`, `chip-x`, `notice-settings`, `suggest-N`,
-    /// `steps-N` and `steps-stop`, `open-all`, `continue`, `try-again`, `open-ai-settings`,
-    /// `chat-N` and `chat-menu-N` for the Nth chat of the list, and the open menu's
-    /// `chat-rename` and `chat-delete`.
+    /// `send` or `stop`, `input`, `new-chat`, `chats` in a narrow window, `chip-x`,
+    /// `notice-settings`, `suggest-N`, `steps-N` and `steps-stop`, `open-all`, `continue`,
+    /// `try-again`, `retry`, `open-ai-settings`, `chat-N` and `chat-menu-N` for the Nth chat of
+    /// the list, and the open menu's `chat-rename` and `chat-delete`.
     pub fn agent_button(&self, name: &str) -> Option<Rect> {
         let buttons = &self.agent.view.buttons;
         buttons
@@ -909,8 +1217,8 @@ impl Mail {
             .map(|(_, rect)| *rect)
     }
 
-    /// Whether the list of chats was drawn last frame: the window is wide enough for it (for
-    /// tests).
+    /// Whether the list of chats was drawn last frame: the window is wide enough for it, or it
+    /// was asked for over a narrow one (for tests).
     pub fn agent_chats_listed(&self) -> bool {
         self.agent.view.listed
     }
@@ -935,8 +1243,8 @@ impl Mail {
     /// up, on its own layer, which takes the pointer from the page under it. While the agent
     /// can't run this draws the gate and nothing else, and nothing is started or read: a run
     /// that was under way is ended, whether the view is up or not. Otherwise it draws the
-    /// chats, the transcript and the input box ([`view::show`]), and carries out what the user
-    /// did in them.
+    /// chats, the transcript and the input box ([`view::show`]), and its prompt over them when
+    /// it asks something, and carries out what the user did in them.
     pub(crate) fn agent_show(&mut self, ui: &mut egui::Ui, rect: Rect) {
         self.agent.gate_button = None;
         let gate = gate::gate(self.ai.as_ref());
@@ -948,6 +1256,7 @@ impl Mail {
             self.agent.new_run = None;
             self.agent.messages_version += 1;
             self.agent.chats_version += 1;
+            self.agent.stamp += 1;
         }
         if !self.agent.open {
             return;
@@ -968,6 +1277,23 @@ impl Mail {
         let (chip, notice) = (self.agent_chip(), self.agent_notice());
         let last_question = self.agent_last_question();
         let running = self.agent_live().is_some();
+        // Nothing is sent in a chat that is still being read, that couldn't be, or whose answer
+        // another tab's run is writing. The transcript says the last two itself.
+        let unread = self.agent_unread();
+        let elsewhere = shown.iter().any(|block| {
+            matches!(
+                block,
+                Shown::Steps {
+                    elsewhere: true,
+                    ..
+                }
+            )
+        });
+        let says = if unread && !self.agent_unreadable() {
+            Some(LOADING)
+        } else {
+            self.agent.unsent
+        };
         let mut state = std::mem::take(&mut self.agent.view);
         let mut typed = std::mem::take(&mut self.agent.typed);
         let mut did = Vec::new();
@@ -996,8 +1322,11 @@ impl Mail {
                     chats: &self.agent.chats,
                     chat: self.agent.chat.as_ref(),
                     running,
+                    cannot_send: unread || elsewhere,
+                    says,
                     typing: self.agent.input && keys && !renaming,
                     reading: keys && !self.agent.input && !renaming,
+                    renaming,
                     keys,
                     chip: chip.as_deref(),
                     notice: notice.as_deref(),
@@ -1008,11 +1337,10 @@ impl Mail {
                 did = view::show(ui, rect, &mut state, &mut typed, &frame);
             });
         if gate.is_some() {
-            // Nothing of the view is drawn under a gate, so nothing of it takes a click.
-            state.buttons.clear();
-            state.cards.clear();
-            state.links.clear();
-            state.list.renaming = None;
+            // Nothing of the view is drawn under a gate, so nothing of it takes a click, and
+            // it asks nothing.
+            state.under_gate();
+            self.agent.prompt = None;
         }
         self.agent.view = state;
         self.agent.typed = typed;
@@ -1020,12 +1348,25 @@ impl Mail {
         if button.is_some_and(|(_, clicked)| clicked) {
             self.agent_run(Action::OpenSettings, now);
         }
+        // The prompt, over the view and under whatever of the app's is over that. One a click
+        // raised this frame is drawn from the next, so the click that raised it can't answer
+        // it.
+        let answered = self.agent.prompt.as_ref().and_then(|prompt| {
+            let (title, buttons, paragraphs) = prompt.says();
+            // The window under the tab strip, which the alert is in the middle of.
+            let window = ctx.content_rect();
+            let area = Rect::from_min_max(egui::pos2(window.left(), rect.top()), window.max);
+            view::prompt(&ctx, area, title, &buttons, prompt.selected(), &paragraphs)
+        });
         for done in did {
             match done {
                 view::Did::Run(action) => self.agent_run(action, now),
                 view::Did::Link(url) => self.agent_open_link(&url),
                 view::Did::Renamed(chat, title) => self.agent_rename(chat, title),
             }
+        }
+        if let Some(button) = answered {
+            self.agent_run(Action::Answer(button), now);
         }
     }
 }
