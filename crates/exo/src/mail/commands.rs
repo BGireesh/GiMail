@@ -98,11 +98,9 @@ impl Mail {
         self.register_calendar_compose_and_snippet_commands(in_folder, actionable_count);
         self.register_overlay_commands(ctx, in_folder, region);
         // Last, so in the Agent view its keys win.
-        agent::register(
-            &mut self.commands,
-            self.agent_open(),
-            self.compose.focused().is_some(),
-        );
+        let open = self.agent_open();
+        let composing = self.compose.focused().is_some();
+        agent::register(&mut self.commands, open, composing);
     }
 
     fn register_settings_commands(&mut self, ctx: &egui::Context) {

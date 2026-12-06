@@ -595,3 +595,46 @@ async fn the_notice_is_remembered() {
         "the next launch knows the user was told"
     );
 }
+
+#[tokio::test]
+async fn a_message_that_has_ended_is_left_as_it_ended() {
+    let harness = Harness::synced().await;
+    let store = &harness.store;
+    let chat = create(store, "Renewals to answer", 0).await;
+    add(store, &chat.id, question("which renewals are waiting?"), 1).await;
+    let answered = add(store, &chat.id, answer(""), 1).await;
+    store
+        .set_chat_text(&answered.id, "Two renewals")
+        .await
+        .expect("writes");
+    store
+        .finish_chat_message(
+            &answered.id,
+            ChatState::Stopped,
+            "Two renewals",
+            None,
+            at(2),
+        )
+        .await
+        .expect("stops");
+
+    // What a run that was stopped a moment too late still has to say.
+    store
+        .set_chat_text(&answered.id, "Two renewals are waiting on you")
+        .await
+        .expect("is ignored");
+    store
+        .finish_chat_message(
+            &answered.id,
+            ChatState::Done,
+            "Two renewals are waiting on you.",
+            None,
+            at(3),
+        )
+        .await
+        .expect("is ignored");
+
+    let stored = messages(store, &chat.id).await;
+    assert_eq!(stored[1].state, ChatState::Stopped, "the first ending wins");
+    assert_eq!(stored[1].text, "Two renewals");
+}

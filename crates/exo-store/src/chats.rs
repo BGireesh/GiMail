@@ -485,13 +485,22 @@ impl Store {
     }
 
     /// Replaces what message `message` says, as an answer's text arrives. A message that is gone
-    /// (its chat was deleted) is left gone.
+    /// (its chat was deleted) is left gone, and one that has ended is left as it ended, so a
+    /// late write from a stopped run changes nothing.
     ///
     /// # Errors
     /// On database failures.
     pub async fn set_chat_text(&self, message: &str, text: &str) -> Result<()> {
         let mut db = self.inner.db.clone();
         let mut write = self.inner.begin(&mut db).await?;
+        let running = AgentMessageRow::filter_by_id(message)
+            .first()
+            .exec(write.exec())
+            .await?
+            .is_some_and(|row| row.state == ChatState::Running.as_str());
+        if !running {
+            return write.commit().await;
+        }
         AgentMessageRow::filter_by_id(message)
             .update()
             .text(text)
@@ -502,7 +511,8 @@ impl Store {
 
     /// Ends message `message` at `now`: how it ended, what it says in the end, and the note
     /// under it (why the run failed, when it did). Its chat moves to the top of
-    /// [`chats`](Self::chats). A message that is gone (its chat was deleted) is left gone.
+    /// [`chats`](Self::chats). A message that is gone (its chat was deleted) is left gone, and
+    /// one that has already ended is left as it ended: the first ending wins.
     ///
     /// # Errors
     /// On database failures.
@@ -523,6 +533,9 @@ impl Store {
         else {
             return write.commit().await;
         };
+        if row.state != ChatState::Running.as_str() {
+            return write.commit().await;
+        }
         AgentMessageRow::filter_by_id(message)
             .update()
             .state(state.as_str())

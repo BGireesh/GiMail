@@ -443,7 +443,10 @@ async fn chats_survive_clear_cache() {
         .await
         .expect("clears");
     let store = support::open(&server, dir.path()).await;
-    assert_eq!(store.chats().await.expect("lists"), [chat.clone()]);
+    assert_eq!(
+        store.chats().await.expect("lists"),
+        std::slice::from_ref(&chat)
+    );
     let messages = store
         .chat_messages(&chat.id)
         .await
