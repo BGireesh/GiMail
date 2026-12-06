@@ -48,7 +48,7 @@ const SEND_GAP: f32 = 4.0;
 /// The chip's `×`: its box's side.
 const CLOSE: f32 = 16.0;
 /// What the empty box says.
-const HINT: &str = "Ask about your mail or hand over a job…";
+const HINT: &str = "Ask about your mail and calendar…";
 /// The notice's link.
 const SETTINGS: &str = "Settings";
 /// How many characters short of the most a question may have the count of them starts to show.

@@ -2214,7 +2214,8 @@ async fn days_with_nothing_stored_are_not_called_free() {
             note.contains("no_events_stored") && note.contains("hasn't loaded"),
             "{name}: {note}"
         );
-        assert!(result.cut_short, "{name}");
+        // Nothing was left out that `continue` would bring, so the chat adds no note of its own.
+        assert!(!result.cut_short, "{name}");
     }
     // A day with events stored has no such flag.
     for name in ["free_time", "list_events"] {

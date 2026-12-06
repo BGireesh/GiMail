@@ -8,7 +8,7 @@
 //! Nothing is fetched, and only the days the calendar has loaded are stored. The store keeps no
 //! record of which days those are, so a day with no stored event at all is either empty or not
 //! loaded, and nothing here can tell which. `list_events` and `free_time` name those days
-//! (`no_events_stored`, [`empty_days`]) with a note, and mark the result as cut short.
+//! (`no_events_stored`, [`empty_days`]) with a note for the answer to pass on.
 //!
 //! "Me" on a calendar is the account the calendar is read through ([`Calendars`]), as in the
 //! week view: on a second calendar account's calendar it is that account's address, not the
@@ -230,10 +230,10 @@ pub(super) fn empty_days(
     empty
 }
 
-/// Says in `data` that `days` have no stored event, when there are any. Returns whether it did.
-fn flag_empty_days(data: &mut Value, days: &[Date]) -> bool {
+/// Says in `data` that `days` have no stored event, when there are any.
+fn flag_empty_days(data: &mut Value, days: &[Date]) {
     if days.is_empty() {
-        return false;
+        return;
     }
     let listed: Vec<String> = days
         .iter()
@@ -241,7 +241,6 @@ fn flag_empty_days(data: &mut Value, days: &[Date]) -> bool {
         .collect();
     data["no_events_stored"] = json!(listed);
     data["note"] = json!(NOT_SURE);
-    true
 }
 
 /// `stored` as the calendar shows it, which is where its key and title come from.
@@ -349,12 +348,11 @@ pub(super) async fn list_events(toolbox: &Toolbox, arguments: &Value) -> Outcome
         "timezone": zone_name(toolbox.zone()),
     });
     // The days nothing is stored for, whatever was asked for of their events.
-    let unsure = if read.is_empty() {
+    if read.is_empty() {
         data["note"] = json!(NO_CALENDARS);
-        false
     } else {
-        flag_empty_days(&mut data, &empty_days(&stored, from, to, toolbox.zone()))
-    };
+        flag_empty_days(&mut data, &empty_days(&stored, from, to, toolbox.zone()));
+    }
     if fit_list(&mut data, "events") {
         truncated = true;
         data["truncated"] = json!(true);
@@ -363,7 +361,9 @@ pub(super) async fn list_events(toolbox: &Toolbox, arguments: &Value) -> Outcome
     Ok(Found {
         data,
         summary: count(found, "event"),
-        cut_short: truncated || unsure,
+        // Days with nothing stored are for the answer to mention (the note says how), not
+        // results that asking again would bring.
+        cut_short: truncated,
     })
 }
 
@@ -608,7 +608,7 @@ pub(super) async fn free_time(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     if read.is_empty() {
         data["note"] = json!(NO_CALENDARS);
     }
-    let unsure = flag_empty_days(&mut data, &unsure);
+    flag_empty_days(&mut data, &unsure);
     if fit_list(&mut data, "free") {
         more = true;
         data["more"] = json!(true);
@@ -617,6 +617,6 @@ pub(super) async fn free_time(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     Ok(Found {
         data,
         summary: count(found, "free slot"),
-        cut_short: more || unsure,
+        cut_short: more,
     })
 }
