@@ -3,7 +3,10 @@
 
 use crate::support;
 
-use exo_store::{Mutation, ThreadId, Waiting, WaitingPage, WaitingQuery};
+use exo_store::{
+    Address, Draft, DraftAction, DraftRecord, ListId, Mutation, ThreadId, Waiting, WaitingPage,
+    WaitingQuery,
+};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use support::{ACCOUNT, Harness};
@@ -343,4 +346,355 @@ async fn a_store_with_no_mail_yet_says_it_looked_at_none() {
             page.since
         );
     }
+}
+
+/// What to ask for when nothing is to be left out for being a newsletter or done.
+fn query_for_all(who: Waiting) -> WaitingQuery {
+    WaitingQuery {
+        include_bulk: true,
+        include_done: true,
+        ..query(who)
+    }
+}
+
+/// A reply to `thread`'s last message, saying `body` to `to`, as compose saves it before it is
+/// sent.
+async fn reply_draft(harness: &Harness, thread: &ThreadId, to: Address, body: &str) -> Draft {
+    let detail = harness
+        .store
+        .thread(thread)
+        .await
+        .expect("reads")
+        .expect("stored");
+    let last = detail
+        .messages
+        .iter()
+        .rev()
+        .find(|message| !message.is_draft())
+        .expect("a message");
+    let from = Address::new("Maya Okafor", ACCOUNT);
+    let subject = gmail::mime::reply_subject(&detail.subject);
+    let references: Vec<String> = last
+        .references
+        .iter()
+        .cloned()
+        .chain(last.rfc822_id.clone())
+        .collect();
+    let email = gmail::mime::Email {
+        from: Some(from.clone()),
+        to: vec![to.clone()],
+        subject: subject.clone(),
+        html: Some(format!("<div>{body}</div>")),
+        text: Some(body.into()),
+        message_id: Some("seats.reply@exo".into()),
+        in_reply_to: last.rfc822_id.clone(),
+        references: references.clone(),
+        ..gmail::mime::Email::default()
+    };
+    Draft {
+        id: "draft00000000000017".into(),
+        thread: Some(thread.clone()),
+        adopted: None,
+        record: DraftRecord {
+            action: DraftAction::Reply,
+            from: Some(from),
+            to: vec![to],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject,
+            body: body.into(),
+            quoted_content: None,
+            quoted_inlined: false,
+            in_reply_to: Some(last.id.clone()),
+            in_reply_to_rfc822: last.rfc822_id.clone(),
+            references,
+            rfc822_id: "seats.reply@exo".into(),
+            fingerprint: String::new(),
+            attachments: Vec::new(),
+            send_later: None,
+            reminder: None,
+        },
+        raw: String::from_utf8(email.to_rfc822()).expect("MIME is ASCII"),
+        complete: true,
+        sending: false,
+    }
+}
+
+#[tokio::test]
+async fn a_reply_i_drafted_and_never_sent_leaves_the_thread_waiting_on_me() {
+    let Mail { harness, figma } = mail().await;
+    let draft = reply_draft(
+        &harness,
+        &figma,
+        Address::new("Figma", "billing@figma.com"),
+        "Please drop us to 12 seats before the renewal.",
+    )
+    .await;
+    harness.store.save_draft(draft).await.expect("saves");
+    harness.store.push_drafts().await.expect("pushes");
+    let row = harness
+        .summary(&ListId::Inbox, &figma)
+        .await
+        .expect("still in the inbox");
+    assert_eq!(row.drafts, 1, "the thread has the draft now");
+
+    let page = waiting(&harness, query(Waiting::OnMe)).await;
+    assert_eq!(
+        subjects(&page),
+        ["Re: lease renewal", "Your plan renews Dec 14"],
+        "Figma is still waiting, by its own message"
+    );
+    let thread = &page.threads[1];
+    assert_eq!(thread.id, figma);
+    assert_eq!(thread.messages, 1, "the draft isn't counted");
+    assert_eq!(
+        thread.last_from.as_ref().map(|from| from.email.as_str()),
+        Some("billing@figma.com")
+    );
+    assert!(
+        (at(0)..at(1)).contains(&thread.last_date),
+        "when Figma wrote, not when the draft was saved: {}",
+        thread.last_date
+    );
+
+    // A reply that wasn't sent leaves nobody waiting on Figma.
+    let page = waiting(&harness, query(Waiting::OnThem)).await;
+    assert_eq!(subjects(&page), ["Re: Renewal quote attached"]);
+}
+
+#[tokio::test]
+async fn mail_in_trash_or_spam_waits_on_nobody() {
+    let Mail { harness, .. } = mail().await;
+    let dock = deliver(
+        &harness,
+        7,
+        json!({
+            "from": "Hana Sato <hana@northwindfreight.com>",
+            "subject": "Dock schedule for January",
+            "text": "Hi Maya, can you confirm dock 4 for the week of the 12th?",
+        }),
+    )
+    .await;
+    let prize = deliver(
+        &harness,
+        8,
+        json!({
+            "from": "Account Desk <desk@kessler-renewals.biz>",
+            "subject": "Final notice: your domain renewal failed",
+            "text": "Reply with your card details today to keep brightmoor.co.",
+        }),
+    )
+    .await;
+    harness.sync_all().await;
+    let before = [
+        "Final notice: your domain renewal failed",
+        "Dock schedule for January",
+        "Re: lease renewal",
+        "Your plan renews Dec 14",
+    ];
+    assert_eq!(
+        subjects(&waiting(&harness, query(Waiting::OnMe)).await),
+        before,
+        "both wait on the user as they arrive"
+    );
+
+    harness
+        .store
+        .apply(std::slice::from_ref(&dock), Mutation::Trash)
+        .await
+        .expect("trashes");
+    harness
+        .store
+        .apply(std::slice::from_ref(&prize), Mutation::Spam)
+        .await
+        .expect("marks as spam");
+    assert!(harness.ids(&ListId::Trash).await.contains(dock.as_str()));
+    assert!(harness.ids(&ListId::Spam).await.contains(prize.as_str()));
+    assert_eq!(
+        subjects(&waiting(&harness, query(Waiting::OnMe)).await),
+        before[2..]
+    );
+    // Not for the asking either: they aren't done, they are gone.
+    assert_eq!(
+        subjects(&waiting(&harness, query_for_all(Waiting::OnMe)).await),
+        [
+            "[brightmoor/atlas] Renew the staging certificate (#482)",
+            "This week at Brightmoor",
+            "Re: lease renewal",
+            "Your plan renews Dec 14"
+        ]
+    );
+
+    // Nor does mail the user sent and then threw away wait on anybody.
+    let sent = waiting(&harness, query(Waiting::OnThem)).await;
+    assert_eq!(subjects(&sent), ["Re: Renewal quote attached"]);
+    harness
+        .store
+        .apply(std::slice::from_ref(&sent.threads[0].id), Mutation::Trash)
+        .await
+        .expect("trashes");
+    let page = waiting(&harness, query_for_all(Waiting::OnThem)).await;
+    assert!(page.threads.is_empty(), "{:?}", subjects(&page));
+}
+
+#[tokio::test]
+async fn a_muted_thread_waits_on_nobody() {
+    let Mail { harness, figma } = mail().await;
+    harness
+        .store
+        .apply(std::slice::from_ref(&figma), Mutation::Mute)
+        .await
+        .expect("mutes");
+    assert!(harness.ids(&ListId::Muted).await.contains(figma.as_str()));
+    // Muting takes a thread out of the inbox, so it is asked for with the done threads too.
+    let page = waiting(
+        &harness,
+        WaitingQuery {
+            include_done: true,
+            ..query(Waiting::OnMe)
+        },
+    )
+    .await;
+    assert_eq!(subjects(&page), ["Re: lease renewal"]);
+
+    let sent = waiting(&harness, query(Waiting::OnThem)).await;
+    assert_eq!(subjects(&sent), ["Re: Renewal quote attached"]);
+    harness
+        .store
+        .apply(std::slice::from_ref(&sent.threads[0].id), Mutation::Mute)
+        .await
+        .expect("mutes");
+    let page = waiting(&harness, query_for_all(Waiting::OnThem)).await;
+    assert!(page.threads.is_empty(), "{:?}", subjects(&page));
+}
+
+#[tokio::test]
+async fn mail_waits_on_me_only_when_it_names_me_in_to_or_cc() {
+    let Mail { harness, .. } = mail().await;
+    // To the facilities list, which reaches the user without naming them.
+    deliver(
+        &harness,
+        7,
+        json!({
+            "from": "Hana Sato <hana@northwindfreight.com>",
+            "to": ["Brightmoor Facilities <facilities@brightmoor.co>"],
+            "subject": "Dock schedule for January",
+            "text": "Can someone confirm dock 4 for the week of the 12th?",
+        }),
+    )
+    .await;
+    // A copy the sender hid: the user is its Bcc.
+    let addendum = gmail::mime::Email {
+        from: Some(gmail::mime::Mailbox::new(
+            "Tomas Reyes",
+            "tomas@harborlightlegal.com",
+        )),
+        to: vec![gmail::mime::Mailbox::new(
+            "Lena Ortiz",
+            "lena@ortizproperty.com",
+        )],
+        bcc: vec![gmail::mime::Mailbox::new("Maya Okafor", ACCOUNT)],
+        subject: "Lease addendum, signed copy".into(),
+        text: Some("Lena, the countersigned addendum is attached. Can you file it?".into()),
+        ..gmail::mime::Email::default()
+    };
+    deliver(
+        &harness,
+        8,
+        json!({ "raw": gmail::wire::encode_base64url(&addendum.to_rfc822()) }),
+    )
+    .await;
+    // To someone else, with the user copied.
+    deliver(
+        &harness,
+        9,
+        json!({
+            "from": "Priya Raman <priya@brightmoor.co>",
+            "to": ["Lena Ortiz <lena@ortizproperty.com>"],
+            "cc": [format!("Maya Okafor <{ACCOUNT}>")],
+            "subject": "Walkthrough on the 12th",
+            "text": "Lena, does 10am work? Maya, can you bring the floor plan?",
+        }),
+    )
+    .await;
+    harness.sync_all().await;
+
+    let page = waiting(&harness, query(Waiting::OnMe)).await;
+    assert_eq!(
+        subjects(&page),
+        [
+            "Walkthrough on the 12th",
+            "Re: lease renewal",
+            "Your plan renews Dec 14"
+        ],
+        "a Cc waits on the user, and a Bcc or a list's address doesn't"
+    );
+    let page = waiting(&harness, query_for_all(Waiting::OnMe)).await;
+    for unnamed in ["Dock schedule for January", "Lease addendum, signed copy"] {
+        assert!(
+            !subjects(&page).contains(&unnamed),
+            "{unnamed} doesn't name the user: {:?}",
+            subjects(&page)
+        );
+    }
+    // Nor does mail from someone else wait on them.
+    let page = waiting(&harness, query_for_all(Waiting::OnThem)).await;
+    assert_eq!(subjects(&page), ["Re: Renewal quote attached"]);
+}
+
+#[tokio::test]
+async fn waiting_looks_no_further_back_than_the_mail_it_has() {
+    let Mail { harness, .. } = mail().await;
+    // Three months back, of which All Mail's pass has stored the last one.
+    let asked = at(-90 * 24 * 60);
+    let far_back = WaitingQuery {
+        since: asked,
+        ..query(Waiting::OnMe)
+    };
+    let page = waiting(&harness, far_back).await;
+    assert!(
+        page.since > asked,
+        "it says how far back it looked: {}",
+        page.since
+    );
+    assert!(
+        page.since < at(-60),
+        "which is all the mail it has: {}",
+        page.since
+    );
+    assert_eq!(
+        subjects(&page)[..2],
+        ["Re: lease renewal", "Your plan renews Dec 14"],
+        "the newest first"
+    );
+    for thread in &page.threads {
+        assert!(
+            thread.last_date >= page.since,
+            "nothing older than it looked: {}",
+            thread.last_date
+        );
+    }
+    let sent = waiting(
+        &harness,
+        WaitingQuery {
+            since: asked,
+            ..query(Waiting::OnThem)
+        },
+    )
+    .await;
+    assert_eq!(sent.since, page.since, "either side");
+
+    // With all of All Mail stored, it looks as far back as asked.
+    while harness
+        .store
+        .backfill(&ListId::All, 100)
+        .await
+        .expect("backfills")
+    {}
+    let page = waiting(&harness, far_back).await;
+    assert_eq!(page.since, asked);
+    assert_eq!(
+        subjects(&page)[..2],
+        ["Re: lease renewal", "Your plan renews Dec 14"]
+    );
 }

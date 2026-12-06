@@ -607,6 +607,29 @@ async fn a_message_that_has_ended_is_left_as_it_ended() {
         .set_chat_text(&answered.id, "Two renewals")
         .await
         .expect("writes");
+    let found = StepOutcome {
+        ok: true,
+        summary: "2 threads".to_owned(),
+        cut_short: false,
+    };
+    let searched = store
+        .start_chat_step(&answered.id, "search_mail", &json!({"query": "renewal"}))
+        .await
+        .expect("starts");
+    store
+        .finish_chat_step(&answered.id, 1, found.clone())
+        .await
+        .expect("finishes");
+    // The tool call the user's Stop cuts off.
+    let reading = store
+        .start_chat_step(
+            &answered.id,
+            "read_thread",
+            &json!({"thread_id": "18c2a91f0b3d77e4"}),
+        )
+        .await
+        .expect("starts");
+    assert_eq!((searched, reading), (Some(1), Some(2)));
     store
         .finish_chat_message(
             &answered.id,
@@ -618,7 +641,32 @@ async fn a_message_that_has_ended_is_left_as_it_ended() {
         .await
         .expect("stops");
 
-    // What a run that was stopped a moment too late still has to say.
+    // What a run that was stopped a moment too late still has to say. The call it was in the
+    // middle of comes back, and the next one it had queued starts.
+    store
+        .finish_chat_step(
+            &answered.id,
+            2,
+            StepOutcome {
+                ok: true,
+                summary: "4 messages from Lena Ortiz".to_owned(),
+                cut_short: true,
+            },
+        )
+        .await
+        .expect("is ignored");
+    assert_eq!(
+        store
+            .start_chat_step(
+                &answered.id,
+                "list_waiting",
+                &json!({"who": "on_me", "days": 30}),
+            )
+            .await
+            .expect("is refused quietly"),
+        None,
+        "a stopped answer starts no new step"
+    );
     store
         .set_chat_text(&answered.id, "Two renewals are waiting on you")
         .await
@@ -637,4 +685,22 @@ async fn a_message_that_has_ended_is_left_as_it_ended() {
     let stored = messages(store, &chat.id).await;
     assert_eq!(stored[1].state, ChatState::Stopped, "the first ending wins");
     assert_eq!(stored[1].text, "Two renewals");
+    assert_eq!(
+        stored[1]
+            .steps
+            .iter()
+            .map(|step| (step.number, step.tool.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "search_mail"), (2, "read_thread")],
+        "the steps it had when it was stopped, and no more"
+    );
+    assert_eq!(
+        stored[1].steps[0].outcome,
+        Some(found),
+        "a step that finished before the stop keeps how it ended"
+    );
+    assert_eq!(
+        stored[1].steps[1].outcome, None,
+        "the step the stop cut off stays unfinished"
+    );
 }

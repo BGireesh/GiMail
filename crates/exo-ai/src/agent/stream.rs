@@ -1,9 +1,11 @@
 //! Claude Code's `stream-json` output, read a line at a time.
 //!
-//! A run cares about three of the lines Claude Code prints ([`Line`]): the `init` line, with the
-//! tools the program started with and whether Exo's tool server connected; the assistant's text;
-//! and the result. [`claude`] tells them apart. Every other line is passed over: tool steps come
-//! from Exo's own server, not from here.
+//! A run cares about four of the lines Claude Code prints ([`Line`]): the `init` line, with the
+//! tools the program started with and whether Exo's tool server connected; the assistant's
+//! turns, for their text and for the names of the tools they call; the tool results that go back
+//! to it; and the result. [`claude`] tells them apart. Every other line is passed over. Tool
+//! steps come from Exo's own server, not from here: a turn's tool calls are read only to see
+//! that each is a tool of Exo's.
 //!
 //! The lines were recorded from Claude Code 2.1.337 on 2026-12-06
 //! (`tests/fixtures/claude-stream.jsonl`).
@@ -31,12 +33,20 @@ pub(crate) enum Line {
         /// Whether it reached Exo's tool server.
         exo_connected: bool,
     },
-    /// Text the assistant wrote, whole.
-    Text(String),
+    /// A line of the assistant's turn: text, a tool call, thinking.
+    Turn {
+        /// The text it wrote, whole. `None` for a line with none, such as a tool call alone.
+        text: Option<String>,
+        /// The name of every tool the line calls, as the program names it: Exo's are
+        /// `mcp__exo__` and the tool's name. A call with no name gives what was written in its
+        /// place, which is no tool of Exo's.
+        calls: Vec<String>,
+    },
+    /// A line of the user's side of the run: a tool's result on its way back to the model.
+    Returned,
     /// The last line: the answer, or why there isn't one.
     Result(Result<String, AiError>),
-    /// Anything else: a tool call, a tool's result, thinking, a rate-limit note, a line that
-    /// isn't JSON.
+    /// Anything else: a rate-limit note, a line that isn't JSON.
     Other,
 }
 
@@ -52,10 +62,18 @@ impl std::fmt::Debug for Line {
                 .field("tools", &format_args!("{} tools", tools.len()))
                 .field("exo_connected", exo_connected)
                 .finish(),
-            Line::Text(text) => f
-                .debug_tuple("Text")
-                .field(&format_args!("{} characters", text.chars().count()))
+            Line::Turn { text, calls } => f
+                .debug_struct("Turn")
+                .field(
+                    "text",
+                    &format_args!(
+                        "{} characters",
+                        text.as_deref().map_or(0, |text| text.chars().count())
+                    ),
+                )
+                .field("calls", &format_args!("{} calls", calls.len()))
                 .finish(),
+            Line::Returned => f.write_str("Returned"),
             Line::Result(Ok(answer)) => f
                 .debug_tuple("Result")
                 .field(&format_args!("{} characters", answer.chars().count()))
@@ -77,7 +95,11 @@ pub(crate) fn claude(line: &[u8]) -> Line {
             tools: tools(line.get("tools")),
             exo_connected: exo_connected(line.get("mcp_servers")),
         },
-        Some("assistant") => text(line.get("message")).map_or(Line::Other, Line::Text),
+        Some("assistant") => Line::Turn {
+            text: text(line.get("message")),
+            calls: calls(line.get("message")),
+        },
+        Some("user") => Line::Returned,
         Some("result") => Line::Result(result(
             word("result"),
             line.get("is_error"),
@@ -146,6 +168,31 @@ fn text(message: Option<&Value>) -> Option<String> {
     (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
+/// The name of every tool an assistant's message calls: its parts whose type ends in
+/// `tool_use`, which is how a call of any kind is written. A call whose name isn't a text gives
+/// what is there instead, as it was written.
+fn calls(message: Option<&Value>) -> Vec<String> {
+    let parts = message
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array);
+    let Some(parts) = parts else {
+        return Vec::new();
+    };
+    parts
+        .iter()
+        .filter(|part| {
+            part.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.ends_with("tool_use"))
+        })
+        .map(|part| match part.get("name") {
+            Some(Value::String(name)) => name.clone(),
+            Some(other) => other.to_string(),
+            None => "null".to_owned(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,7 +222,7 @@ mod tests {
         let texts: Vec<&String> = read
             .iter()
             .filter_map(|line| match line {
-                Line::Text(text) => Some(text),
+                Line::Turn { text, .. } => text.as_ref(),
                 _ => None,
             })
             .collect();
@@ -189,18 +236,94 @@ mod tests {
         assert!(answer.starts_with(ANSWER_START));
         assert_eq!(answer, texts[0]);
 
-        let mut passed_over = 0;
+        // Every other line is a step of the run: a tool call is a turn with no text that names
+        // its tool, a tool's result is what went back, and thinking is a turn with nothing.
+        let search = Line::Turn {
+            text: None,
+            calls: vec!["mcp__exo__search_mail".to_owned()],
+        };
+        let thinking = Line::Turn {
+            text: None,
+            calls: Vec::new(),
+        };
+        let mut steps = 0;
         for (printed, read) in printed.iter().zip(&read) {
-            let is_step = ["tool_use", "tool_result", "thinking", "rate_limit_event"]
-                .iter()
-                .any(|kind| printed.contains(&format!("\"type\": \"{kind}\"")));
-            if is_step {
-                assert_eq!(*read, Line::Other, "{printed}");
-                passed_over += 1;
+            for (kind, is) in [
+                ("tool_use", &search),
+                ("tool_result", &Line::Returned),
+                ("thinking", &thinking),
+                ("rate_limit_event", &Line::Other),
+            ] {
+                if printed.contains(&format!("\"type\": \"{kind}\"")) {
+                    assert_eq!(read, is, "{printed}");
+                    steps += 1;
+                }
             }
         }
-        assert_eq!(passed_over, 10);
+        assert_eq!(steps, 10);
         assert_eq!(read.len(), 13);
+    }
+
+    #[test]
+    fn a_tool_call_alone_is_a_turn_that_names_its_tool() {
+        // Claude Code's own tool, called though it was started with none.
+        let bash = br#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01No62vYnW3CZJeBH2ri4z38","name":"Bash","input":{"command":"ls ~/Library/Mail"},"caller":{"type":"direct"}}]}}"#;
+        assert_eq!(
+            claude(bash),
+            Line::Turn {
+                text: None,
+                calls: vec!["Bash".to_owned()],
+            }
+        );
+
+        // Text and two calls in one line, one of them a kind of call the service runs itself.
+        let mixed = br#"{"type":"assistant","message":{"content":[{"type":"text","text":"Looking for renewals."},{"type":"tool_use","name":"mcp__exo__search_mail","input":{"query":"renewal"}},{"type":"server_tool_use","name":"web_search","input":{"query":"Figma renewal"}}]}}"#;
+        assert_eq!(
+            claude(mixed),
+            Line::Turn {
+                text: Some("Looking for renewals.".to_owned()),
+                calls: vec!["mcp__exo__search_mail".to_owned(), "web_search".to_owned()],
+            }
+        );
+
+        // A call that doesn't say what it calls can't pass for a call of Exo's tool.
+        for (name, read) in [
+            ("", "null"),
+            (r#""name":7,"#, "7"),
+            (r#""name":null,"#, "null"),
+        ] {
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use",{name}"input":{{}}}}]}}}}"#
+            );
+            let Line::Turn { text: None, calls } = claude(line.as_bytes()) else {
+                panic!("{line} isn't a turn without text");
+            };
+            assert_eq!(calls, [read], "{line}");
+        }
+    }
+
+    #[test]
+    fn every_assistant_and_user_line_is_told_from_the_rest() {
+        let nothing = Line::Turn {
+            text: None,
+            calls: Vec::new(),
+        };
+        // An assistant's line with nothing a run reads is still the assistant's.
+        for line in [
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"  "}]}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"The Figma thread has no reply."}]}}"#,
+            r#"{"type":"assistant","message":{"content":"Your plan renews Dec 14"}}"#,
+            r#"{"type":"assistant"}"#,
+        ] {
+            assert_eq!(claude(line.as_bytes()), nothing, "{line}");
+        }
+        for line in [
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01No62vYnW3CZJeBH2ri4z38","type":"tool_result","content":[{"type":"text","text":"Your plan renews Dec 14"}]}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Your plan renews Dec 14"}]}}"#,
+            r#"{"type":"user"}"#,
+        ] {
+            assert_eq!(claude(line.as_bytes()), Line::Returned, "{line}");
+        }
     }
 
     #[test]
@@ -224,7 +347,7 @@ mod tests {
 
     #[test]
     fn a_line_that_is_not_json_or_of_an_unknown_type_is_other() {
-        let lines: [&[u8]; 11] = [
+        let lines: [&[u8]; 9] = [
             b"",
             b"a warning before the answer",
             b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Your plan ren",
@@ -232,8 +355,6 @@ mod tests {
             b"\"result\"",
             br#"{"type":"stream_event","event":{"type":"content_block_delta"}}"#,
             br#"{"type":"system","subtype":"compact_boundary"}"#,
-            br#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Your plan renews Dec 14"}]}}"#,
-            br#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"  "}]}}"#,
             br#"{"result":"Your plan renews Dec 14","is_error":false}"#,
             b"\xff\xfe{\"type\":\"result\"}",
         ];
@@ -317,8 +438,12 @@ mod tests {
     #[test]
     fn a_line_s_debug_leaves_its_words_out() {
         let shown = format!(
-            "{:?} {:?} {:?}",
-            Line::Text("Your plan renews Dec 14".to_owned()),
+            "{:?} {:?} {:?} {:?}",
+            Line::Turn {
+                text: Some("Your plan renews Dec 14".to_owned()),
+                calls: vec!["mcp__exo__search_mail".to_owned()],
+            },
+            Line::Returned,
             Line::Result(Ok("Figma renews on Dec 14".to_owned())),
             Line::Init {
                 tools: vec!["mcp__exo__search_mail".to_owned()],
@@ -329,5 +454,6 @@ mod tests {
             assert!(!shown.contains(word), "{word} in {shown}");
         }
         assert!(shown.contains("23 characters"), "{shown}");
+        assert!(shown.contains("1 calls"), "{shown}");
     }
 }

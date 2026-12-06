@@ -9,6 +9,10 @@
 //!   the thread isn't in Trash or Spam or muted. Unless asked, a newsletter or a no-reply
 //!   sender's mail doesn't count, and neither does a thread the user marked done.
 //!
+//! A thread whose last message that isn't a draft is alone in Trash or Spam, with older messages
+//! still in the mailbox, waits on nobody: it is read by that message and by no older one, so
+//! throwing away the last thing said ends the waiting, whoever said it.
+//!
 //! It looks through at most [`SCAN_LIMIT`] threads, newest first, and no further back than All
 //! Mail is stored, and the page says when either cut the answer short.
 
@@ -126,6 +130,17 @@ impl Store {
     /// # Errors
     /// On database failures.
     pub async fn waiting(&self, query: WaitingQuery) -> Result<WaitingPage> {
+        self.waiting_within(query, SCAN_LIMIT, SCAN_PAGE).await
+    }
+
+    /// [`waiting`](Self::waiting), looking through at most `scan_limit` threads, `scan_page` of
+    /// them at a time (at least one).
+    async fn waiting_within(
+        &self,
+        query: WaitingQuery,
+        scan_limit: usize,
+        scan_page: usize,
+    ) -> Result<WaitingPage> {
         let mut db = self.inner.db.clone();
         let since = match db::coverage(&mut db, &ListId::All).await? {
             // All of All Mail is stored.
@@ -156,8 +171,8 @@ impl Store {
         let mut more = false;
         let mut scanned = 0;
         let mut after: Option<(i64, String)> = None;
-        'scan: while scanned < SCAN_LIMIT {
-            let want = SCAN_PAGE.min(SCAN_LIMIT - scanned);
+        'scan: while scanned < scan_limit {
+            let want = scan_page.max(1).min(scan_limit - scanned);
             let mut within = fields.list_id().eq(list).and(fields.sort().ge(floor));
             if let Some((sort, thread)) = &after {
                 within = within.and(
@@ -194,7 +209,7 @@ impl Store {
                 break;
             }
             // The list went on when the search stopped.
-            more = scanned >= SCAN_LIMIT;
+            more = scanned >= scan_limit;
             after = entries
                 .last()
                 .map(|entry| (entry.sort, entry.thread_id.clone()));
@@ -210,6 +225,12 @@ impl Store {
 
 /// `view` as a waiting thread, when it waits on the side `query` names and its last message
 /// that isn't a draft is no older than `floor` (epoch milliseconds).
+///
+/// The thread is read by that one message. A draft after it changes nothing, since nothing was
+/// sent. When it is in Trash or Spam the thread waits on nobody, even with older messages still
+/// in the mailbox: no older message is read in its place. Being addressed means being in the
+/// message's To or Cc, so mail the user got as a Bcc, or through a list or a group's address,
+/// doesn't wait on them.
 fn waiting_thread(
     view: &ThreadView,
     me: &Identity,
@@ -287,7 +308,343 @@ fn is_no_reply(email: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::db::{ListCursor, MessageRow};
+    use crate::provider::{Fetched, Parsed};
+    use crate::store::reindex;
+    use crate::truth::save_rows;
+    use crate::view::tests::{ME, MUTED, me, message};
+
+    /// A query for the threads waiting on `who`, with nothing left out for being old.
+    fn asks(who: Waiting) -> WaitingQuery {
+        WaitingQuery {
+            who,
+            since: Timestamp::UNIX_EPOCH,
+            limit: 25,
+            include_bulk: false,
+            include_done: false,
+        }
+    }
+
+    /// The same, with newsletters, no-reply senders and threads marked done counted too.
+    fn asks_for_all(who: Waiting) -> WaitingQuery {
+        WaitingQuery {
+            include_bulk: true,
+            include_done: true,
+            ..asks(who)
+        }
+    }
+
+    /// The thread of `rows` as it waits for `query`, when it does. The drafts among them that
+    /// Exo wrote are `exo_drafts`.
+    fn waits(
+        rows: Vec<MessageRow>,
+        exo_drafts: &[&str],
+        query: &WaitingQuery,
+    ) -> Option<WaitingThread> {
+        let exo_drafts: BTreeSet<String> = exo_drafts.iter().map(|id| (*id).to_owned()).collect();
+        let view = ThreadView::new("t".into(), rows, &[], &exo_drafts);
+        waiting_thread(&view, &me(), query, 0)
+    }
+
+    #[test]
+    fn a_draft_after_the_last_message_changes_nothing() {
+        // Figma wrote, and the user started a reply and never sent it.
+        let unanswered = || {
+            vec![
+                message("a", 1, "billing@figma.com", &[ME], &["INBOX"]),
+                message("d", 2, ME, &["billing@figma.com"], &["DRAFT"]),
+            ]
+        };
+        // Whether Exo wrote the draft or it was written in Gmail.
+        for exo_drafts in [&["d"][..], &[][..]] {
+            let thread = waits(unanswered(), exo_drafts, &asks(Waiting::OnMe))
+                .expect("it still waits on the user");
+            assert_eq!(thread.subject, "Subject a", "read by Figma's message");
+            assert_eq!(thread.messages, 1, "the draft isn't counted");
+            assert_eq!(
+                thread.last_from.map(|from| (from.email, from.is_me)),
+                Some(("billing@figma.com".to_owned(), false))
+            );
+            assert_eq!(
+                waits(unanswered(), exo_drafts, &asks(Waiting::OnThem)),
+                None,
+                "a reply that wasn't sent leaves nobody waiting on Figma"
+            );
+        }
+
+        // The user wrote last, and started a follow-up they never sent.
+        let sent = || {
+            vec![
+                message("a", 1, ME, &["lena@ortizproperty.com"], &["SENT"]),
+                message("d", 2, ME, &["lena@ortizproperty.com"], &["DRAFT"]),
+            ]
+        };
+        for exo_drafts in [&["d"][..], &[][..]] {
+            let thread =
+                waits(sent(), exo_drafts, &asks(Waiting::OnThem)).expect("it still waits on Lena");
+            assert_eq!((thread.subject.as_str(), thread.messages), ("Subject a", 1));
+            assert_eq!(waits(sent(), exo_drafts, &asks(Waiting::OnMe)), None);
+        }
+    }
+
+    #[test]
+    fn a_thread_whose_last_message_is_in_trash_or_spam_waits_on_nobody() {
+        for gone in [TRASH, SPAM] {
+            // All of it is there.
+            let whole = vec![message("a", 1, "hana@northwindfreight.com", &[ME], &[gone])];
+            assert_eq!(
+                waits(whole, &[], &asks_for_all(Waiting::OnMe)),
+                None,
+                "{gone}"
+            );
+            let sent = vec![message(
+                "a",
+                1,
+                ME,
+                &["lena@ortizproperty.com"],
+                &["SENT", gone],
+            )];
+            assert_eq!(
+                waits(sent, &[], &asks_for_all(Waiting::OnThem)),
+                None,
+                "{gone}"
+            );
+
+            // Only its last message is: the older one, which is still in the inbox and which
+            // the user never answered, isn't read in its place.
+            let asked_twice = || {
+                vec![
+                    message("a", 1, "hana@northwindfreight.com", &[ME], &["INBOX"]),
+                    message("b", 2, "hana@northwindfreight.com", &[ME], &[gone]),
+                ]
+            };
+            for who in [Waiting::OnMe, Waiting::OnThem] {
+                assert_eq!(
+                    waits(asked_twice(), &[], &asks_for_all(who)),
+                    None,
+                    "{gone} {who:?}"
+                );
+            }
+            // Nor is the user's own message read in place of the reply to it they threw away.
+            let answered = || {
+                vec![
+                    message("a", 1, ME, &["lena@ortizproperty.com"], &["SENT"]),
+                    message("b", 2, "lena@ortizproperty.com", &[ME], &[gone]),
+                ]
+            };
+            for who in [Waiting::OnMe, Waiting::OnThem] {
+                assert_eq!(
+                    waits(answered(), &[], &asks_for_all(who)),
+                    None,
+                    "{gone} {who:?}"
+                );
+            }
+        }
+        // The same thread with nothing thrown away waits on the user.
+        let kept = vec![
+            message("a", 1, "hana@northwindfreight.com", &[ME], &["INBOX"]),
+            message("b", 2, "hana@northwindfreight.com", &[ME], &["INBOX"]),
+        ];
+        assert_eq!(
+            waits(kept, &[], &asks(Waiting::OnMe)).map(|thread| thread.subject),
+            Some("Subject b".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_muted_thread_waits_on_nobody() {
+        let received = |labels: &[&str]| vec![message("a", 1, "ann@brightmoor.co", &[ME], labels)];
+        assert!(waits(received(&["INBOX"]), &[], &asks(Waiting::OnMe)).is_some());
+        // Muting takes it out of the inbox, so it is asked for with the done threads too.
+        assert_eq!(
+            waits(
+                received(&["INBOX", MUTED]),
+                &[],
+                &asks_for_all(Waiting::OnMe)
+            ),
+            None
+        );
+
+        let sent = |labels: &[&str]| vec![message("a", 1, ME, &["ann@brightmoor.co"], labels)];
+        assert!(waits(sent(&["SENT"]), &[], &asks(Waiting::OnThem)).is_some());
+        assert_eq!(
+            waits(sent(&["SENT", MUTED]), &[], &asks_for_all(Waiting::OnThem)),
+            None
+        );
+    }
+
+    #[test]
+    fn mail_waits_on_me_only_when_i_am_in_its_to_or_cc() {
+        // The facilities list's address, which reaches the user without naming them.
+        let to_the_list = || {
+            message(
+                "a",
+                1,
+                "hana@northwindfreight.com",
+                &["facilities@brightmoor.co"],
+                &["INBOX"],
+            )
+        };
+        let me_alone = || message("unused", 0, ME, &[ME], &[]).to;
+        let query = asks_for_all(Waiting::OnMe);
+        assert_eq!(
+            waits(vec![to_the_list()], &[], &query),
+            None,
+            "not addressed"
+        );
+
+        let mut hidden = to_the_list();
+        hidden.bcc = me_alone();
+        assert_eq!(waits(vec![hidden], &[], &query), None, "a Bcc");
+
+        let mut copied = to_the_list();
+        copied.cc = me_alone();
+        assert!(waits(vec![copied], &[], &query).is_some(), "a Cc");
+
+        let mut direct = to_the_list();
+        direct.to = me_alone();
+        assert!(waits(vec![direct], &[], &query).is_some(), "a To");
+    }
+
+    #[test]
+    fn mail_i_sent_waits_on_them_only_when_it_went_to_someone_else() {
+        let query = asks_for_all(Waiting::OnThem);
+        let to_myself = || message("a", 1, ME, &[ME], &["SENT", "INBOX"]);
+        assert_eq!(
+            waits(vec![to_myself()], &[], &query),
+            None,
+            "a note to self"
+        );
+
+        // Anyone else will do, wherever they are named.
+        let mut hidden = to_myself();
+        hidden.bcc = message("unused", 0, ME, &["lena@ortizproperty.com"], &[]).to;
+        assert!(waits(vec![hidden], &[], &query).is_some(), "a Bcc");
+    }
+
+    #[test]
+    fn a_last_message_older_than_the_floor_is_left_out() {
+        let view = ThreadView::new(
+            "t".into(),
+            vec![message("a", 1_000, "billing@figma.com", &[ME], &["INBOX"])],
+            &[],
+            &BTreeSet::new(),
+        );
+        let query = asks(Waiting::OnMe);
+        assert!(waiting_thread(&view, &me(), &query, 1_000).is_some());
+        assert_eq!(waiting_thread(&view, &me(), &query, 1_001), None);
+    }
+
+    #[tokio::test]
+    async fn the_search_stops_at_its_cap_and_says_there_may_be_more() {
+        let dir =
+            std::env::temp_dir().join(format!("exo-store-waiting-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(
+            &dir,
+            ME,
+            crate::Remote::gmail(
+                gmail::Endpoints::google(),
+                gmail::StaticToken("unused".into()),
+            ),
+        )
+        .await
+        .expect("opens");
+        *store
+            .inner
+            .identity
+            .write()
+            .expect("identity lock is never poisoned") = me();
+        let router = store.inner.router();
+        let noon: Timestamp = "2026-12-01T12:00:00Z".parse().expect("a time");
+        // Five threads nobody answered, oldest first. Figma's and Datadog's came the same minute.
+        let mail = [
+            ("t1", 1, "lena@ortizproperty.com", "Re: lease renewal"),
+            ("t2", 2, "billing@figma.com", "Your plan renews Dec 14"),
+            ("t3", 2, "renewals@datadoghq.com", "Renewal quote attached"),
+            (
+                "t4",
+                4,
+                "hana@northwindfreight.com",
+                "Dock schedule for January",
+            ),
+            ("t5", 5, "priya@brightmoor.co", "Budget review on Thursday"),
+        ];
+        let mut db = store.inner.db.clone();
+        let mut write = store.inner.begin(&mut db).await.expect("tx");
+        for (thread, minutes, from, subject) in mail {
+            let date = noon.as_millisecond() + minutes * 60_000;
+            let mut row = message(&format!("m-{thread}"), date, from, &[ME], &["INBOX"]);
+            row.thread_id = thread.to_owned();
+            row.subject = subject.to_owned();
+            let fetched = Fetched {
+                id: thread.to_owned(),
+                version: 1,
+                messages: vec![Parsed {
+                    message: row,
+                    attachments: Vec::new(),
+                    body: None,
+                }],
+            };
+            save_rows(write.exec(), fetched).await.expect("saves");
+            reindex(write.exec(), thread, &router).await.expect("lists");
+        }
+        // All of All Mail is stored.
+        ListCursor::upsert_by_id(SH_ALL)
+            .page_token(None::<String>)
+            .min_sort(None::<i64>)
+            .complete(true)
+            .seen(5)
+            .before(None::<i64>)
+            .exec(write.exec())
+            .await
+            .expect("writes");
+        write.commit().await.expect("commits");
+
+        let query = WaitingQuery {
+            since: noon,
+            ..asks(Waiting::OnMe)
+        };
+        let subjects = |page: &WaitingPage| -> Vec<String> {
+            page.threads
+                .iter()
+                .map(|thread| thread.subject.clone())
+                .collect()
+        };
+        let newest_first = [
+            "Budget review on Thursday",
+            "Dock schedule for January",
+            "Renewal quote attached",
+            "Your plan renews Dec 14",
+            "Re: lease renewal",
+        ];
+
+        // Three at a time, so the two of the same minute are either side of a page's end, and
+        // neither is lost or read twice.
+        let page = store.waiting_within(query, 3000, 3).await.expect("looks");
+        assert_eq!(subjects(&page), newest_first);
+        assert!(!page.more, "it looked at every thread");
+        assert_eq!(page.since, noon);
+
+        // A cap of four stops before the oldest thread, and the page says so.
+        let page = store.waiting_within(query, 4, 3).await.expect("looks");
+        assert_eq!(subjects(&page), newest_first[..4]);
+        assert!(page.more, "the search stopped with mail still to look at");
+        let page = store.waiting_within(query, 1, 3).await.expect("looks");
+        assert_eq!(subjects(&page), newest_first[..1]);
+        assert!(page.more);
+
+        // The cap the app asks with is far above five.
+        let page = store.waiting(query).await.expect("looks");
+        assert_eq!(subjects(&page), newest_first);
+        assert!(!page.more);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn debug_of_a_waiting_thread_shows_none_of_its_words() {

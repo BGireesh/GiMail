@@ -9,6 +9,12 @@
 //! server ([`Server`]) reports every tool call to the run ([`Called`]), which is where a run's
 //! steps come from, and refuses the calls past the run's limit without running them.
 //!
+//! The other end is a program Exo didn't write, so nothing it sends is trusted to be small or to
+//! stop. No call is run before the run has checked what the program started with. A call's
+//! arguments have a size limit ([`MAX_ARGUMENTS`]), a call has a time limit
+//! ([`Limits::tool_limit`]), a tool that panics is answered for, and a connection has only so
+//! many answers under way at a time ([`AT_ONCE`]).
+//!
 //! What Claude Code 2.1.337 sent was recorded on 2026-12-06 (`tests/fixtures/mcp-calls.log`): it
 //! asks `server/discover` first, which must get an error, and then `initialize`.
 
@@ -21,9 +27,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
-use super::{ToolResult, Tools};
+use super::{Limits, ToolResult, Tools};
 use crate::run::MAX_LINE;
 
 /// The socket's file name in the run's folder. It is short because the whole path must be.
@@ -58,6 +65,31 @@ const INVALID_PARAMS: i64 = -32602;
 const STEP_LIMIT: &str = "Step limit reached. Call no more tools. Answer now from what you have, \
                           and say the answer may be incomplete.";
 
+/// The longest arguments a call may have, written as JSON, in bytes. A call with longer ones
+/// is answered with [`TOO_LONG`] and not run, and its arguments go no further.
+pub(crate) const MAX_ARGUMENTS: usize = 16 * 1024;
+
+/// What a call whose arguments are over [`MAX_ARGUMENTS`] is answered with.
+const TOO_LONG: &str = "That request was too long.";
+
+/// What a call that took longer than the run's [`Limits::tool_limit`] is answered with.
+const TOO_SLOW: &str = "That took too long.";
+
+/// What a call whose tool panicked is answered with. It never has the panic's own words, which
+/// may be a mail's.
+const BROKE: &str = "That didn't work.";
+
+/// The few words a step shows for a call that took too long.
+const TOO_SLOW_SUMMARY: &str = "took too long";
+
+/// The few words a step shows for a call whose tool panicked.
+const BROKE_SUMMARY: &str = "didn't work";
+
+/// How many requests of one connection are being answered at a time. While that many are, the
+/// connection's next request isn't read, so a client that asks and never reads its replies
+/// can't pile up work.
+const AT_ONCE: usize = 8;
+
 /// How long the server waits before it listens again after a connection couldn't be taken.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 
@@ -85,50 +117,79 @@ pub(crate) enum Called {
     },
     /// A call past the run's limit was answered with [`STEP_LIMIT`] and not run.
     Refused,
+    /// A call that couldn't be taken was answered and not run: it named no tool, or one the
+    /// server doesn't have, or its arguments were over [`MAX_ARGUMENTS`].
+    Unusable,
+    /// The program asked `initialize` or `tools/list`: it is there, and getting ready.
+    Alive,
 }
 
-/// What every connection of one run shares: the tools, the limit and the count of calls.
+/// What every connection of one run shares: the tools, the limits and the count of calls.
 pub(crate) struct Session {
     /// The tools the run may call.
     tools: Arc<dyn Tools>,
     /// How many calls are run. A later one is refused.
     limit: u64,
+    /// How long one call may take.
+    tool_limit: Duration,
     /// How many calls were asked for so far, the refused ones too.
     calls: AtomicU64,
     /// Where each call is reported.
     called: UnboundedSender<Called>,
+    /// Whether the run has checked what the program started with. No call is run before.
+    checked: watch::Receiver<bool>,
 }
 
 impl Session {
-    /// A run's session, with no call made yet.
+    /// A run's session, with no call made yet. It runs `limits.tool_calls` calls, each for at
+    /// most `limits.tool_limit`, and none before `checked` holds `true`.
     pub(crate) fn new(
         tools: Arc<dyn Tools>,
-        limit: usize,
+        limits: Limits,
         called: UnboundedSender<Called>,
+        checked: watch::Receiver<bool>,
     ) -> Session {
         Session {
             tools,
-            limit: u64::try_from(limit).unwrap_or(u64::MAX),
+            limit: u64::try_from(limits.tool_calls).unwrap_or(u64::MAX),
+            tool_limit: limits.tool_limit,
             calls: AtomicU64::new(0),
             called,
+            checked,
         }
     }
 
     /// Answers a `tools/call` with `params`: the result to send back, or why the call is not
     /// one the server can take. A call within the limit is run and reported as it starts and as
-    /// it ends. One past the limit is reported as refused and not run.
+    /// it ends. One past the limit is reported as refused and not run. One that names no tool
+    /// of the server's, or whose arguments are over [`MAX_ARGUMENTS`], is reported as unusable
+    /// and not run, and doesn't count towards the limit.
+    ///
+    /// A call waits here until the run has checked what the program started with, so a program
+    /// that failed the check, or was never checked, gets nothing from a tool.
     async fn call(&self, params: Option<&Value>) -> Result<Value, &'static str> {
         let field = |name: &'static str| params.and_then(|params| params.get(name));
         let Some(name) = field("name").and_then(Value::as_str) else {
+            let _ = self.called.send(Called::Unusable);
             return Err("A tool call needs the tool's name");
         };
         if !self.tools.specs().iter().any(|spec| spec.name == name) {
+            let _ = self.called.send(Called::Unusable);
             return Err("Unknown tool");
         }
-        let arguments = match field("arguments") {
-            Some(arguments) if !arguments.is_null() => arguments.clone(),
-            _ => json!({}),
-        };
+        let given = field("arguments").filter(|arguments| !arguments.is_null());
+        if given.is_some_and(|arguments| arguments.to_string().len() > MAX_ARGUMENTS) {
+            let _ = self.called.send(Called::Unusable);
+            return Ok(content(TOO_LONG, true));
+        }
+        let arguments = given.cloned().unwrap_or_else(|| json!({}));
+
+        let mut checked = self.checked.clone();
+        let passed = checked.wait_for(|passed| *passed).await.is_ok();
+        if !passed {
+            // The run ended without ever passing the check.
+            return Ok(content(BROKE, true));
+        }
 
         let id = self.calls.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         if id > self.limit {
@@ -145,9 +206,43 @@ impl Session {
             id,
             reported: false,
         };
-        let result = self.tools.call(name, arguments).await;
+        let result = self.ran(name, arguments).await;
         running.finished(&result);
         Ok(content(&result.text, result.is_error))
+    }
+
+    /// Runs the tool named `name` with `arguments`, for at most the run's time for one call.
+    ///
+    /// The tool runs in a task of its own, so a panic in it ends that task and nothing else,
+    /// and the call is still answered: with [`BROKE`], and never with the panic's own words. A
+    /// call that takes too long is stopped and answered with [`TOO_SLOW`]. The task is stopped
+    /// too when this is dropped.
+    async fn ran(&self, name: &str, arguments: Value) -> ToolResult {
+        let tools = Arc::clone(&self.tools);
+        let name = name.to_owned();
+        let mut task = tokio::spawn(async move { tools.call(&name, arguments).await });
+        let _stop = Stop(task.abort_handle());
+        let failed = |text: &str, summary: &str| ToolResult {
+            text: text.to_owned(),
+            is_error: true,
+            summary: summary.to_owned(),
+            cut_short: false,
+        };
+        match tokio::time::timeout(self.tool_limit, &mut task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => failed(BROKE, BROKE_SUMMARY),
+            Err(_) => failed(TOO_SLOW, TOO_SLOW_SUMMARY),
+        }
+    }
+}
+
+/// Stops a tool call's task when it is dropped: the call took too long, or nobody waits for it
+/// any more. A task that has ended is left as it is.
+struct Stop(AbortHandle);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -200,8 +295,10 @@ pub(crate) struct Server {
 
 impl Server {
     /// Starts listening on a socket in `dir`, the run's folder, for calls to `tools`. The first
-    /// `limit` calls are run and the later ones refused, and each is reported to `called`. Call
-    /// this inside a tokio runtime: the server's tasks run there.
+    /// `limits.tool_calls` calls are run, each for at most `limits.tool_limit`, and the later
+    /// ones refused, and each is reported to `called`. No call is run before `checked` holds
+    /// `true`, which is for the run to say once it has checked what the program started with.
+    /// Call this inside a tokio runtime: the server's tasks run there.
     ///
     /// # Errors
     /// When the socket's path is too long for a Unix socket (104 bytes or more on macOS) or
@@ -210,8 +307,9 @@ impl Server {
     pub(crate) fn start(
         dir: &Path,
         tools: Arc<dyn Tools>,
-        limit: usize,
+        limits: Limits,
         called: UnboundedSender<Called>,
+        checked: watch::Receiver<bool>,
     ) -> std::io::Result<Server> {
         let socket = dir.join(SOCKET);
         let fits = socket.to_str().is_some_and(|path| path.len() < PATH_LIMIT);
@@ -222,7 +320,7 @@ impl Server {
             ));
         }
         let listener = UnixListener::bind(&socket)?;
-        let session = Arc::new(Session::new(tools, limit, called));
+        let session = Arc::new(Session::new(tools, limits, called, checked));
         let accepting = tokio::spawn(accept(listener, session)).abort_handle();
         Ok(Server { socket, accepting })
     }
@@ -278,7 +376,8 @@ async fn accept(listener: UnixListener, session: Arc<Session>) {
 
 /// Serves one connection to its end: reads a request a line and answers each as it is done, so
 /// a slow tool call doesn't hold up the next. Each reply is written whole, one at a time. A
-/// line over [`MAX_LINE`] ends the connection.
+/// line over [`MAX_LINE`] ends the connection. At most [`AT_ONCE`] requests are being answered
+/// at a time: the next isn't read until one of them is done.
 async fn serve(connection: UnixStream, session: Arc<Session>) {
     let (reading, writing) = connection.into_split();
     let writing = Arc::new(tokio::sync::Mutex::new(writing));
@@ -286,8 +385,13 @@ async fn serve(connection: UnixStream, session: Arc<Session>) {
     let most = u64::try_from(MAX_LINE)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
+    let places = Arc::new(Semaphore::new(AT_ONCE));
     let mut answering = JoinSet::new();
     loop {
+        // Nobody closes the places, so this fails only if that changes.
+        let Ok(place) = Arc::clone(&places).acquire_owned().await else {
+            break;
+        };
         let mut line = Vec::new();
         let read = (&mut reading).take(most).read_until(b'\n', &mut line).await;
         if !matches!(read, Ok(count) if count > 0) {
@@ -301,6 +405,8 @@ async fn serve(connection: UnixStream, session: Arc<Session>) {
         let session = Arc::clone(&session);
         let writing = Arc::clone(&writing);
         answering.spawn(async move {
+            // Kept until the reply is written, or was given up on.
+            let _place = place;
             let line = String::from_utf8_lossy(&line);
             let Some(mut reply) = answer(&line, &session).await else {
                 return;
@@ -343,9 +449,15 @@ pub(crate) async fn answer(line: &str, session: &Session) -> Option<String> {
     };
     let params = request.get("params");
     let result = match method {
-        "initialize" => initialized(params),
+        "initialize" => {
+            let _ = session.called.send(Called::Alive);
+            initialized(params)
+        }
         "ping" => json!({}),
-        "tools/list" => listed(session.tools.as_ref()),
+        "tools/list" => {
+            let _ = session.called.send(Called::Alive);
+            listed(session.tools.as_ref())
+        }
         "tools/call" => match session.call(params).await {
             Ok(result) => result,
             Err(why) => return Some(error(id, INVALID_PARAMS, why)),
@@ -426,6 +538,9 @@ mod tests {
     /// What a test waits for at most.
     const PATIENCE: Duration = Duration::from_secs(30);
 
+    /// How long a test waits to see that something does not happen.
+    const A_WHILE: Duration = Duration::from_millis(300);
+
     /// The thread the fake mailbox has.
     const FIGMA: &str = "18c2a91f0b3d77e4";
 
@@ -499,16 +614,120 @@ mod tests {
         }
     }
 
+    /// What a run that has checked what its program started with tells the server.
+    fn passed() -> watch::Receiver<bool> {
+        watch::channel(true).1
+    }
+
     /// A session over a fake mailbox that runs `limit` calls, the mailbox, and what the session
-    /// reports.
+    /// reports. Its run has passed the check.
     fn session(limit: usize) -> (Session, Arc<Mailbox>, UnboundedReceiver<Called>) {
         let mailbox = Arc::new(Mailbox::default());
         let (called, reports) = unbounded_channel();
+        let limits = Limits {
+            tool_calls: limit,
+            ..Limits::default()
+        };
         (
-            Session::new(mailbox.clone(), limit, called),
+            Session::new(mailbox.clone(), limits, called, passed()),
             mailbox,
             reports,
         )
+    }
+
+    /// A mailbox whose tools go wrong: `search_mail` doesn't return until it is let go, and
+    /// `read_thread` panics with a mail's words, at once or, asked `late`, once under way.
+    struct Faulty {
+        /// How many calls ran.
+        runs: AtomicUsize,
+        /// How many searches were stopped before they returned.
+        stopped: Arc<AtomicUsize>,
+        /// What a search waits for. It has nothing until a test adds to it.
+        go: Arc<Semaphore>,
+    }
+
+    impl Faulty {
+        fn new() -> Faulty {
+            Faulty {
+                runs: AtomicUsize::new(0),
+                stopped: Arc::new(AtomicUsize::new(0)),
+                go: Arc::new(Semaphore::new(0)),
+            }
+        }
+    }
+
+    /// A search under way. Dropped before it is done, it counts as stopped.
+    struct Searching {
+        stopped: Arc<AtomicUsize>,
+        done: bool,
+    }
+
+    impl Drop for Searching {
+        fn drop(&mut self) {
+            if !self.done {
+                self.stopped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl Tools for Faulty {
+        fn specs(&self) -> Vec<ToolSpec> {
+            Mailbox::default().specs()
+        }
+
+        fn call(&self, name: &str, arguments: Value) -> Calling {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let panics = name == "read_thread";
+            if panics && arguments["late"].as_bool() != Some(true) {
+                panic!("{LETTER}");
+            }
+            let go = Arc::clone(&self.go);
+            let stopped = Arc::clone(&self.stopped);
+            Box::pin(async move {
+                if panics {
+                    tokio::task::yield_now().await;
+                    panic!("{LETTER}");
+                }
+                let mut searching = Searching {
+                    stopped,
+                    done: false,
+                };
+                // Given straight back, so one is enough for every search that waits.
+                let _ = go.acquire().await;
+                searching.done = true;
+                ToolResult {
+                    text: FOUND.to_owned(),
+                    is_error: false,
+                    summary: "1 thread".to_owned(),
+                    cut_short: false,
+                }
+            })
+        }
+    }
+
+    /// A session over a faulty mailbox within `limits`, the mailbox, and what the session
+    /// reports. Its run has passed the check.
+    fn faulty(limits: Limits) -> (Session, Arc<Faulty>, UnboundedReceiver<Called>) {
+        let mailbox = Arc::new(Faulty::new());
+        let (called, reports) = unbounded_channel();
+        (
+            Session::new(mailbox.clone(), limits, called, passed()),
+            mailbox,
+            reports,
+        )
+    }
+
+    /// Waits until `seen` holds, and panics when it doesn't in time.
+    async fn until(what: &str, seen: impl Fn() -> bool) {
+        let waiting = async {
+            while !seen() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(PATIENCE, waiting).await.is_ok(),
+            "gave up waiting for {what}"
+        );
     }
 
     /// The reply to `request`, which must get one.
@@ -738,12 +957,14 @@ mod tests {
             assert_eq!(reply["id"], "call-1");
             assert_eq!(reply["error"]["code"], -32602, "{params}");
             assert!(reply.get("result").is_none());
+            // Nothing ran. The run is told, so it can end a program that keeps asking.
+            assert!(
+                matches!(reports.try_recv(), Ok(Called::Unusable)),
+                "{params}"
+            );
+            assert!(reports.try_recv().is_err());
         }
         assert_eq!(mailbox.runs.load(Ordering::SeqCst), 0);
-        assert!(
-            reports.try_recv().is_err(),
-            "nothing ran, so nothing is told"
-        );
 
         // And none of them counted towards the limit.
         let reply = replied(
@@ -847,7 +1068,9 @@ mod tests {
                     assert!(ok);
                     finished = id;
                 }
-                Called::Refused => panic!("a call within the limit was refused"),
+                Called::Refused | Called::Unusable | Called::Alive => {
+                    panic!("a call within the limit wasn't run")
+                }
             }
         }
         assert_eq!(finished, 40);
@@ -912,7 +1135,14 @@ mod tests {
         let dir = crate::run::folder().unwrap();
         let mailbox = Arc::new(Mailbox::default());
         let (called, mut reports) = unbounded_channel();
-        let server = Server::start(dir.path(), mailbox.clone(), 40, called).unwrap();
+        let server = Server::start(
+            dir.path(),
+            mailbox.clone(),
+            Limits::default(),
+            called,
+            passed(),
+        )
+        .unwrap();
         let socket = server.socket().to_path_buf();
         assert_eq!(socket, dir.path().join("t.sock"));
         assert!(socket.exists());
@@ -977,13 +1207,261 @@ mod tests {
         std::fs::create_dir(&deep).unwrap();
         assert!(deep.join("t.sock").as_os_str().len() >= 104);
         let (called, _reports) = unbounded_channel();
-        let refused = Server::start(&deep, Arc::new(Mailbox::default()), 40, called);
+        let refused = Server::start(
+            &deep,
+            Arc::new(Mailbox::default()),
+            Limits::default(),
+            called,
+            passed(),
+        );
         assert!(refused.is_err());
         assert!(!deep.join("t.sock").exists());
 
         // A folder as a run gets it is short enough, wherever the system keeps them.
         let (called, _reports) = unbounded_channel();
-        let server = Server::start(dir.path(), Arc::new(Mailbox::default()), 40, called);
+        let server = Server::start(
+            dir.path(),
+            Arc::new(Mailbox::default()),
+            Limits::default(),
+            called,
+            passed(),
+        );
         assert!(server.is_ok(), "{}", dir.path().display());
+    }
+
+    #[tokio::test]
+    async fn getting_ready_tells_the_run_the_program_is_there() {
+        let (session, _, mut reports) = session(40);
+        for method in ["initialize", "tools/list"] {
+            let asked = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
+            assert!(replied(&session, &asked).await["result"].is_object());
+            assert!(matches!(reports.try_recv(), Ok(Called::Alive)), "{method}");
+            assert!(reports.try_recv().is_err());
+        }
+        // A ping could go on for ever, and what the server doesn't answer is no sign of a run.
+        for method in ["ping", "server/discover"] {
+            let asked = json!({ "jsonrpc": "2.0", "id": 2, "method": method });
+            replied(&session, &asked).await;
+            assert!(reports.try_recv().is_err(), "{method}");
+        }
+        let notified = r#"{"jsonrpc":"2.0","method":"tools/list"}"#;
+        assert_eq!(answer(notified, &session).await, None);
+        assert!(reports.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn arguments_over_the_limit_are_refused_and_not_run() {
+        let (session, mailbox, mut reports) = session(1);
+        // `{"query":"` and `"}` are 12 bytes around the query.
+        let query = |bytes: usize| json!({ "query": "r".repeat(bytes - 12) });
+        assert_eq!(query(MAX_ARGUMENTS).to_string().len(), MAX_ARGUMENTS);
+
+        for bytes in [MAX_ARGUMENTS + 1, 3 * MAX_ARGUMENTS] {
+            let reply = replied(&session, &call(1, "search_mail", query(bytes))).await;
+            assert_eq!(reply["result"]["isError"], json!(true), "{bytes}");
+            assert_eq!(
+                reply["result"]["content"][0]["text"],
+                "That request was too long."
+            );
+            // The run is told a call wasn't taken, and gets none of its arguments.
+            assert!(matches!(reports.try_recv(), Ok(Called::Unusable)));
+            assert!(reports.try_recv().is_err());
+        }
+        assert_eq!(mailbox.runs.load(Ordering::SeqCst), 0, "a refused call ran");
+
+        // The longest that may be is run, and is the run's first call: the refused ones
+        // didn't count towards its limit.
+        let reply = replied(&session, &call(2, "search_mail", query(MAX_ARGUMENTS))).await;
+        assert_eq!(reply["result"]["isError"], json!(false));
+        assert_eq!(mailbox.runs.load(Ordering::SeqCst), 1);
+        let Ok(Called::Started { id, arguments, .. }) = reports.try_recv() else {
+            panic!("the call's start wasn't reported");
+        };
+        assert_eq!(id, 1);
+        assert_eq!(arguments.to_string().len(), MAX_ARGUMENTS);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_never_returns_is_given_up_on() {
+        let limits = Limits {
+            tool_limit: Duration::from_millis(100),
+            ..Limits::default()
+        };
+        let (session, mailbox, mut reports) = faulty(limits);
+        let search = call(1, "search_mail", json!({ "query": "renewal" }));
+        let reply = tokio::time::timeout(PATIENCE, replied(&session, &search))
+            .await
+            .expect("a call that never returns is answered all the same");
+        assert_eq!(reply["id"], 1);
+        assert_eq!(
+            reply["result"],
+            json!({
+                "content": [{ "type": "text", "text": "That took too long." }],
+                "isError": true,
+            })
+        );
+
+        assert!(matches!(
+            reports.try_recv(),
+            Ok(Called::Started { id: 1, .. })
+        ));
+        let Ok(Called::Finished {
+            id,
+            ok,
+            summary,
+            cut_short,
+        }) = reports.try_recv()
+        else {
+            panic!("the call's end wasn't reported");
+        };
+        assert_eq!(
+            (id, ok, summary.as_str(), cut_short),
+            (1, false, "took too long", false)
+        );
+        assert!(reports.try_recv().is_err());
+
+        // The search itself was stopped, and isn't left running with nobody to tell.
+        until("the search to be stopped", || {
+            mailbox.stopped.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert_eq!(mailbox.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_panics_is_answered_without_its_words() {
+        let (session, mailbox, mut reports) = faulty(Limits::default());
+        for (number, arguments) in [
+            (1, json!({ "thread_id": FIGMA })),
+            (2, json!({ "thread_id": FIGMA, "late": true })),
+        ] {
+            let read = call(number, "read_thread", arguments);
+            let line = tokio::time::timeout(PATIENCE, answer(&read.to_string(), &session))
+                .await
+                .expect("a call whose tool panicked is answered in time")
+                .expect("a call whose tool panicked is answered");
+            for word in ["Maya", "renews", "Reply", "panic"] {
+                assert!(!line.contains(word), "{word} is in the reply");
+            }
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], number);
+            assert_eq!(
+                reply["result"],
+                json!({
+                    "content": [{ "type": "text", "text": "That didn't work." }],
+                    "isError": true,
+                })
+            );
+
+            assert!(matches!(reports.try_recv(), Ok(Called::Started { .. })));
+            let Ok(Called::Finished {
+                id, ok, summary, ..
+            }) = reports.try_recv()
+            else {
+                panic!("the call's end wasn't reported");
+            };
+            assert_eq!((id, ok, summary.as_str()), (number, false, "didn't work"));
+            assert!(reports.try_recv().is_err());
+        }
+        assert_eq!(mailbox.runs.load(Ordering::SeqCst), 2);
+
+        // And the server goes on answering.
+        let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+        assert!(replied(&session, &list).await["result"]["tools"].is_array());
+    }
+
+    #[tokio::test]
+    async fn no_call_runs_before_the_run_has_checked_its_program() {
+        let mailbox = Arc::new(Mailbox::default());
+        let (called, mut reports) = unbounded_channel();
+        let (checked, passed) = watch::channel(false);
+        let session = Session::new(mailbox.clone(), Limits::default(), called, passed);
+
+        let search = call(1, "search_mail", json!({ "query": "renewal" })).to_string();
+        let asking = answer(&search, &session);
+        tokio::pin!(asking);
+        assert!(
+            tokio::time::timeout(A_WHILE, &mut asking).await.is_err(),
+            "a call was answered before the check"
+        );
+        assert_eq!(mailbox.runs.load(Ordering::SeqCst), 0);
+        assert!(reports.try_recv().is_err(), "and the run heard of it");
+
+        // The program can still get ready meanwhile.
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+        assert!(replied(&session, &list).await["result"]["tools"].is_array());
+        assert!(matches!(reports.try_recv(), Ok(Called::Alive)));
+
+        checked.send_replace(true);
+        let line = tokio::time::timeout(PATIENCE, asking)
+            .await
+            .expect("the call is answered once the check has passed")
+            .expect("a reply");
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], FOUND);
+        assert_eq!(mailbox.runs.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            reports.try_recv(),
+            Ok(Called::Started { id: 1, .. })
+        ));
+
+        // A run that ended without passing the check never runs a call.
+        let (called, mut reports) = unbounded_channel();
+        let (checked, passed) = watch::channel(false);
+        let session = Session::new(mailbox.clone(), Limits::default(), called, passed);
+        drop(checked);
+        let reply = replied(
+            &session,
+            &call(3, "search_mail", json!({ "query": "renewal" })),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], json!(true));
+        assert_ne!(reply["result"]["content"][0]["text"], FOUND);
+        assert_eq!(mailbox.runs.load(Ordering::SeqCst), 1);
+        assert!(reports.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_connection_has_eight_answers_under_way_at_most() {
+        let dir = crate::run::folder().unwrap();
+        let mailbox = Arc::new(Faulty::new());
+        let (called, _reports) = unbounded_channel();
+        let server = Server::start(
+            dir.path(),
+            mailbox.clone(),
+            Limits::default(),
+            called,
+            passed(),
+        )
+        .unwrap();
+        let mut client = BufReader::new(UnixStream::connect(server.socket()).await.unwrap());
+
+        // Twelve searches that don't return, asked without reading a reply.
+        for number in 1..=12u64 {
+            let search = call(number, "search_mail", json!({ "query": "renewal" }));
+            send(&mut client, &search.to_string()).await;
+        }
+        until("eight searches to be under way", || {
+            mailbox.runs.load(Ordering::SeqCst) >= 8
+        })
+        .await;
+        tokio::time::sleep(A_WHILE).await;
+        assert_eq!(
+            mailbox.runs.load(Ordering::SeqCst),
+            8,
+            "a ninth request was taken while eight were under way"
+        );
+
+        // The rest waited, and are answered once there is room.
+        mailbox.go.add_permits(1);
+        let mut answered = Vec::new();
+        for _ in 0..12 {
+            let reply = next(&mut client).await;
+            assert_eq!(reply["result"]["isError"], json!(false));
+            answered.push(reply["id"].as_u64().expect("the request's number"));
+        }
+        answered.sort_unstable();
+        assert_eq!(answered, (1..=12).collect::<Vec<u64>>());
+        assert_eq!(mailbox.runs.load(Ordering::SeqCst), 12);
     }
 }

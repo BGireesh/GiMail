@@ -29,9 +29,13 @@ use crate::{AiError, Choice, Tool};
 /// from what it has.
 pub const MAX_TOOL_CALLS: usize = 40;
 /// How long a run may go with no progress before it is stopped. The time a tool call spends
-/// inside Exo doesn't count.
+/// inside Exo doesn't count, and is at most [`TOOL_LIMIT`] a call.
 pub const IDLE_LIMIT: Duration = Duration::from_secs(120);
-/// Refused calls after the limit before the run is ended.
+/// How long one tool call may take inside Exo. A call that takes longer is given up on and
+/// answered as failed, so a call that never returns can't hold the run open for good.
+pub const TOOL_LIMIT: Duration = Duration::from_secs(60);
+/// Calls that weren't run before the run is ended: the ones refused after the limit, and the
+/// ones that named no tool of Exo's or had arguments too long to take.
 pub const REFUSALS_BEFORE_END: usize = 5;
 /// Why a run failed, when nothing came from it for [`IDLE_LIMIT`].
 pub const WENT_QUIET: &str = "it went quiet for 2 minutes, so it was stopped";
@@ -54,6 +58,8 @@ pub struct Limits {
     pub tool_calls: usize,
     /// How long it may go with no progress ([`IDLE_LIMIT`]).
     pub idle: Duration,
+    /// How long one tool call may take ([`TOOL_LIMIT`]).
+    pub tool_limit: Duration,
 }
 
 impl Default for Limits {
@@ -61,6 +67,7 @@ impl Default for Limits {
         Self {
             tool_calls: MAX_TOOL_CALLS,
             idle: IDLE_LIMIT,
+            tool_limit: TOOL_LIMIT,
         }
     }
 }
@@ -360,6 +367,7 @@ mod tests {
             Limits {
                 tool_calls: 40,
                 idle: Duration::from_secs(120),
+                tool_limit: Duration::from_secs(60),
             }
         );
     }

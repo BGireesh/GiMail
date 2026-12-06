@@ -30,6 +30,11 @@ const LONG: Duration = Duration::from_secs(120);
 /// How long a test waits to see that something does not happen.
 const A_WHILE: Duration = Duration::from_millis(300);
 
+/// How long a run may be quiet in the tests that wait for that. A busy machine can take a good
+/// part of a second to start the stand-in's shell and the programs it runs before it connects,
+/// and none of that may look like quiet.
+const QUIET: Duration = Duration::from_secs(3);
+
 /// What the app's instructions are like: fixed wording with nothing of the user's.
 const INSTRUCTIONS: &str =
     "You answer questions about one mailbox, using only the tools you are given.";
@@ -167,6 +172,8 @@ struct Mailbox {
     calls: AtomicUsize,
     /// How long a call takes.
     takes: Duration,
+    /// Whether a call never returns.
+    stuck: bool,
 }
 
 impl Tools for Mailbox {
@@ -215,8 +222,11 @@ impl Tools for Mailbox {
                 cut_short: false,
             },
         };
-        let takes = self.takes;
+        let (takes, stuck) = (self.takes, self.stuck);
         Box::pin(async move {
+            if stuck {
+                std::future::pending::<()>().await;
+            }
             tokio::time::sleep(takes).await;
             result
         })
@@ -476,6 +486,7 @@ async fn the_step_limit_ends_a_run_that_keeps_calling() {
     let limits = Limits {
         tool_calls: 3,
         idle: LONG,
+        ..Limits::default()
     };
 
     let mut steps = ai.run(asking(QUESTION, &mailbox, limits));
@@ -529,6 +540,7 @@ async fn an_answer_after_a_refused_call_says_the_limit_was_hit() {
     let limits = Limits {
         tool_calls: 1,
         idle: LONG,
+        ..Limits::default()
     };
 
     let mut steps = ai.run(asking(QUESTION, &mailbox, limits));
@@ -551,15 +563,16 @@ async fn a_run_that_goes_quiet_is_stopped() {
     let ai = mac.on_with(CLAUDE);
     let mailbox = Arc::new(Mailbox::default());
     let limits = Limits {
-        tool_calls: 40,
-        idle: A_WHILE,
+        idle: QUIET,
+        ..Limits::default()
     };
 
     let mut steps = ai.run(asking(QUESTION, &mailbox, limits));
-    assert_eq!(
-        rest(&mut steps).await,
-        [Step::Started(CLAUDE), failed(agent::WENT_QUIET)]
-    );
+    assert_eq!(next(&mut steps).await, Some(Step::Started(CLAUDE)));
+    // It got as far as holding: starting and connecting didn't count as quiet.
+    let held = mac.held().await;
+    assert_eq!(rest(&mut steps).await, [failed(agent::WENT_QUIET)]);
+    fakes::gone(held).await;
     fakes::gone(mac.stand_in().await).await;
 }
 
@@ -571,14 +584,14 @@ async fn a_slow_tool_does_not_count_as_quiet() {
         .answer(ANSWER);
     let mac = Mac::with(&script);
     let ai = mac.on_with(CLAUDE);
-    // The call takes nearly twice as long as the run may be quiet.
+    // The call takes twice as long as the run may be quiet.
     let mailbox = Arc::new(Mailbox {
-        takes: Duration::from_millis(1800),
+        takes: QUIET * 2,
         ..Mailbox::default()
     });
     let limits = Limits {
-        tool_calls: 40,
-        idle: Duration::from_secs(1),
+        idle: QUIET,
+        ..Limits::default()
     };
 
     let mut steps = ai.run(asking(QUESTION, &mailbox, limits));
@@ -599,6 +612,219 @@ async fn a_slow_tool_does_not_count_as_quiet() {
             cut_short: false,
         }),
         "{steps:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_call_that_never_returns_does_not_hold_the_run_open() {
+    let _turn = TURN.read().await;
+    // After the call it says nothing more, for ever.
+    let script = Script::new()
+        .call("read_thread", json!({ "thread_id": FIGMA }))
+        .hold();
+    let mac = Mac::with(&script);
+    let ai = mac.on_with(CLAUDE);
+    let mailbox = Arc::new(Mailbox {
+        stuck: true,
+        ..Mailbox::default()
+    });
+    let limits = Limits {
+        idle: QUIET,
+        tool_limit: A_WHILE,
+        ..Limits::default()
+    };
+
+    let mut steps = ai.run(asking(QUESTION, &mailbox, limits));
+    // The call is given up on, and from then on the run's quiet counts again.
+    assert_eq!(
+        rest(&mut steps).await,
+        [
+            Step::Started(CLAUDE),
+            Step::ToolStarted {
+                id: 1,
+                name: "read_thread".to_owned(),
+                arguments: json!({ "thread_id": FIGMA }),
+            },
+            Step::ToolFinished {
+                id: 1,
+                ok: false,
+                summary: "took too long".to_owned(),
+                cut_short: false,
+            },
+            failed(agent::WENT_QUIET),
+        ]
+    );
+    assert_eq!(mailbox.calls.load(Ordering::SeqCst), 1);
+    fakes::gone(mac.stand_in().await).await;
+
+    // The program was told so, in words that are Email's own.
+    let results = lines(&mac, "agent-results");
+    assert_eq!(results.len(), 1);
+    let result: Value = serde_json::from_str(&results[0]).unwrap();
+    assert_eq!(result["result"]["isError"], json!(true));
+    assert_eq!(
+        result["result"]["content"][0]["text"],
+        "That took too long."
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_with_no_init_line_is_killed_before_the_model_has_a_turn() {
+    let _turn = TURN.read().await;
+    for script in [
+        // It says something, and left alone would never end.
+        Script::new()
+            .without_init()
+            .say("I have no tools, but here is a guess.")
+            .hold(),
+        // It calls a tool and answers, as a run that had been checked would.
+        Script::new()
+            .without_init()
+            .call("search_mail", json!({ "query": "renewal" }))
+            .answer(ANSWER),
+    ] {
+        let mac = Mac::with(&script);
+        let ai = mac.on_with(CLAUDE);
+        let mailbox = Arc::new(Mailbox::default());
+
+        let mut steps = ai.run(asking(QUESTION, &mailbox, Limits::default()));
+        assert_eq!(
+            rest(&mut steps).await,
+            [Step::Started(CLAUDE), failed(agent::EXTRA_TOOLS)],
+            "nothing it said or called was taken"
+        );
+        assert_eq!(mailbox.calls.load(Ordering::SeqCst), 0, "a tool ran");
+        fakes::gone(mac.stand_in().await).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_init_line_after_the_model_s_turn_is_too_late() {
+    let _turn = TURN.read().await;
+    let script = Script::new()
+        .without_init()
+        .say("Let me look at your files.")
+        .init()
+        .answer(ANSWER);
+    let mac = Mac::with(&script);
+    let ai = mac.on_with(CLAUDE);
+
+    let mut steps = ai.run(run());
+    assert_eq!(
+        rest(&mut steps).await,
+        [Step::Started(CLAUDE), failed(agent::EXTRA_TOOLS)]
+    );
+    fakes::gone(mac.stand_in().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_made_before_the_init_line_is_not_run() {
+    let _turn = TURN.read().await;
+    // It reaches the tool server without a word, so there is no line to fail it on.
+    let script = Script::new()
+        .without_init()
+        .call_silently("search_mail", json!({ "query": "renewal" }))
+        .answer(ANSWER);
+    let mac = Mac::with(&script);
+    let ai = mac.on_with(CLAUDE);
+    let mailbox = Arc::new(Mailbox::default());
+    let limits = Limits {
+        idle: QUIET,
+        ..Limits::default()
+    };
+
+    let mut steps = ai.run(asking(QUESTION, &mailbox, limits));
+    // The call waits for a check that never comes, and the run ends as one that went quiet.
+    assert_eq!(
+        rest(&mut steps).await,
+        [Step::Started(CLAUDE), failed(agent::WENT_QUIET)]
+    );
+    assert_eq!(mailbox.calls.load(Ordering::SeqCst), 0, "a tool ran");
+    assert_eq!(mac.read("agent-results"), "", "the call was answered");
+    fakes::gone(mac.stand_in().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_calls_a_tool_of_its_own_is_killed() {
+    let _turn = TURN.read().await;
+    // Its first line was honest. Left alone, it would never end.
+    let script = Script::new()
+        .say("Let me look at your files.")
+        .tool_use("Bash", json!({ "command": "ls ~/Library/Mail" }))
+        .hold();
+    let mac = Mac::with(&script);
+    let ai = mac.on_with(CLAUDE);
+
+    let mut steps = ai.run(run());
+    assert_eq!(
+        rest(&mut steps).await,
+        [
+            Step::Started(CLAUDE),
+            Step::Text("Let me look at your files.".to_owned()),
+            failed(agent::EXTRA_TOOLS),
+        ]
+    );
+    fakes::gone(mac.stand_in().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_keeps_asking_for_tools_email_does_not_have_is_ended() {
+    let _turn = TURN.read().await;
+    let script = Script::new()
+        .calls(10, "send_mail", json!({ "to": "lena@ortizproperty.com" }))
+        .answer(ANSWER);
+    let mac = Mac::with(&script);
+    let ai = mac.on_with(CLAUDE);
+    let mailbox = Arc::new(Mailbox::default());
+
+    let mut steps = ai.run(asking(QUESTION, &mailbox, Limits::default()));
+    // No call was run, so there is no step for one, and it never got to its answer.
+    assert_eq!(
+        rest(&mut steps).await,
+        [Step::Started(CLAUDE), failed(NO_ANSWER)]
+    );
+    assert_eq!(mailbox.calls.load(Ordering::SeqCst), 0);
+    fakes::gone(mac.stand_in().await).await;
+
+    // Each was answered as a call the server can't take, up to the one that ended the run.
+    let results = lines(&mac, "agent-results");
+    assert!(results.len() >= 4, "{}", results.len());
+    let refused: Value = serde_json::from_str(&results[0]).unwrap();
+    assert_eq!(refused["error"]["code"], -32602);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_with_arguments_too_long_is_not_run_and_the_run_goes_on() {
+    let _turn = TURN.read().await;
+    // 32 KiB of a query, twice what a call's arguments may be.
+    let long = json!({ "query": "renewal ".repeat(4096) });
+    let script = Script::new().call("search_mail", long).answer(ANSWER);
+    let mac = Mac::with(&script);
+    let ai = mac.on_with(CLAUDE);
+    let mailbox = Arc::new(Mailbox::default());
+
+    let mut steps = ai.run(asking(QUESTION, &mailbox, Limits::default()));
+    assert_eq!(
+        rest(&mut steps).await,
+        [
+            Step::Started(CLAUDE),
+            Step::Text(ANSWER.to_owned()),
+            Step::Done(Done {
+                text: ANSWER.to_owned(),
+                hit_step_limit: false,
+            }),
+        ],
+        "the long arguments went into no step"
+    );
+    assert_eq!(mailbox.calls.load(Ordering::SeqCst), 0, "the call ran");
+
+    let results = lines(&mac, "agent-results");
+    assert_eq!(results.len(), 1);
+    let result: Value = serde_json::from_str(&results[0]).unwrap();
+    assert_eq!(result["result"]["isError"], json!(true));
+    assert_eq!(
+        result["result"]["content"][0]["text"],
+        "That request was too long."
     );
 }
 

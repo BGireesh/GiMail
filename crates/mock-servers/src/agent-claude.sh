@@ -20,6 +20,8 @@
 #   call REQUEST      send REQUEST to the tool server and wait for one reply
 #   hold              wait for a `sleep` whose process number is in `$HOME/child`
 #   exit CODE         end with CODE
+#   init              print the `init` line here
+#   no-init           don't print the `init` line before the script is played
 #   init-tools JSON   what the `init` line lists as its tools, instead of the allowed ones
 #   exo-status WORD   what the `init` line says of the tool server, instead of the truth
 
@@ -81,13 +83,20 @@ if [ -n "$allowed" ]; then
   tools="[\"$(printf '%s' "$allowed" | sed 's/,/","/g')\"]"
 fi
 script="$HOME/agent-script"
+no_init=
 if [ -f "$script" ]; then
   claimed=$(sed -n 's/^init-tools //p' "$script")
   [ -z "$claimed" ] || tools=$claimed
   claimed=$(sed -n 's/^exo-status //p' "$script")
   [ -z "$claimed" ] || status=$claimed
+  no_init=$(sed -n 's/^no-init$/yes/p' "$script")
 fi
-printf '{"type":"system","subtype":"init","cwd":"%s","session_id":"00000000-0000-4000-8000-000000000000","tools":%s,"mcp_servers":[{"name":"exo","status":"%s","source":"dynamic"}],"model":"claude-fable-5-2","permissionMode":"default"}\n' "$(pwd)" "$tools" "$status"
+
+# Prints the `init` line: what the program started with.
+init_line() {
+  printf '{"type":"system","subtype":"init","cwd":"%s","session_id":"00000000-0000-4000-8000-000000000000","tools":%s,"mcp_servers":[{"name":"exo","status":"%s","source":"dynamic"}],"model":"claude-fable-5-2","permissionMode":"default"}\n' "$(pwd)" "$tools" "$status"
+}
+[ -n "$no_init" ] || init_line
 
 [ -f "$script" ] || exit 0
 while IFS= read -r line <&5; do
@@ -95,6 +104,7 @@ while IFS= read -r line <&5; do
   rest=${line#* }
   case "$op" in
   print) printf '%s\n' "$rest" ;;
+  init) init_line ;;
   call)
     ask "$rest"
     printf '%s\n' "$reply" >> "$HOME/agent-results"

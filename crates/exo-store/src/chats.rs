@@ -9,7 +9,9 @@
 //!
 //! None of the writes here ticks [`Store::changes`], so the mail list doesn't load again for a
 //! chat. A write to a message or step whose chat was deleted changes nothing, so a run that is
-//! still going when its chat is deleted leaves nothing behind.
+//! still going when its chat is deleted leaves nothing behind. A write to an answer that has
+//! ended, or to a step of one, changes nothing either: the first ending wins, and the answer
+//! keeps the text and steps it had then.
 //!
 //! An answer written as [`ChatState::Running`] carries a number the store makes each time it
 //! opens. One that carries another open's number was cut off by a quit, and reads as
@@ -554,7 +556,9 @@ impl Store {
 
     /// Records that the agent called `tool` with `arguments` for message `message`, and returns
     /// the step's number within the message, from 1. `None` when the message is gone (its chat
-    /// was deleted), and then nothing is written.
+    /// was deleted) or has ended (the user stopped it, say), and then nothing is written: an
+    /// answer that has ended gains no step, so a tool call a stopped run still had queued
+    /// leaves nothing behind.
     ///
     /// # Errors
     /// On database failures.
@@ -566,12 +570,12 @@ impl Store {
     ) -> Result<Option<u32>> {
         let mut db = self.inner.db.clone();
         let mut write = self.inner.begin(&mut db).await?;
-        if AgentMessageRow::filter_by_id(message)
+        let running = AgentMessageRow::filter_by_id(message)
             .first()
             .exec(write.exec())
             .await?
-            .is_none()
-        {
+            .is_some_and(|row| row.state == ChatState::Running.as_str());
+        if !running {
             write.commit().await?;
             return Ok(None);
         }
@@ -594,7 +598,9 @@ impl Store {
     }
 
     /// Records how step `number` of message `message` ended. A step that is gone (its chat was
-    /// deleted) is left gone.
+    /// deleted) is left gone. One whose message has ended is left as it was when the message
+    /// ended: a step the user's Stop cut off stays without an outcome, however its tool call
+    /// comes back afterwards, so a stopped answer reads the same from then on.
     ///
     /// # Errors
     /// On database failures.
@@ -606,6 +612,14 @@ impl Store {
     ) -> Result<()> {
         let mut db = self.inner.db.clone();
         let mut write = self.inner.begin(&mut db).await?;
+        let running = AgentMessageRow::filter_by_id(message)
+            .first()
+            .exec(write.exec())
+            .await?
+            .is_some_and(|row| row.state == ChatState::Running.as_str());
+        if !running {
+            return write.commit().await;
+        }
         let fields = AgentStepRow::fields();
         AgentStepRow::filter(
             fields
