@@ -6,6 +6,7 @@
 //! long one. The tools are called as a run calls them, through [`Tools::call`], and what comes
 //! back is read as the JSON the model would read.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +14,9 @@ use std::time::Duration;
 
 use exo_ai::agent::{ToolResult, Tools};
 use exo_store::{
-    CalendarEvent, EventAttendee, EventStatus, EventTime, Options, Remote, RsvpStatus, SaveNote,
-    ShowAs, Store, StoredEvent, ThreadId,
+    AccessRole, AccountCalendar, Attachment, Body, Calendar, CalendarEvent, CalendarProviderKind,
+    Contact, EventAttendee, EventStatus, EventTime, MessageDetail, Options, Remote, RsvpStatus,
+    SaveNote, SearchQuery, ShowAs, Store, StoredEvent, ThreadId, TokenKind,
 };
 use jiff::civil::{Date, date, time};
 use jiff::tz::TimeZone;
@@ -22,12 +24,17 @@ use jiff::{SignedDuration, Timestamp, ToSpan, Zoned};
 use mock_servers::{Config, DEV_ACCESS_TOKEN, MockServer};
 use serde_json::{Value, json};
 
-use super::calendar::{busy_spans, free_slots};
-use super::mail::understood;
-use super::{Class, MAX_BODY, MAX_RESULT, Sources, Toolbox, clean, step_line, wrap};
+use super::calendar::{COUNTED_OWN, COUNTED_SHOWN, Calendars, busy_spans, empty_days, free_slots};
+use super::mail::{FOLDERS, OPERATORS, Query, Takes, checked, fit_messages, read_message};
+use super::{
+    Class, Found, MAX_BODY, MAX_RESULT, Sources, Toolbox, clean, fit_list, one_line, step_line,
+    wrap,
+};
 
 /// The mock's account.
 const ACCOUNT: &str = "maya@brightmoor.co";
+/// A second account of the same person's, for what must keep two accounts apart.
+const PERSONAL: &str = "maya.okafor@gmail.com";
 
 /// The ten tools of stage 1, in the order they are listed.
 const NAMES: [&str; 10] = [
@@ -103,18 +110,25 @@ struct Account {
     /// The mock.
     server: MockServer,
     /// The store's folder, kept until the test ends.
-    _dir: TempDir,
+    dir: Arc<TempDir>,
+    /// The account's address, which its store is named by.
+    name: String,
     /// The account's store.
     store: Store,
 }
 
 impl Account {
-    /// A new mock, and an empty store on it.
+    /// A new mock, and an empty store on it in a folder of its own.
     async fn start() -> Self {
+        Self::open(Arc::new(TempDir::new()), ACCOUNT).await
+    }
+
+    /// A new mock, and an empty store on it for the account `name`, kept in `dir`. Email keeps
+    /// every account's store in one folder, each named by its address, and so can a test.
+    async fn open(dir: Arc<TempDir>, name: &str) -> Self {
         let server = MockServer::start(Config::default())
             .await
             .expect("the mock starts");
-        let dir = TempDir::new();
         let options = Options {
             backoff: Duration::from_millis(5),
             quota: None,
@@ -123,7 +137,7 @@ impl Account {
         };
         let store = Store::open_with(
             dir.path(),
-            ACCOUNT,
+            name,
             Remote::gmail(
                 server.endpoints(),
                 gmail::StaticToken(DEV_ACCESS_TOKEN.into()),
@@ -134,7 +148,8 @@ impl Account {
         .expect("the store opens");
         Self {
             server,
-            _dir: dir,
+            dir,
+            name: name.to_owned(),
             store,
         }
     }
@@ -192,12 +207,13 @@ impl Account {
 
     /// [`toolbox`](Self::toolbox), online or not.
     fn toolbox_with(&self, online: bool) -> Toolbox {
+        let shown = vec![self.name.clone()];
         Toolbox::new(Sources {
             store: self.store.clone(),
-            me: ACCOUNT.to_owned(),
+            me: self.name.clone(),
             zone: new_york(),
             now: Arc::new(|| at(60)),
-            calendars: Arc::new(|| vec![ACCOUNT.to_owned()]),
+            calendars: Arc::new(move || shown.clone()),
             online: Arc::new(move || online),
         })
     }
@@ -430,41 +446,247 @@ async fn every_schema_is_an_object_that_refuses_other_arguments() {
     }
 }
 
+/// A search for each operator and each fixed value in [`OPERATORS`], its operator last, and the
+/// subject of the mail it must find in [`mailbox`] once Figma's thread has a note ([`noted`]):
+/// `None` where the fixtures have no such mail. A search in the store's own lists (`in:trash`)
+/// finds whatever is there.
+const SAMPLES: &[(&str, &str, Option<&str>)] = &[
+    (
+        "from",
+        "from:bortiz@marlowfinch.law",
+        Some("MSA v3 redlines"),
+    ),
+    ("from", "lease from:me", Some("lease renewal")),
+    ("to", "lease to:lena", Some("lease renewal")),
+    ("cc", "redlines cc:daniel", Some("MSA v3 redlines")),
+    ("bcc", "bcc:daniel", None),
+    ("subject", "subject:redlines", Some("MSA v3 redlines")),
+    (
+        "subject",
+        "subject:\"plan renews\"",
+        Some("Your plan renews Dec 14"),
+    ),
+    (
+        "filename",
+        "filename:Calloway_MSA_v3_redline.pdf",
+        Some("MSA v3 redlines"),
+    ),
+    ("notes", "notes:seats", Some("Your plan renews Dec 14")),
+    ("has", "redlines has:attachment", Some("MSA v3 redlines")),
+    ("has", "has:notes", Some("Your plan renews Dec 14")),
+    ("is", "renews is:unread", Some("Your plan renews Dec 14")),
+    ("is", "redlines is:read", Some("MSA v3 redlines")),
+    (
+        "is",
+        "atlas is:starred",
+        Some("Atlas beta: feedback from our dispatch team"),
+    ),
+    ("in", "renews in:inbox", Some("Your plan renews Dec 14")),
+    ("in", "lease in:sent", Some("lease renewal")),
+    ("in", "in:draft", None),
+    ("in", "in:drafts", None),
+    ("in", "in:trash", None),
+    ("in", "in:spam", None),
+    ("label", "potato label:family", Some("Thanksgiving 🦃")),
+    (
+        "label",
+        "redlines label:clients/calloway",
+        Some("MSA v3 redlines"),
+    ),
+    (
+        "label",
+        "renews label:inbox",
+        Some("Your plan renews Dec 14"),
+    ),
+    (
+        "after",
+        "renews after:2026/11/17",
+        Some("Your plan renews Dec 14"),
+    ),
+    (
+        "before",
+        "redlines before:2026/11/17",
+        Some("MSA v3 redlines"),
+    ),
+];
+
+/// The categories a mailbox can have, as the store's parser names them (`CATEGORIES`,
+/// crates/exo-store/src/query/parse.rs lines 390 to 400).
+const CATEGORIES: [&str; 8] = [
+    "primary",
+    "social",
+    "forums",
+    "updates",
+    "promotions",
+    "reservations",
+    "purchases",
+    "personal",
+];
+
+/// What the store's parser reads and [`OPERATORS`] leaves out on purpose, each as a query: an
+/// operator, or a value of one.
+const LEFT_OUT: &[&str] = &[
+    "hasattachment:yes",
+    "isflagged:yes",
+    "isread:no",
+    "attachment:redline",
+    "list:announce.brightmoor.co",
+    "rfc822msgid:CAF8k2j9@mail.gmail.com",
+    "replyto:lena",
+    "deliveredto:maya@brightmoor.co",
+    "l:family",
+    "note:seats",
+    "autolabel:newsletters",
+    "kind:meetings",
+    "older:2026/11/17",
+    "newer:2026/11/17",
+    "has:star",
+    "is:flagged",
+    "is:shared",
+];
+
+/// The day the tools' clock is on ([`at`]), in New York.
+fn today() -> Date {
+    date(2026, 11, 17)
+}
+
+/// The slugs of the labels a pure check of a query knows: two of the mock's own, by name and
+/// by id, and a category.
+fn label_slugs() -> HashSet<String> {
+    [
+        "family",
+        "label_7",
+        "clients/calloway",
+        "label_5",
+        "team-updates",
+        "label_12",
+        "inbox",
+        "important",
+        "category_personal",
+        "category_social",
+    ]
+    .map(str::to_owned)
+    .into()
+}
+
+/// `query` as [`checked`] lets it through on [`today`] in New York, with [`label_slugs`].
+fn check(query: &str) -> Result<Query, String> {
+    checked(query, today(), &new_york(), &label_slugs())
+}
+
+/// The second New York's `day` starts at, as a search is given a date.
+fn day_second(day: Date) -> i64 {
+    day.to_zoned(new_york())
+        .expect("a midnight")
+        .timestamp()
+        .as_second()
+}
+
 #[tokio::test]
-async fn the_search_description_names_every_operator_the_parser_reads() {
+async fn the_search_description_names_every_operator_in_the_table() {
     let account = Account::start().await;
     let specs = account.toolbox().specs();
     let search = specs
         .iter()
         .find(|spec| spec.name == "search_mail")
         .expect("search_mail");
-    for operator in [
-        "from:",
-        "to:",
-        "cc:",
-        "bcc:",
-        "subject:",
-        "filename:",
-        "has:attachment",
-        "has:notes",
-        "notes:",
-        "is:unread",
-        "is:read",
-        "is:starred",
-        "in:",
-        "label:",
+    let says = |part: &str| {
+        assert!(
+            search.description.contains(part),
+            "the description leaves out {part}"
+        );
+    };
+    for (operator, takes) in OPERATORS {
+        says(&format!("{operator}:"));
+        if let Takes::OneOf(values) = takes {
+            for value in *values {
+                says(&format!("{operator}:{value}"));
+            }
+        }
+    }
+    for folder in FOLDERS.iter().filter(|folder| **folder != "draft") {
+        says(folder);
+    }
+    for part in [
         "after:YYYY/MM/DD",
-        "before:",
+        "before:YYYY/MM/DD",
+        "time zone",
+        "older_than:",
+        "refused",
+        "double quotes",
         "OR",
+        "NOT",
         "\"",
         "from:me",
+        "list_labels",
         "whole_mailbox",
         "waiting_on_me",
         "waiting_on_them",
+        "in:trash",
     ] {
+        says(part);
+    }
+}
+
+#[test]
+fn every_operator_in_the_table_is_one_the_store_s_parser_reads() {
+    // Every operator, and every value an operator is limited to, has a sample.
+    for (operator, takes) in OPERATORS {
         assert!(
-            search.description.contains(operator),
-            "the description leaves out {operator}"
+            SAMPLES.iter().any(|(sampled, ..)| sampled == operator)
+                || matches!(takes, Takes::Category),
+            "no sample for {operator}:"
+        );
+        if let Takes::OneOf(values) = takes {
+            for value in *values {
+                let term = format!("{operator}:{value}");
+                assert!(
+                    SAMPLES.iter().any(|(_, query, _)| query.ends_with(&term)),
+                    "no sample for {term}"
+                );
+            }
+        }
+    }
+    for folder in FOLDERS {
+        let term = format!("in:{folder}");
+        assert!(
+            SAMPLES.iter().any(|(_, query, _)| query.ends_with(&term)),
+            "no sample for {term}"
+        );
+    }
+    // Each sample is let through, and the store's own parser reads its last term as the
+    // operator it is, never as plain words.
+    let categories =
+        ["category:personal", "category:social"].map(|query| ("category", query, None));
+    for (operator, query, _) in SAMPLES.iter().chain(&categories) {
+        let let_through = check(query).unwrap_or_else(|sentence| panic!("{query}: {sentence}"));
+        let last = SearchQuery::parse(&let_through.text)
+            .last_token()
+            .unwrap_or_else(|| panic!("{query} has a last term"));
+        assert_ne!(last.kind, TokenKind::Text, "{query} is read as plain words");
+        match *operator {
+            "from" | "to" | "cc" | "bcc" => assert_eq!(last.kind, TokenKind::Contact, "{query}"),
+            "in" | "label" | "is" => assert_eq!(last.kind, TokenKind::Label, "{query}"),
+            "category" => assert_eq!(last.kind, TokenKind::Category, "{query}"),
+            "filename" => assert_eq!(last.kind, TokenKind::Filename, "{query}"),
+            _ => assert_eq!(last.kind, TokenKind::Other, "{query}"),
+        }
+    }
+    // What the table doesn't have, the parser reads as plain words, which is why it is refused:
+    // an operator nobody has, a value `has:` doesn't take, a date with an underscore operator.
+    for query in ["priority:high", "has:pdf", "older_than:7d", "newer_than:2d"] {
+        let last = SearchQuery::parse(query).last_token().expect("a term");
+        assert_eq!(last.kind, TokenKind::Text, "{query}");
+        assert!(check(query).is_err(), "{query} is let through");
+    }
+    // And what the parser does read but the table leaves out is refused too.
+    for query in LEFT_OUT {
+        let last = SearchQuery::parse(query).last_token().expect("a term");
+        assert_ne!(last.kind, TokenKind::Text, "the parser reads {query}");
+        let sentence = check(query).expect_err("left out of the table");
+        assert!(
+            sentence.contains(&format!("\"{query}\"")),
+            "{query}: {sentence}"
         );
     }
 }
@@ -560,85 +782,349 @@ async fn search_says_when_there_are_more() {
     assert_eq!(result.summary, "1 thread, more available");
 }
 
+/// Saves the note the samples look for on Figma's thread.
+async fn noted(mail: &Mailbox) {
+    mail.account
+        .store
+        .save_note(
+            SaveNote {
+                draft_id: "4f9c2b1e-8a3d-4c57-9e21-6b0d5a7f3c18".to_owned(),
+                note_id: None,
+                thread_id: ThreadId::new(mail.figma.clone()),
+                message_id: None,
+                html: "<p>Drop to 8 seats before Dec 14.</p>".to_owned(),
+                text: "Drop to 8 seats before Dec 14.".to_owned(),
+                files: Vec::new(),
+            },
+            at(30),
+        )
+        .await
+        .expect("saves")
+        .expect("a note");
+}
+
 #[tokio::test]
-async fn an_operator_the_parser_does_not_know_is_said_back() {
+async fn every_operator_in_the_table_finds_its_mail_in_the_store() {
+    let mail = mailbox().await;
+    noted(&mail).await;
+    let toolbox = mail.account.toolbox();
+    for (_, query, expected) in SAMPLES {
+        let (_, data) = found(
+            &toolbox,
+            "search_mail",
+            json!({ "query": query, "limit": 50 }),
+        )
+        .await;
+        if let Some(subject) = expected {
+            assert!(
+                subjects(&data["threads"]).contains(subject),
+                "{query} should find {subject}: {:?}",
+                subjects(&data["threads"])
+            );
+        }
+        // A term read as plain words would be looked for in the mail's text. None of these is.
+        let narrowed = format!("{query} zzqxnomatch");
+        let (_, data) = found(&toolbox, "search_mail", json!({ "query": narrowed })).await;
+        assert_eq!(data["threads"], json!([]), "{narrowed}");
+    }
+    // An operator narrows: the same words find more without it.
+    let (_, all) = found(
+        &toolbox,
+        "search_mail",
+        json!({ "query": "renewal", "limit": 50 }),
+    )
+    .await;
+    for query in ["renewal from:billing@figma.com", "renewal in:sent"] {
+        let (_, data) = found(
+            &toolbox,
+            "search_mail",
+            json!({ "query": query, "limit": 50 }),
+        )
+        .await;
+        let some = data["threads"].as_array().expect("threads").len();
+        let every = all["threads"].as_array().expect("threads").len();
+        assert!(some > 0 && some < every, "{query}: {some} of {every}");
+    }
+    // A category is one the mailbox has, or the call is refused: never words to look for.
+    let labels = mail.account.store.labels().await.expect("labels");
+    for category in CATEGORIES {
+        let query = format!("category:{category}");
+        let has = labels.iter().any(|label| {
+            label
+                .id
+                .eq_ignore_ascii_case(&format!("category_{category}"))
+        });
+        let result = toolbox.call("search_mail", json!({ "query": query })).await;
+        assert_eq!(result.is_error, !has, "{query}");
+        if !has {
+            assert!(result.text.contains(&format!("\"{query}\"")), "{query}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_search_it_cannot_run_as_written_is_refused() {
     let mail = mailbox().await;
     let toolbox = mail.account.toolbox();
-    let (_, data) = found(
+    // Nothing is taken out of a query: this one used to run as "renewal from:figma", with the
+    // NOT moved onto Figma.
+    let sentence = refused(
         &toolbox,
         "search_mail",
-        json!({ "query": "renewal is:unanswered" }),
+        json!({ "query": "renewal NOT is:unanswered from:figma" }),
     )
     .await;
-    let note = data["note"].as_str().expect("a note");
-    assert!(note.contains("\"is:unanswered\""), "{note}");
+    assert!(sentence.contains("\"is:unanswered\""), "{sentence}");
     assert!(
-        note.contains("waiting_on_me") && note.contains("waiting_on_them"),
-        "{note}"
+        sentence.contains("waiting_on_me") && sentence.contains("waiting_on_them"),
+        "{sentence}"
     );
-    // The rest of the query still ran.
-    assert!(
-        subjects(&data["threads"]).contains(&"Your plan renews Dec 14"),
-        "{:?}",
-        subjects(&data["threads"])
-    );
-
-    // An operator nobody has is read as words, and that is said too.
-    let (_, data) = found(
+    assert!(!sentence.contains('\n'), "one sentence: {sentence}");
+    // A relative date used to find nothing, as if there were no such mail.
+    let sentence = refused(
         &toolbox,
         "search_mail",
-        json!({ "query": "renewal priority:high" }),
+        json!({ "query": "renewal after:7d" }),
     )
     .await;
-    let note = data["note"].as_str().expect("a note");
     assert!(
-        note.contains("\"priority:high\"") && note.contains("plain words"),
-        "{note}"
+        sentence.contains("\"after:7d\"")
+            && sentence.contains("YYYY/MM/DD")
+            && sentence.contains("today is 2026/11/17"),
+        "{sentence}"
     );
-
-    // What the parser does read gets no note, inside quotes or out.
-    for query in [
-        "renewal from:figma is:unread",
-        "renewal -label:inbox OR has:attachment",
+    for (query, names) in [
+        ("renewal older_than:7d", "today is 2026/11/17"),
+        ("renewal priority:high", "\"priority:high\""),
+        ("renewal has:pdf", "has: takes attachment or notes"),
+        ("renewal is:important", "is: takes unread, read or starred"),
+        ("renewal in:anywhere", "list_labels"),
+        ("renewal label:nosuchlabel", "list_labels"),
+        ("is:unanswered", "waiting_on_me"),
+        ("renewal OR lease", "whole_mailbox"),
+        ("{renewal lease}", "whole_mailbox"),
+        ("renewal -(figma datadog)", "before each term"),
+        ("renewal from:", "\"from:\""),
     ] {
-        let (_, data) = found(&toolbox, "search_mail", json!({ "query": query })).await;
-        assert!(
-            data.get("note").is_none(),
-            "{query}: {:?}",
-            data.get("note")
-        );
+        let sentence = refused(&toolbox, "search_mail", json!({ "query": query })).await;
+        assert!(sentence.contains(names), "{query}: {sentence}");
     }
+    // Alternatives are the mail server's to find, so they run when it is asked and reached.
+    let (_, data) = found(
+        &toolbox,
+        "search_mail",
+        json!({ "query": "renewal OR lease", "whole_mailbox": true }),
+    )
+    .await;
+    assert_eq!(data["searched"], json!("the whole mailbox on the server"));
+    let sentence = refused(
+        &mail.account.toolbox_with(false),
+        "search_mail",
+        json!({ "query": "renewal OR lease", "whole_mailbox": true }),
+    )
+    .await;
+    assert!(sentence.contains("couldn't be reached"), "{sentence}");
 
-    // With nothing else to look for, the call is refused with where to go.
-    let sentence = refused(&toolbox, "search_mail", json!({ "query": "is:unanswered" })).await;
-    assert!(sentence.contains("waiting_on_me"), "{sentence}");
+    // What the search does read runs, with no note, and a NOT stays on its own term.
+    let (_, data) = found(
+        &toolbox,
+        "search_mail",
+        json!({ "query": "renewal NOT from:billing@figma.com", "limit": 50 }),
+    )
+    .await;
+    assert!(data.get("note").is_none(), "{:?}", data.get("note"));
+    let threads = subjects(&data["threads"]);
+    assert!(
+        threads.contains(&"lease renewal") && !threads.contains(&"Your plan renews Dec 14"),
+        "{threads:?}"
+    );
+    // Inside double quotes it is words to look for.
+    let (_, data) = found(
+        &toolbox,
+        "search_mail",
+        json!({ "query": "\"renewal is:unanswered\"" }),
+    )
+    .await;
+    assert_eq!(data["threads"], json!([]));
 }
 
 #[test]
-fn a_query_keeps_what_the_search_reads_and_drops_what_it_cannot() {
-    // What the search has no answer to is left out, with or without a minus.
-    let (query, note) = understood("renewal -is:replied from:figma");
-    assert_eq!(query, "renewal from:figma");
-    assert!(
-        note.is_some_and(|note| note.contains("\"is:replied\"") && note.contains("left out")),
-        "it says what it dropped"
+fn a_query_is_let_through_as_written_or_refused() {
+    // What is let through is the query, letter for letter.
+    for query in [
+        "renewal from:figma is:unread",
+        "\"renewal is:unanswered\" lease",
+        "see https://figma.com/billing at 10:30",
+        "standup 10:30:15",
+        "subject:lease:terms",
+        "subject:\"lease renewal\" -label:inbox",
+        "from:(lena priya) has:attachment",
+        "from: lena",
+        "label:Family in:Label_7 label:\"Clients/Calloway\"",
+        "category:social NOT is:starred",
+        "IS:UNREAD In:Sent",
+    ] {
+        let read = check(query).unwrap_or_else(|sentence| panic!("{query}: {sentence}"));
+        assert_eq!(read.text, query);
+        assert!(!read.alternatives && !read.excludes_group, "{query}");
+    }
+    // What the search has no answer to is refused, by name, wherever it stands.
+    for (query, names) in [
+        ("renewal -is:replied from:figma", "\"is:replied\""),
+        ("IS:Unanswered", "\"IS:Unanswered\""),
+        ("is:answered", "waiting_on_them"),
+        ("renewal priority:high", "\"priority:high\""),
+        ("from:(lena priority:high)", "isn't a search operator"),
+        ("has:pdf", "\"has:pdf\""),
+        (
+            "has:star",
+            "has: takes attachment or notes and nothing else",
+        ),
+        (
+            "is:important",
+            "is: takes unread, read or starred and nothing else",
+        ),
+        ("in:anywhere", "\"in:anywhere\""),
+        ("in:all", "names nothing search_mail can look in"),
+        ("label:important", "names nothing search_mail can look in"),
+        ("label:nosuchlabel", "a label's name from list_labels"),
+        ("in:sh_1f3a", "names nothing search_mail can look in"),
+        ("category:forums", "names no category of this mailbox"),
+        (
+            "after:7d",
+            "give the date as YYYY/MM/DD (today is 2026/11/17)",
+        ),
+        ("after:yesterday", "\"after:yesterday\""),
+        ("before:11/17/2026", "isn't a date search_mail reads"),
+        ("after:2026/13/01", "isn't a date search_mail reads"),
+        ("after:(7d)", "isn't a date search_mail reads"),
+        (
+            "newer:2d",
+            "use after: or before: with a date as YYYY/MM/DD",
+        ),
+        ("older_than:7d", "(today is 2026/11/17)"),
+        ("newer_than:2d", "\"newer_than:2d\""),
+        (
+            "from:",
+            "\"from:\" has nothing to look for directly after it",
+        ),
+        ("lease from: -lena", "\"from:\""),
+        ("from: OR lena", "\"from:\""),
+        ("subject:\"\"", "\"subject:\""),
+        ("lease OR", "OR and AND need a term after them"),
+        ("lease AND OR renewal", "OR and AND need a term after them"),
+        ("(lease OR) renewal", "OR and AND need a term after them"),
+    ] {
+        let sentence = check(query).expect_err(query);
+        assert!(sentence.contains(names), "{query}: {sentence}");
+        assert!(!sentence.contains('\n'), "{query}: {sentence}");
+    }
+    // A long term is quoted back short, and on one line.
+    let long = format!(
+        "priority:{}\u{202e}\n{}",
+        "high".repeat(40),
+        "x".repeat(400)
     );
-    let (query, note) = understood("IS:Unanswered");
-    assert_eq!(query, "");
-    assert!(note.is_some());
-    // Inside double quotes it is a phrase, and stays.
-    let phrase = "\"renewal is:unanswered\" lease";
-    assert_eq!(understood(phrase), (phrase.to_owned(), None));
-    // A link and a time of day are no operators.
-    let plain = "see https://figma.com/billing at 10:30";
-    assert_eq!(understood(plain), (plain.to_owned(), None));
-    // An operator nobody has stays in the query, and is said to be read as words.
-    let (query, note) = understood("renewal priority:high");
-    assert_eq!(query, "renewal priority:high");
+    let sentence = check(&long).expect_err("no such operator");
     assert!(
-        note.is_some_and(|note| note.contains("\"priority:high\"") && note.contains("plain words")),
-        "it says how it was read"
+        sentence.chars().count() < 300 && !sentence.contains(['\n', '\u{202e}']),
+        "{sentence}"
     );
+
+    // Alternatives and an excluded group are told apart, for the search to refuse where stored
+    // mail can't answer them.
+    for query in [
+        "lease OR renewal",
+        "lease or renewal",
+        "{lease renewal}",
+        "from:{lena priya}",
+    ] {
+        let read = check(query).expect(query);
+        assert!(read.alternatives && !read.excludes_group, "{query}");
+        assert_eq!(read.text, query);
+    }
+    for query in [
+        "renewal -(figma datadog)",
+        "renewal NOT (figma datadog)",
+        "!{figma datadog}",
+    ] {
+        assert!(check(query).expect(query).excludes_group, "{query}");
+    }
+    assert!(
+        !check("renewal -figma (datadog lease)")
+            .expect("reads")
+            .excludes_group
+    );
+}
+
+#[test]
+fn a_date_is_a_day_in_the_account_s_zone_however_it_is_written() {
+    let start = day_second(date(2026, 11, 17));
+    // Midnight in New York, five hours after midnight UTC.
+    assert_eq!(start, 1_794_891_600);
+    for (query, run) in [
+        ("renews after:2026/11/17", format!("renews after:{start}")),
+        // With dashes the store's parser would read midnight UTC, the evening before here.
+        ("renews after:2026-11-17", format!("renews after:{start}")),
+        ("After:2026/11/17 renews", format!("After:{start} renews")),
+        ("after: 2026/11/17", format!("after: {start}")),
+        (
+            "permit after:2026/11/16 before:2026/11/17",
+            format!(
+                "permit after:{} before:{start}",
+                day_second(date(2026, 11, 16))
+            ),
+        ),
+        (
+            "-before:2026/2/3 \"after:2026/11/17\"",
+            format!(
+                "-before:{} \"after:2026/11/17\"",
+                day_second(date(2026, 2, 3))
+            ),
+        ),
+    ] {
+        assert_eq!(check(query).expect(query).text, run, "{query}");
+    }
+    // The store's parser reads what is passed on as the same moment.
+    let parsed = SearchQuery::parse(&format!("after:{start}"))
+        .last_token()
+        .expect("a term");
+    assert_eq!(parsed.kind, TokenKind::Other);
+    assert_eq!(parsed.value, start.to_string());
+}
+
+#[tokio::test]
+async fn a_date_s_boundary_is_local_midnight() {
+    let account = Account::synced().await;
+    // Monday 2026-11-16 at 21:00 in New York, which is already Tuesday in UTC.
+    account
+        .deliver(
+            -840,
+            json!({
+                "from": "Lena Ortiz <lena@ortizproperty.com>",
+                "subject": "Parking permit expires",
+                "text": "The garage permit for bay 14 expires at the end of the month.",
+            }),
+        )
+        .await;
+    account.sync().await;
+    let toolbox = account.toolbox();
+    for (query, finds) in [
+        ("permit", true),
+        ("permit after:2026/11/16", true),
+        ("permit before:2026/11/17", true),
+        ("permit before:2026-11-17", true),
+        ("permit after:2026/11/17", false),
+        ("permit after:2026-11-17", false),
+        ("permit before:2026/11/16", false),
+    ] {
+        let (_, data) = found(&toolbox, "search_mail", json!({ "query": query })).await;
+        assert_eq!(
+            subjects(&data["threads"]).contains(&"Parking permit expires"),
+            finds,
+            "{query}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -812,6 +1298,359 @@ fn the_wrapper_is_one_line_of_json_whatever_it_holds() {
     assert_eq!(clean("a\0b\u{7}c\r\nd\te\u{1b}[0m\u{85}"), "abc\nd\te[0m");
 }
 
+/// A person as a message's header names them.
+fn contact(name: &str, email: &str) -> Contact {
+    Contact {
+        name: Some(name.to_owned()),
+        email: email.to_owned(),
+        is_me: false,
+    }
+}
+
+/// The message `id` of a thread, from `from` to `to`, as the store gives one.
+fn letter(id: &str, from: Contact, to: Vec<Contact>) -> MessageDetail {
+    MessageDetail {
+        id: id.to_owned(),
+        labels: vec!["INBOX".to_owned()],
+        date: at(0),
+        from: Some(from),
+        to,
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: Vec::new(),
+        subject: "Stock count for the renewal audit".to_owned(),
+        snippet: String::new(),
+        rfc822_id: None,
+        in_reply_to: None,
+        references: Vec::new(),
+        list_id: None,
+        list_unsubscribe: None,
+        list_unsubscribe_post: None,
+        headers: Vec::new(),
+        body: Body::default(),
+        attachments: Vec::new(),
+        failure: None,
+        scheduled: None,
+        sending: false,
+    }
+}
+
+/// A file attached to the message `message`.
+fn attached(message: &str, part: usize, filename: &str, inline: bool) -> Attachment {
+    Attachment {
+        message_id: message.to_owned(),
+        attachment_id: Some(format!("ANGjdJ8w{part:04}")),
+        part_id: part.to_string(),
+        filename: filename.to_owned(),
+        mime_type: "application/pdf".to_owned(),
+        size: 48_213,
+        content_id: None,
+        inline,
+    }
+}
+
+#[test]
+fn a_message_names_only_so_many_people_and_files() {
+    let zone = new_york();
+    let priya = contact("Priya Nair", "priya@northwind-supply.com");
+    let warehouse = |count: usize| -> Vec<Contact> {
+        (0..count)
+            .map(|n| {
+                contact(
+                    &format!("Warehouse {n:04}"),
+                    &format!("warehouse{n:04}@northwind-supply.com"),
+                )
+            })
+            .collect()
+    };
+    // A mail to a whole company: 3,000 people, 40 more copied, 30 files and two inline images.
+    let mut wide = letter("19a3f0c2d4e5b6a7", priya.clone(), warehouse(3000));
+    wide.cc = warehouse(40);
+    wide.attachments = (0..32)
+        .map(|part| {
+            attached(
+                &wide.id,
+                part,
+                &format!("pallet-sheet-{part:02}.pdf"),
+                part < 2,
+            )
+        })
+        .collect();
+    let read = read_message(&zone, &wide, Some("Counts attached."));
+    assert_eq!(read["to"].as_array().map(Vec::len), Some(25));
+    assert_eq!(
+        read["to"][0],
+        json!("Warehouse 0000 <warehouse0000@northwind-supply.com>")
+    );
+    assert_eq!(read["to_omitted"], json!(2975));
+    assert_eq!(read["cc"].as_array().map(Vec::len), Some(25));
+    assert_eq!(read["cc_omitted"], json!(15));
+    assert_eq!(read["attachments"].as_array().map(Vec::len), Some(25));
+    assert_eq!(read["attachments"][0]["name"], json!("pallet-sheet-02.pdf"));
+    assert_eq!(read["attachments_omitted"], json!(5));
+    assert_eq!(read["body"], json!("Counts attached."));
+    let size = read.to_string().chars().count();
+    assert!(size < 10_000, "{size} characters for one short message");
+
+    // A message to a few people says nothing of any left out.
+    let narrow = read_message(
+        &zone,
+        &letter("19a3f0c2d4e5b6a8", priya, warehouse(25)),
+        None,
+    );
+    assert_eq!(narrow["to"].as_array().map(Vec::len), Some(25));
+    for key in ["to_omitted", "cc_omitted", "attachments_omitted"] {
+        assert!(narrow.get(key).is_none(), "{key}");
+    }
+    assert_eq!(narrow["body_missing"], json!(true));
+
+    // No one name, address or file's name is long, whatever the header held.
+    let mut long = letter(
+        "19a3f0c2d4e5b6a9",
+        contact(
+            &"Accounts Team ".repeat(2000),
+            &format!("{}@billing-notices.net", "accounts".repeat(2000)),
+        ),
+        vec![contact(&"Maya Okafor ".repeat(2000), ACCOUNT)],
+    );
+    long.attachments = vec![attached(
+        &long.id,
+        1,
+        &format!("{}.pdf", "invoice".repeat(3000)),
+        false,
+    )];
+    let read = read_message(&zone, &long, Some("See attached."));
+    for field in [
+        &read["from"],
+        &read["to"][0],
+        &read["attachments"][0]["name"],
+    ] {
+        let length = field.as_str().expect("text").chars().count();
+        assert!(length < 400, "{length} characters");
+    }
+}
+
+/// What `messages` take in a result: each one and the commas between them.
+fn taken(messages: &[Value]) -> usize {
+    let list = wrap(Value::Array(messages.to_vec())).chars().count();
+    list - wrap(json!([])).chars().count()
+}
+
+#[test]
+fn a_thread_of_any_length_fits_its_room() {
+    let zone = new_york();
+    let priya = contact("Priya Nair", "priya@northwind-supply.com");
+    let maya = vec![contact("Maya Okafor", ACCOUNT)];
+    // Text that JSON writes longer than it is: quotes, line breaks, a line separator.
+    let body = "Pallet 0412: \"48 cartons\" of oat flour,\ncounted\u{2028}twice.\n".repeat(30);
+    let thread = |count: usize| -> Vec<Value> {
+        (0..count)
+            .map(|n| {
+                let message = letter(&format!("19a3f0c2d4e{n:05}"), priya.clone(), maya.clone());
+                read_message(&zone, &message, Some(&body))
+            })
+            .collect()
+    };
+
+    // A thread with room to spare is given whole.
+    let short = thread(3);
+    let fitted = fit_messages(short.clone(), 1_000_000);
+    assert_eq!(fitted.messages, short);
+    assert_eq!(fitted.omitted, 0);
+
+    // Four thousand messages: the newest keep their bodies, older ones lose them, the oldest go.
+    let room = 40_000;
+    let fitted = fit_messages(thread(4000), room);
+    assert!(
+        taken(&fitted.messages) <= room,
+        "{} characters in a room of {room}",
+        taken(&fitted.messages)
+    );
+    let with_body = fitted
+        .messages
+        .iter()
+        .filter(|message| message["body"].is_string())
+        .count();
+    assert!(with_body >= 1, "the newest message is read");
+    assert_eq!(fitted.omitted, 4000 - with_body);
+    assert_eq!(
+        fitted.messages.last().map(|message| &message["id"]),
+        Some(&json!("19a3f0c2d4e03999"))
+    );
+    assert!(
+        fitted.messages.len() > with_body && fitted.messages.len() < 4000,
+        "{} messages are given",
+        fitted.messages.len()
+    );
+    // The ones that lost their body come before the ones that kept it.
+    let first_kept = fitted
+        .messages
+        .iter()
+        .position(|message| message["body"].is_string())
+        .expect("one with a body");
+    assert!(
+        fitted.messages[first_kept..]
+            .iter()
+            .all(|message| message["body"].is_string())
+    );
+
+    // One message too long for the room alone has its body cut again.
+    let fitted = fit_messages(thread(1), 900);
+    assert_eq!(fitted.messages.len(), 1);
+    assert_eq!(fitted.omitted, 0);
+    assert_eq!(fitted.messages[0]["body_truncated"], json!(true));
+    assert!(
+        body.starts_with(fitted.messages[0]["body"].as_str().expect("a body")),
+        "what is left is its start"
+    );
+    assert!(taken(&fitted.messages) <= 900);
+}
+
+#[test]
+fn no_result_is_larger_than_the_cap() {
+    // A tool that let too much through: its result is replaced, not passed on.
+    let rows: Vec<Value> = (0..2000)
+        .map(|n| json!({ "name": format!("Clients/Calloway/Matter {n:04}"), "id": format!("Label_{n}") }))
+        .collect();
+    let result = Found {
+        data: json!({ "labels": rows, "more": false }),
+        summary: "2000 labels".to_owned(),
+        cut_short: false,
+    }
+    .result();
+    assert!(result.text.chars().count() <= MAX_RESULT);
+    assert!(result.cut_short && !result.is_error);
+    assert_eq!(result.summary, "too large to give");
+    let read: Value = serde_json::from_str(&result.text).expect("one JSON value");
+    assert_eq!(read["untrusted_content"], json!(true));
+    assert_eq!(read["data"]["cut_short"], json!(true));
+    assert!(
+        read["data"]["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("too large")),
+        "{}",
+        read["data"]["note"]
+    );
+
+    // One within the cap goes out as it is.
+    let data = json!({ "labels": [{ "name": "Family", "id": "Label_7" }], "more": false });
+    let result = Found {
+        data: data.clone(),
+        summary: "1 label".to_owned(),
+        cut_short: false,
+    }
+    .result();
+    assert_eq!(result.text, wrap(data));
+    assert!(!result.cut_short);
+    assert_eq!(result.summary, "1 label");
+}
+
+#[test]
+fn a_long_list_is_cut_to_the_cap_and_no_shorter() {
+    let row = |n: usize| {
+        json!({
+            "id": format!("19a3f0c2d4e{n:05}"),
+            "snippet": "Invoice 8841 is \"overdue\":\u{2028}nine days.\n",
+        })
+    };
+    let rows: Vec<Value> = (0..50_000).map(row).collect();
+    let mut data = json!({ "threads": rows, "more": false });
+    assert!(fit_list(&mut data, "threads"));
+    let kept = data["threads"].as_array().expect("threads").len();
+    assert!(kept > 100, "{kept} rows fit");
+    assert!(wrap(data.clone()).chars().count() <= MAX_RESULT);
+    // One more row wouldn't have fitted.
+    data["threads"]
+        .as_array_mut()
+        .expect("threads")
+        .push(row(kept));
+    assert!(wrap(data).chars().count() > MAX_RESULT);
+
+    // A list within the cap is left alone, and so is a result with no such list.
+    let mut small = json!({ "threads": [row(0), row(1)], "more": false });
+    assert!(!fit_list(&mut small, "threads"));
+    assert_eq!(small["threads"].as_array().map(Vec::len), Some(2));
+    let mut other = json!({ "note": "x".repeat(MAX_RESULT) });
+    assert!(!fit_list(&mut other, "threads"));
+}
+
+#[tokio::test]
+async fn a_mail_to_many_people_reads_short() {
+    let account = Account::synced().await;
+    let copied: Vec<String> = (0..60)
+        .map(|n| format!("Dispatch {n:02} <dispatch{n:02}@northwind-supply.com>"))
+        .collect();
+    let id = account
+        .deliver(
+            0,
+            json!({
+                "from": "Priya Nair <priya@northwind-supply.com>",
+                "to": [format!("Maya Okafor <{ACCOUNT}>")],
+                "cc": copied,
+                "subject": "Holiday dispatch rota",
+                "text": "The rota for the last two weeks of December is below.",
+            }),
+        )
+        .await;
+    account.sync().await;
+    let (result, data) = found(
+        &account.toolbox(),
+        "read_thread",
+        json!({ "thread_id": id }),
+    )
+    .await;
+    let message = &data["messages"][0];
+    assert_eq!(message["cc"].as_array().map(Vec::len), Some(25));
+    assert_eq!(message["cc_omitted"], json!(35));
+    assert_eq!(
+        message["cc"][0],
+        json!("Dispatch 00 <dispatch00@northwind-supply.com>")
+    );
+    assert!(message.get("to_omitted").is_none());
+    assert!(result.cut_short, "people were left out, and it says so");
+    assert!(result.text.chars().count() <= MAX_RESULT);
+}
+
+#[test]
+fn text_that_reads_as_something_else_is_taken_out_of_names() {
+    // A file that shows as "invoice_exe.pdf" and is "invoice_fdp.exe".
+    assert_eq!(one_line("invoice_\u{202e}fdp.exe", 200), "invoice_fdp.exe");
+    // Every one of the characters that reorder text, and of those that take no room.
+    for hidden in [
+        '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}',
+    ] {
+        let name = format!("Lena{hidden} Ortiz{hidden}");
+        assert_eq!(
+            one_line(&name, 100),
+            "Lena Ortiz",
+            "U+{:04X}",
+            u32::from(hidden)
+        );
+    }
+    assert_eq!(
+        one_line("billing\u{200b}@figma.com\u{2069}", 254),
+        "billing@figma.com"
+    );
+    // A body loses what reorders it and keeps the joiners some scripts are written with.
+    assert_eq!(
+        clean("Pay \u{202e}0081$\u{202c} by Friday.\u{2066}\nमैं\u{200d}"),
+        "Pay 0081$ by Friday.\nमैं\u{200d}"
+    );
+    // As a message gives them: its sender, the people it is to, its files.
+    let mut message = letter(
+        "19a3f0c2d4e5b6aa",
+        contact("Figma\u{202e} gnilliB", "billing@figma.com\u{200b}"),
+        vec![contact("\u{feff}Maya\u{200b} Okafor", ACCOUNT)],
+    );
+    message.attachments = vec![attached(&message.id, 1, "receipt_\u{202e}fdp.exe", false)];
+    let read = read_message(&new_york(), &message, Some("Thanks\u{202e}!"));
+    assert_eq!(read["from"], json!("Figma gnilliB <billing@figma.com>"));
+    assert_eq!(read["to"], json!([format!("Maya Okafor <{ACCOUNT}>")]));
+    assert_eq!(read["attachments"][0]["name"], json!("receipt_fdp.exe"));
+    assert_eq!(read["body"], json!("Thanks!"));
+}
+
 #[tokio::test]
 async fn a_thread_that_is_not_stored_is_an_error_not_a_panic() {
     let mail = mailbox().await;
@@ -932,6 +1771,16 @@ async fn labels_are_listed_by_name() {
     );
     assert_eq!(result.summary, format!("{} labels", labels.len()));
     assert!(!result.cut_short);
+    assert_eq!(data["more"], json!(false));
+    assert!(labels.len() > 2, "the mock has labels of its own");
+
+    // Past the limit there are more, and the result says so.
+    let (result, data) = found(&toolbox, "list_labels", json!({ "limit": 2 })).await;
+    assert_eq!(data["labels"].as_array().map(Vec::len), Some(2));
+    assert_eq!(data["labels"][0], labels[0], "the same order, from the top");
+    assert_eq!(data["more"], json!(true));
+    assert!(result.cut_short);
+    assert_eq!(result.summary, "2 labels, more available");
 }
 
 #[tokio::test]
@@ -1164,7 +2013,7 @@ fn a_declined_meeting_is_free_time() {
         RsvpStatus::NeedsAction,
     );
     let events = [accepted, declined, marked_free, cancelled, not_answered];
-    let busy = busy_spans(&events, ACCOUNT, &zone);
+    let busy = busy_spans(&events, &Calendars::new(Vec::new(), ACCOUNT), &zone);
     assert_eq!(
         busy,
         [
@@ -1190,6 +2039,204 @@ fn a_declined_meeting_is_free_time() {
         ],
         "the declined lunch is free time"
     );
+}
+
+/// The calendar `id` as the account `account` lists it, with the access `role`.
+fn listed(id: &str, account: &str, role: AccessRole) -> AccountCalendar {
+    AccountCalendar {
+        account: account.to_owned(),
+        email: account.to_owned(),
+        provider: CalendarProviderKind::Google,
+        calendar: Calendar {
+            id: id.to_owned(),
+            summary: id.to_owned(),
+            access_role: role,
+            ..Calendar::default()
+        },
+    }
+}
+
+#[test]
+fn me_on_another_account_s_calendar_is_that_account() {
+    let day = date(2026, 12, 8);
+    let zone = new_york();
+    // A lunch on the personal calendar, which a second calendar account reads. The server
+    // didn't mark which guest is the user, so the address is all there is to go by.
+    let mut lunch = meeting(
+        "Lunch with Lena",
+        &clock(day, 12, 0),
+        &clock(day, 13, 0),
+        RsvpStatus::Declined,
+    );
+    lunch.calendar_id = PERSONAL.to_owned();
+    lunch.event.attendees[0].email = Some(PERSONAL.to_owned());
+    let review = meeting(
+        "Renewal review with Northwind",
+        &clock(day, 10, 0),
+        &clock(day, 11, 0),
+        RsvpStatus::Accepted,
+    );
+    let events = [review, lunch];
+
+    let calendars = Calendars::new(
+        vec![
+            listed(ACCOUNT, ACCOUNT, AccessRole::Owner),
+            listed(PERSONAL, PERSONAL, AccessRole::Owner),
+        ],
+        ACCOUNT,
+    );
+    assert_eq!(calendars.me(PERSONAL), PERSONAL);
+    assert_eq!(calendars.me(ACCOUNT), ACCOUNT);
+    assert_eq!(
+        calendars.me("team@group.calendar.google.com"),
+        ACCOUNT,
+        "a calendar no list has is read as the mail account"
+    );
+    assert_eq!(calendars.my_rsvp(&events[1]), Some(RsvpStatus::Declined));
+    assert_eq!(calendars.my_rsvp(&events[0]), Some(RsvpStatus::Accepted));
+    assert_eq!(
+        busy_spans(&events, &calendars, &zone),
+        [(clock(day, 10, 0), clock(day, 11, 0))],
+        "the lunch the personal account declined is free time"
+    );
+    // Read as the mail account everywhere, the decline is nobody's and the lunch is busy.
+    let mail_only = Calendars::new(Vec::new(), ACCOUNT);
+    assert_eq!(mail_only.my_rsvp(&events[1]), None);
+    assert_eq!(busy_spans(&events, &mail_only, &zone).len(), 2);
+}
+
+#[test]
+fn free_time_says_whose_calendars_it_counted() {
+    let team = "team@group.calendar.google.com";
+    let shown = || vec![ACCOUNT.to_owned(), team.to_owned()];
+    // The user's own count, and a shared one beside them doesn't.
+    let calendars = Calendars::new(
+        vec![
+            listed(ACCOUNT, ACCOUNT, AccessRole::Owner),
+            listed(team, ACCOUNT, AccessRole::Reader),
+        ],
+        ACCOUNT,
+    );
+    assert_eq!(
+        calendars.counted(shown()),
+        (vec![ACCOUNT.to_owned()], COUNTED_OWN)
+    );
+    // None of the shown ones is the user's own, so all of them count, and that is what is said.
+    for calendars in [
+        Calendars::new(
+            vec![
+                listed(ACCOUNT, ACCOUNT, AccessRole::Writer),
+                listed(team, ACCOUNT, AccessRole::Reader),
+            ],
+            ACCOUNT,
+        ),
+        Calendars::new(Vec::new(), ACCOUNT),
+    ] {
+        assert_eq!(calendars.counted(shown()), (shown(), COUNTED_SHOWN));
+    }
+    assert!(COUNTED_OWN.contains("your own calendars"));
+    assert!(
+        COUNTED_SHOWN.contains("every calendar shown")
+            && !COUNTED_SHOWN.contains("your own calendars"),
+        "{COUNTED_SHOWN}"
+    );
+}
+
+#[test]
+fn a_day_no_event_touches_is_told_apart() {
+    let zone = new_york();
+    let monday = date(2026, 12, 7);
+    let review = meeting(
+        "Renewal review with Northwind",
+        &clock(monday, 10, 0),
+        &clock(monday, 11, 0),
+        RsvpStatus::Accepted,
+    );
+    // Late on Wednesday into Thursday morning.
+    let overnight = meeting(
+        "Stock count at the warehouse",
+        &clock(date(2026, 12, 9), 22, 0),
+        &clock(date(2026, 12, 10), 2, 0),
+        RsvpStatus::Accepted,
+    );
+    // Declined, and still a day the calendar has something for.
+    let declined = meeting(
+        "Vendor lunch",
+        &clock(date(2026, 12, 12), 12, 0),
+        &clock(date(2026, 12, 12), 13, 0),
+        RsvpStatus::Declined,
+    );
+    let events = [review, overnight, declined];
+    assert_eq!(
+        empty_days(&events, monday, date(2026, 12, 13), &zone),
+        [date(2026, 12, 8), date(2026, 12, 11), date(2026, 12, 13)]
+    );
+    assert_eq!(
+        empty_days(&[], monday, date(2026, 12, 8), &zone),
+        [monday, date(2026, 12, 8)]
+    );
+    assert!(empty_days(&events, monday, monday, &zone).is_empty());
+    // An event that ends as a day starts doesn't touch that day.
+    let evening = meeting(
+        "Lease signing dinner",
+        &clock(monday, 20, 0),
+        &clock(date(2026, 12, 8), 0, 0),
+        RsvpStatus::Accepted,
+    );
+    assert_eq!(
+        empty_days(&[evening], monday, date(2026, 12, 8), &zone),
+        [date(2026, 12, 8)]
+    );
+}
+
+#[tokio::test]
+async fn days_with_nothing_stored_are_not_called_free() {
+    let account = Account::start().await;
+    let zone = new_york();
+    account
+        .store
+        .sync_events(ACCOUNT, date(2026, 11, 15)..date(2026, 11, 22), &zone)
+        .await
+        .expect("the week syncs");
+    let toolbox = account.toolbox();
+    // Three weeks on, where the calendar was never opened: nothing is stored for those days.
+    let days = json!(["2026-12-07", "2026-12-08", "2026-12-09"]);
+    for name in ["free_time", "list_events"] {
+        let (result, data) = found(
+            &toolbox,
+            name,
+            json!({ "from": "2026-12-07", "to": "2026-12-09" }),
+        )
+        .await;
+        assert_eq!(data["no_events_stored"], days, "{name}");
+        let note = data["note"].as_str().expect("a note");
+        assert!(
+            note.contains("no_events_stored") && note.contains("hasn't loaded"),
+            "{name}: {note}"
+        );
+        assert!(result.cut_short, "{name}");
+    }
+    // A day with events stored has no such flag.
+    for name in ["free_time", "list_events"] {
+        let (_, data) = found(
+            &toolbox,
+            name,
+            json!({ "from": "2026-11-17", "to": "2026-11-17" }),
+        )
+        .await;
+        assert!(data.get("no_events_stored").is_none(), "{name}");
+        assert!(data.get("note").is_none(), "{name}");
+    }
+    // Both tools say so before they are called.
+    for spec in toolbox.specs() {
+        if spec.name == "free_time" || spec.name == "list_events" {
+            assert!(
+                spec.description.contains("no_events_stored"),
+                "{}",
+                spec.name
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1226,9 +2273,19 @@ async fn free_time_is_read_from_the_stored_calendar() {
         );
     }
     assert_eq!(data["timezone"], json!("America/New_York"));
+    // The calendar counts as the user's own when the store lists it as theirs.
+    let own = account
+        .store
+        .calendars()
+        .await
+        .expect("the calendars")
+        .iter()
+        .any(|listed| {
+            listed.calendar.id == ACCOUNT && listed.calendar.access_role == AccessRole::Owner
+        });
     assert_eq!(
         data["counted"],
-        json!("your own calendars; declined and free events left out")
+        json!(if own { COUNTED_OWN } else { COUNTED_SHOWN })
     );
     assert!(result.summary.contains("free slot"), "{}", result.summary);
     // What has gone by of today isn't offered.
@@ -1498,6 +2555,16 @@ async fn bad_arguments_are_answered_with_a_sentence() {
             json!({ "kind": "user" }),
             "\"kind\" isn't an argument of this tool.".to_owned(),
         ),
+        (
+            "list_labels",
+            json!({ "limit": 0 }),
+            "\"limit\" must be a whole number from 1 to 200.".to_owned(),
+        ),
+        (
+            "list_labels",
+            json!({ "limit": 201 }),
+            "\"limit\" must be a whole number from 1 to 200.".to_owned(),
+        ),
     ];
     for (name, arguments, sentence) in cases {
         let shown = arguments.to_string();
@@ -1520,11 +2587,21 @@ async fn bad_arguments_are_answered_with_a_sentence() {
     assert!(data["labels"].is_array());
 }
 
+/// Two accounts' stores side by side in one folder, as Email keeps them, each asked for the
+/// other's mail by its thread ids and by its words.
+///
+/// What this can catch: a tool that reaches past its own store's file into the folder it is in,
+/// a store that reads a neighbour's file, and a query that isn't bound to its account. What it
+/// can't: a [`Toolbox`] is given one [`Store`] and nothing else, so a tool has no way to name
+/// another account at all, and handing a run the wrong account's toolbox is a mistake of
+/// whatever builds the toolbox, which this doesn't run. The two stores also sync from two
+/// mocks, since one mock serves one mailbox.
 #[tokio::test]
 async fn one_account_s_tools_never_return_another_s_mail() {
-    let first = mailbox().await;
-    let second = Account::synced().await;
-    let theirs = second
+    let work = mailbox().await;
+    let personal = Account::open(Arc::clone(&work.account.dir), PERSONAL).await;
+    personal.sync().await;
+    let invoice = personal
         .deliver(
             45,
             json!({
@@ -1534,47 +2611,134 @@ async fn one_account_s_tools_never_return_another_s_mail() {
             }),
         )
         .await;
-    second.sync().await;
-    // The second account has it.
+    personal.sync().await;
+    // Both stores are files of the one folder.
+    let files: Vec<String> = std::fs::read_dir(work.account.dir.path())
+        .expect("the folder")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    for account in [ACCOUNT, PERSONAL] {
+        assert!(
+            files.iter().any(|file| file.starts_with(account)),
+            "{account}'s store is in the shared folder: {files:?}"
+        );
+    }
+    // Each account has its own mail.
     let (_, data) = found(
-        &second.toolbox(),
+        &personal.toolbox(),
         "read_thread",
-        json!({ "thread_id": theirs }),
+        json!({ "thread_id": invoice }),
     )
     .await;
     assert_eq!(data["subject"], json!("Northwind invoice 8841 is overdue"));
+    let (_, data) = found(
+        &work.account.toolbox(),
+        "read_thread",
+        json!({ "thread_id": work.figma }),
+    )
+    .await;
+    assert_eq!(data["subject"], json!("Your plan renews Dec 14"));
+    // A note on the work account's mail, so its notes have something to leak.
+    noted(&work).await;
 
-    // The first has no thread by that id, and no search of it finds that mail.
-    let toolbox = first.account.toolbox();
-    assert_eq!(
-        refused(&toolbox, "read_thread", json!({ "thread_id": theirs })).await,
-        NOT_STORED
-    );
-    for query in ["Northwind invoice 8841", "overdue", "renewal", "from:priya"] {
-        let (_, data) = found(
-            &toolbox,
-            "search_mail",
-            json!({ "query": query, "limit": 50, "whole_mailbox": true }),
-        )
-        .await;
-        let threads = data["threads"].as_array().expect("threads");
+    // Each asked for the other's: (the toolbox, the other's thread ids, the other's subjects,
+    // words of the other's mail).
+    let work_ids = [
+        work.figma.clone(),
+        work.datadog.clone(),
+        work.lease.clone(),
+        work.orders.clone(),
+        work.long.clone(),
+    ];
+    let work_subjects = [
+        "Your plan renews Dec 14",
+        "Renewal quote attached",
+        "lease renewal",
+        "Action required: renewal",
+        "Stock count for the renewal audit",
+    ];
+    let sides: [(Toolbox, &[String], &[&str], &[&str]); 2] = [
+        (
+            work.account.toolbox(),
+            std::slice::from_ref(&invoice),
+            &["Northwind invoice 8841 is overdue"],
+            &[
+                "Northwind invoice 8841",
+                "overdue",
+                "renewal",
+                "from:priya",
+                "subject:invoice",
+            ],
+        ),
+        (
+            personal.toolbox(),
+            &work_ids,
+            &work_subjects,
+            &[
+                "renewal",
+                "lease",
+                "from:billing@figma.com",
+                "to:lena",
+                "notes:seats",
+                "has:notes",
+                "subject:\"plan renews\"",
+            ],
+        ),
+    ];
+    for (toolbox, ids, their_subjects, queries) in &sides {
+        for id in *ids {
+            assert_eq!(
+                refused(toolbox, "read_thread", json!({ "thread_id": id })).await,
+                NOT_STORED
+            );
+            let (_, data) = found(toolbox, "read_notes", json!({ "thread_id": id })).await;
+            assert_eq!(data["notes"], json!([]));
+        }
+        let theirs = |thread: &Value| {
+            ids.iter().any(|id| thread["id"] == json!(id))
+                || their_subjects
+                    .iter()
+                    .any(|subject| thread["subject"] == *subject)
+        };
+        for query in *queries {
+            for whole in [false, true] {
+                let (_, data) = found(
+                    toolbox,
+                    "search_mail",
+                    json!({ "query": query, "limit": 50, "whole_mailbox": whole }),
+                )
+                .await;
+                assert!(
+                    !data["threads"]
+                        .as_array()
+                        .expect("threads")
+                        .iter()
+                        .any(theirs),
+                    "{query} found the other account's mail"
+                );
+            }
+        }
+        for name in ["waiting_on_me", "waiting_on_them"] {
+            let (_, data) = found(toolbox, name, json!({ "days": 100, "limit": 50 })).await;
+            assert!(
+                !data["threads"]
+                    .as_array()
+                    .expect("threads")
+                    .iter()
+                    .any(theirs),
+                "{name} lists the other account's mail"
+            );
+        }
+        let (_, data) = found(toolbox, "read_notes", json!({})).await;
         assert!(
-            threads.iter().all(|thread| thread["id"] != json!(theirs)
-                && thread["subject"] != "Northwind invoice 8841 is overdue"),
-            "{query} found the other account's mail"
+            !data["threads"]
+                .as_array()
+                .expect("threads")
+                .iter()
+                .any(theirs),
+            "the other account's notes are listed"
         );
     }
-    let (_, data) = found(&toolbox, "waiting_on_me", json!({ "days": 1, "limit": 50 })).await;
-    assert!(
-        data["threads"]
-            .as_array()
-            .expect("threads")
-            .iter()
-            .all(|thread| thread["id"] != json!(theirs)),
-        "nor is it waiting on the first account"
-    );
-    let (_, data) = found(&toolbox, "read_notes", json!({ "thread_id": theirs })).await;
-    assert_eq!(data["notes"], json!([]));
 }
 
 #[test]

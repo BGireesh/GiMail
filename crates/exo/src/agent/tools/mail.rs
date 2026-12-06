@@ -5,24 +5,33 @@
 //! thread. A thread is named by whoever wrote to the user last in it, as its card is. A body is
 //! text without its quoted reply and signature, cut to the cap with a flag that says so.
 //!
+//! A search is run as it was written or not at all. [`checked`] reads the query the way the
+//! store's parser does and refuses, with a sentence that names the term and says what to use,
+//! whatever the store's search would read as something else or answer with nothing: an
+//! operator it doesn't have, a value an operator doesn't take, a date it can't read.
+//! [`OPERATORS`] is the table of what is let through.
+//!
 //! Two of them reach the mail server, and only to read: `search_mail` with `whole_mailbox`
 //! asks it for one page of matches, and `read_thread` fetches the bodies of a thread that was
 //! stored for its rows alone, as opening the thread does. Offline, each says what it couldn't
 //! get.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use exo_ai::agent::ToolSpec;
 use exo_store::{
-    Attachments, Contact, LabelKind, MessageDetail, Search, TextSource, ThreadId, ThreadSummary,
-    Waiting, WaitingQuery, WaitingThread, labels,
+    Attachments, Contact, Label, LabelKind, MessageDetail, Search, TextSource, ThreadId,
+    ThreadSummary, Waiting, WaitingQuery, WaitingThread, label_slug, labels,
 };
 use jiff::SignedDuration;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
 use super::{
     Args, Found, MAX_BODY, MAX_RESULT, Outcome, STORE_FAILED, Stored, Toolbox, clean, count,
-    count_of, cut, fit_list, one_line, schema, store_failed, wrapped,
+    count_of, cut, fit_list, one_line, rfc3339, schema, store_failed, wrapped, written,
+    written_char, written_text,
 };
 
 /// What `read_thread` says of a thread the store doesn't have.
@@ -33,48 +42,113 @@ const SERVER_UNREACHED: &str = "The mail server couldn't be reached, so this is 
 const BODIES_UNREACHED: &str = "Some messages' text isn't stored on this Mac and the mail server couldn't be reached, so their body is null.";
 /// What a search that couldn't be run is answered with.
 const SEARCH_FAILED: &str = "That search couldn't be run. Try plainer words.";
-/// What a search with nothing to look for but an operator it doesn't have is answered with.
-const NOTHING_TO_SEARCH: &str = "search_mail has no operator for answered or unanswered mail. Use waiting_on_me or waiting_on_them.";
+/// What a search with nothing in it to look for is answered with.
+const NOTHING_TO_SEARCH: &str = "There is nothing to search for in that query.";
+/// What a search for alternatives in stored mail alone is answered with.
+const NO_ALTERNATIVES: &str = "Stored mail can't be searched with OR or { }; search for each alternative on its own, or set whole_mailbox to true.";
+/// What a search for alternatives is answered with when the mail server couldn't be asked.
+const NO_ALTERNATIVES_UNREACHED: &str = "The mail server couldn't be reached, and stored mail can't be searched with OR or { }; search for each alternative on its own.";
+/// What a search that excludes a whole group is answered with.
+const NO_EXCLUDED_GROUP: &str = "A - or NOT before a group in brackets isn't read here; put it before each term to exclude instead.";
+/// What a search whose OR or AND has nothing after it is answered with.
+const NOTHING_AFTER_OR: &str =
+    "OR and AND need a term after them; put the word in double quotes to search for it as a word.";
 /// How long a search's excerpt is, in words.
 const EXCERPT_WORDS: i64 = 26;
 /// The most characters of a thread's snippet, its ellipsis included.
 const SNIPPET: usize = 200;
 /// The longest id a thread can have.
 const LONGEST_ID: usize = 200;
+/// The most characters of a person's name in a result.
+const LONGEST_NAME: usize = 100;
+/// The most characters of an address in a result. No address a server takes is longer.
+const LONGEST_ADDRESS: usize = 254;
+/// The most characters of a term a refusal quotes back.
+const QUOTED_TERM: usize = 40;
+/// The most people of one kind (`to`, `cc`, who is waited on), and the most attachments, one
+/// message is given with. The rest are counted.
+const MOST_LISTED: usize = 25;
+/// The most labels one thread is given with.
+const MOST_LABELS: usize = 50;
 
-/// The operators the search reads, as `query/parse.rs` of the store has them.
-const OPERATORS: &[&str] = &[
-    "has",
-    "notes",
-    "note",
-    "hasattachment",
-    "isflagged",
-    "is",
-    "filename",
-    "attachment",
-    "subject",
-    "list",
-    "rfc822msgid",
-    "after",
-    "before",
-    "older",
-    "newer",
-    "to",
-    "from",
-    "cc",
-    "bcc",
-    "replyto",
-    "deliveredto",
-    "isread",
-    "in",
-    "label",
-    "l",
-    "category",
-    "autolabel",
-    "kind",
+/// What a search operator may be given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Takes {
+    /// Any words: a name, an address, a word of a subject, of a file's name or of a note.
+    Words,
+    /// One of these words and nothing else.
+    OneOf(&'static [&'static str]),
+    /// A folder every mailbox has ([`FOLDERS`]) or one of the account's labels, by name or id.
+    Label,
+    /// One of the account's categories.
+    Category,
+    /// A date as `YYYY/MM/DD`.
+    Date,
+}
+
+/// The operators `search_mail` lets through, and what each takes.
+///
+/// It mirrors what the store's parser reads (`parse_leaf`, crates/exo-store/src/query/parse.rs
+/// lines 154 to 388) and is narrower on purpose: an operator is here only when stored mail
+/// answers it rightly, so that "nothing found" means nothing matched. What the parser reads and
+/// this leaves out is refused like any other unknown operator: `hasattachment:`, `isflagged:`,
+/// `isread:`, `attachment:`, `list:`, `rfc822msgid:`, `replyto:`, `deliveredto:`, `l:`,
+/// `note:`, `autolabel:` (which the local search ignores, fts.rs line 322), `kind:`, and
+/// `older:` and `newer:` (which take a date, not an age). Of the values: `has:` is read for
+/// `attachment`, `notes` and `star` alone (parse.rs lines 157 to 161) and anything else is
+/// read as plain words; `is:` with anything but `read`, `flagged` and `shared` is a label's
+/// name (parse.rs lines 316 to 350), which nobody has for `unanswered`. The tests run every
+/// entry through the store's parser and its search, so an entry the parser stops reading fails
+/// there.
+pub(super) const OPERATORS: &[(&str, Takes)] = &[
+    ("from", Takes::Words),
+    ("to", Takes::Words),
+    ("cc", Takes::Words),
+    ("bcc", Takes::Words),
+    ("subject", Takes::Words),
+    ("filename", Takes::Words),
+    ("notes", Takes::Words),
+    ("has", Takes::OneOf(&["attachment", "notes"])),
+    ("is", Takes::OneOf(&["unread", "read", "starred"])),
+    ("in", Takes::Label),
+    ("label", Takes::Label),
+    ("category", Takes::Category),
+    ("after", Takes::Date),
+    ("before", Takes::Date),
 ];
+
+/// The folders every mailbox has, as `in:` and `label:` name them. The store's label index has
+/// each under this name (`BUILTIN_LABELS`, crates/exo-store/src/query/mod.rs lines 137 to 155).
+pub(super) const FOLDERS: &[&str] = &["inbox", "sent", "draft", "drafts", "trash", "spam"];
+
+/// What `in:` and `label:` can't be asked for, though the store's label index answers to each:
+/// Email's own lists (Important, Done, Reminders and the rest), which aren't the mailbox's
+/// labels and which this table doesn't vouch for, and `all` and `anywhere`, which a search
+/// with an address in it then finds nothing for. The index gives these names to its own lists
+/// even when the account has a label called the same (crates/exo-store/src/query/mod.rs lines
+/// 137 to 198, fts.rs lines 136 to 170).
+const NOT_FOLDERS: &[&str] = &[
+    "important",
+    "other",
+    "all",
+    "anywhere",
+    "all-mail",
+    "archived",
+    "done",
+    "scheduled",
+    "snoozed",
+    "reminders",
+    "muted",
+    "snippets",
+    "knowledge-base",
+    "signatures",
+];
+
 /// What `is:` is asked for that the search has no answer to. The waiting tools do.
-const NOT_STATES: &[&str] = &["unanswered", "unreplied", "answered", "replied"];
+const WAITING_STATES: &[&str] = &["unanswered", "unreplied", "answered", "replied"];
+
+/// The operators of other mail searches that ask by age. The search here takes a date.
+const BY_AGE: &[&str] = &["older_than", "newer_than", "older", "newer"];
 
 /// The mail tools, as a run lists them.
 pub(super) fn specs() -> Vec<ToolSpec> {
@@ -82,8 +156,12 @@ pub(super) fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "search_mail",
             description: "Searches this account's mail and returns the matching threads, newest first, each with a `cite` to copy when naming it. \
-The query is plain words, all of which must match. It may also use: \"a phrase\" in double quotes; from:, to:, cc:, bcc: with a name or an address (from:me is the user); subject:; filename:; has:attachment; has:notes; notes:word; is:unread, is:read, is:starred; in: or label: with inbox, sent, draft, trash, spam or a label's name; after:YYYY/MM/DD and before:YYYY/MM/DD; a - before a term to exclude it; OR between terms. \
+The query is plain words, all of which must match. It may also use: \"a phrase\" in double quotes; from:, to:, cc:, bcc: with a name or an address (from:me is the user); subject:; filename:; has:attachment; has:notes; notes:word; is:unread, is:read, is:starred; in: or label: with inbox, sent, drafts, trash, spam or a label's name as list_labels gives it (in double quotes when it has a space); category: with one of the mailbox's categories; after:YYYY/MM/DD and before:YYYY/MM/DD; a - or NOT before a term to exclude it. \
+An operator and its value are written together, with nothing between them: from:lena, subject:\"lease renewal\". A date is a day in the account's time zone, always as YYYY/MM/DD: after: finds mail from the start of that day on, before: mail from before it. There are no relative dates (no older_than:, newer_than: or after:7d): work the date out and give it. \
+These are all the operators. A query with any other word: before a colon, or a value an operator doesn't take, isn't run: the call is refused with a sentence that names the term and says what to use. To search for such text as words, put it in double quotes. \
+OR, AND and NOT are operators however they are written. OR between terms and { } work only with whole_mailbox set to true: stored mail can't be searched for alternatives, so search for each on its own. A - or NOT goes before a single term, not before a group in brackets. \
 There is no is:unanswered or is:replied: use waiting_on_me or waiting_on_them for those. \
+Mail in Trash and Spam is found only when the query names in:trash or in:spam. \
 Only about the last three months of mail are stored on this Mac, and `searched` in the result says how far back that goes. Set whole_mailbox to true to ask the mail server as well, which reaches older mail by keyword. \
 `more` says there are matches past the limit."
                 .to_owned(),
@@ -99,7 +177,8 @@ Only about the last three months of mail are stored on this Mac, and `searched` 
         ToolSpec {
             name: "read_thread",
             description: "Reads one thread by the `id` a search or a waiting list gave: every message with who it is from and to, its date, its attachments' names, and its body as text without the quoted reply and the signature. \
-A long body is cut and marked `body_truncated`. In a very long thread the oldest messages come without their body (`body` is null) and `messages_omitted` counts them."
+A long body is cut and marked `body_truncated`. In a very long thread the oldest messages come without their body (`body` is null) or not at all, and `messages_omitted` counts them. \
+A message gives at most 25 of its `to`, 25 of its `cc` and 25 of its attachments: `to_omitted`, `cc_omitted` and `attachments_omitted` count the rest when there are more."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -110,9 +189,14 @@ A long body is cut and marked `body_truncated`. In a very long thread the oldest
         },
         ToolSpec {
             name: "list_labels",
-            description: "Lists the account's labels (folders), each with its name, its id and whether it is a system label or the user's own. A name can be used with label: in search_mail."
+            description: "Lists the account's labels (folders), the system's first and then the user's own by name, each with its name, its id and whether it is a system label or the user's own. A name can be used with label: in search_mail. `more` says there are labels past the limit."
                 .to_owned(),
-            schema: schema(json!({}), &[]),
+            schema: schema(
+                json!({
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "The most labels to return. 100 when left out." },
+                }),
+                &[],
+            ),
         },
         ToolSpec {
             name: "waiting_on_me",
@@ -131,7 +215,7 @@ Newsletters, mail from no-reply senders and threads the user marked done are lef
         },
         ToolSpec {
             name: "waiting_on_them",
-            description: "Lists the threads the user is waiting on: the user wrote the last message and nobody has replied. Newest first, each with `waiting_on` (who it was written to) and `days_waiting`. `covers` says how far back was looked, and `more` that there may be more."
+            description: "Lists the threads the user is waiting on: the user wrote the last message and nobody has replied. Newest first, each with `waiting_on` (who it was written to, at most 25 of them, with `waiting_on_omitted` counting the rest) and `days_waiting`. `covers` says how far back was looked, and `more` that there may be more."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -144,71 +228,381 @@ Newsletters, mail from no-reply senders and threads the user marked done are lef
     ]
 }
 
-/// The query to run for `query`, and what to say of the parts of it the search doesn't read.
-///
-/// A `word:` the parser doesn't know is read by it as plain words, which is said. `is:` with
-/// `unanswered`, `replied` and the like would be read as a label nobody has and find nothing,
-/// so it is left out of the query, and the note says where to ask instead. What is inside
-/// double quotes is a phrase and is left alone.
-pub(super) fn understood(query: &str) -> (String, Option<String>) {
-    let mut kept = Vec::new();
-    let mut left_out = Vec::new();
-    let mut as_words = Vec::new();
-    let mut quoted = false;
-    for word in query.split_whitespace() {
-        let inside = quoted;
-        if word.matches('"').count() % 2 == 1 {
-            quoted = !quoted;
-        }
-        let bare = word.trim_start_matches(['-', '!', '(', '{', '+']);
-        let operator = bare.split_once(':').filter(|(prefix, value)| {
-            !inside
-                && !prefix.is_empty()
-                && prefix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                && !prefix.bytes().all(|byte| byte.is_ascii_digit())
-                && !value.starts_with("//")
-        });
-        let Some((prefix, value)) = operator else {
-            kept.push(word);
-            continue;
-        };
-        let prefix = prefix.to_ascii_lowercase();
-        let value = value.trim_end_matches([')', '}']).to_ascii_lowercase();
-        if prefix == "is" && NOT_STATES.contains(&value.as_str()) {
-            left_out.push(one_line(bare, 40));
+/// One piece of a query, cut as the store's lexer cuts it (`TOKEN`,
+/// crates/exo-store/src/query/parse.rs lines 19 to 23).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece<'a> {
+    /// One of `- ( ) { } !`.
+    Mark(char),
+    /// A phrase in double quotes, its quotes with it. The last one may be missing.
+    Phrase(&'a str),
+    /// A lower-case `field:`.
+    Field(&'a str),
+    /// Anything else, up to white space, a comma, a semicolon, a quote or a bracket.
+    Word(&'a str),
+}
+
+/// The pieces of `query`, each with where it starts. White space, commas and semicolons are
+/// between pieces, as the store's lexer has them.
+fn pieces(query: &str) -> Vec<(Piece<'_>, usize)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(first) = query[at..].chars().next() {
+        let rest = &query[at..];
+        if matches!(first, '-' | '(' | ')' | '{' | '}' | '!') {
+            found.push((Piece::Mark(first), at));
+            at += first.len_utf8();
+        } else if first == '"' {
+            let length = rest[1..].find('"').map_or(rest.len(), |close| close + 2);
+            found.push((Piece::Phrase(&rest[..length]), at));
+            at += length;
+        } else if first.is_whitespace() || matches!(first, ',' | ';') {
+            at += first.len_utf8();
         } else {
-            if !OPERATORS.contains(&prefix.as_str()) {
-                as_words.push(one_line(bare, 40));
+            let field = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                .count();
+            if field > 0 && rest.as_bytes().get(field) == Some(&b':') {
+                found.push((Piece::Field(&rest[..=field]), at));
+                at += field + 1;
+            } else {
+                let length = rest
+                    .find(|character: char| {
+                        character.is_whitespace()
+                            || matches!(character, ',' | ';' | '"' | '(' | ')' | '{' | '}')
+                    })
+                    .unwrap_or(rest.len());
+                found.push((Piece::Word(&rest[..length]), at));
+                at += length;
             }
-            kept.push(word);
         }
     }
-    let mut notes = Vec::new();
-    if let Some(word) = left_out.first() {
-        notes.push(format!(
-            "\"{word}\" isn't a search operator here and was left out. Use waiting_on_me or waiting_on_them."
-        ));
+    found
+}
+
+/// A query [`checked`] let through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Query {
+    /// The query to run: as it was written, but for its dates, which are given as the moment
+    /// their day starts in the account's zone.
+    pub(super) text: String,
+    /// Whether it asks for alternatives, with `OR` or `{ }`.
+    pub(super) alternatives: bool,
+    /// Whether it excludes a whole group in brackets.
+    pub(super) excludes_group: bool,
+}
+
+/// What a query is checked against.
+struct Checking<'a> {
+    /// Today in the account's zone, which a refusal about a date gives.
+    today: Date,
+    /// The account's zone, which a date is a day in.
+    zone: &'a TimeZone,
+    /// The account's labels, each by the slug of its name and of its id
+    /// ([`exo_store::label_slug`]), as the store's label index has them.
+    labels: &'a HashSet<String>,
+}
+
+impl Checking<'_> {
+    /// Today as a query writes a date.
+    fn today(&self) -> String {
+        self.today.strftime("%Y/%m/%d").to_string()
     }
-    if let Some(word) = as_words.first() {
-        notes.push(format!(
-            "\"{word}\" isn't a search operator here and was read as plain words."
-        ));
+
+    /// Checks one term of a query, `term`, as the store's parser reads it (`parse_leaf`): the
+    /// operator before its first colon, when it has one, and the value after. Returns the
+    /// value to run in place of the one written, for a date, and else nothing. A term the
+    /// search would read as something else, or could only answer with nothing, is refused with
+    /// the sentence to answer with.
+    fn term(&self, term: &str) -> Result<Option<String>, String> {
+        let Some((field, value)) = term.split_once(':') else {
+            return Ok(None);
+        };
+        // A time of day, or text with anything but letters, digits and underscores before its
+        // colon (a quoted phrase among them), is no operator to the parser or to anyone.
+        let named = !field.is_empty()
+            && field
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !field.bytes().all(|byte| byte.is_ascii_digit());
+        if !named {
+            return Ok(None);
+        }
+        let name = field.to_ascii_lowercase();
+        let quoted = one_line(term, QUOTED_TERM);
+        let Some((_, takes)) = OPERATORS.iter().find(|(operator, _)| *operator == name) else {
+            // A link.
+            if value.starts_with("//") {
+                return Ok(None);
+            }
+            return Err(if BY_AGE.contains(&name.as_str()) {
+                format!(
+                    "\"{quoted}\" isn't a search operator here; use after: or before: with a date as YYYY/MM/DD (today is {}).",
+                    self.today()
+                )
+            } else {
+                format!(
+                    "\"{quoted}\" isn't a search operator here; use the operators search_mail's description lists, or put it in double quotes to search for it as words."
+                )
+            });
+        };
+        let plain = value.replace('"', "");
+        if plain.trim().is_empty() {
+            return Err(nothing_after(&format!("{field}:")));
+        }
+        let lower = value.to_ascii_lowercase();
+        match takes {
+            Takes::Words => Ok(None),
+            Takes::OneOf(_) if name == "is" && WAITING_STATES.contains(&lower.as_str()) => {
+                Err(format!(
+                    "\"{quoted}\" isn't a search operator here; use waiting_on_me or waiting_on_them for answered and unanswered mail."
+                ))
+            }
+            Takes::OneOf(values) if values.contains(&lower.as_str()) => Ok(None),
+            Takes::OneOf(values) => Err(format!(
+                "\"{quoted}\" isn't a search operator here; {name}: takes {} and nothing else.",
+                either(values)
+            )),
+            Takes::Label => {
+                let slug = label_slug(&plain);
+                let known = !NOT_FOLDERS.contains(&slug.as_str())
+                    && !slug.starts_with("sh_")
+                    && (FOLDERS.contains(&slug.as_str()) || self.labels.contains(&slug));
+                if known {
+                    Ok(None)
+                } else {
+                    Err(format!(
+                        "\"{quoted}\" names nothing search_mail can look in; in: and label: take inbox, sent, drafts, trash, spam or a label's name from list_labels."
+                    ))
+                }
+            }
+            Takes::Category => {
+                if self
+                    .labels
+                    .contains(&format!("category_{}", label_slug(&plain)))
+                {
+                    Ok(None)
+                } else {
+                    Err(format!(
+                        "\"{quoted}\" names no category of this mailbox; use label: with a name from list_labels instead."
+                    ))
+                }
+            }
+            Takes::Date => match day_start(value, self.zone) {
+                Some(second) => Ok(Some(second.to_string())),
+                None => Err(format!(
+                    "\"{quoted}\" isn't a date search_mail reads; give the date as YYYY/MM/DD (today is {}).",
+                    self.today()
+                )),
+            },
+        }
     }
-    let note = (!notes.is_empty()).then(|| notes.join(" "));
-    (kept.join(" "), note)
+}
+
+/// `values` as a sentence lists them: `attachment or notes`, `unread, read or starred`.
+fn either(values: &[&str]) -> String {
+    match values {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first @ .., last] => format!("{} or {last}", first.join(", ")),
+    }
+}
+
+/// What a query is answered with when `field` (`from:`) has nothing to look for right after it.
+fn nothing_after(field: &str) -> String {
+    format!(
+        "\"{}\" has nothing to look for directly after it; write the value right after the colon, or put it in double quotes to search for it as words.",
+        one_line(field, QUOTED_TERM)
+    )
+}
+
+/// The second the day `value` names starts at in `zone`, when `value` is a date as
+/// `YYYY/MM/DD` (or with dashes, which is read as the same day). The search is given that
+/// second in place of the date.
+///
+/// The store's parser reads a date with slashes as midnight in the Mac's zone and one with
+/// dashes as midnight UTC, and a run of nine or ten digits as seconds
+/// (`parse_date`, crates/exo-store/src/query/parse.rs lines 661 to 699). Seconds mean one moment
+/// whatever the form and whatever zone the Mac is in, so that is how every date is passed on.
+/// Anything the parser couldn't read finds nothing there (fts.rs lines 315 to 318), so it isn't
+/// a date here: an age (`7d`), a word (`yesterday`), a date too early to be nine digits of
+/// seconds.
+fn day_start(value: &str, zone: &TimeZone) -> Option<i64> {
+    let separator = if value.contains('/') { '/' } else { '-' };
+    let parts: Vec<&str> = value.split(separator).collect();
+    let [year, month, day] = parts[..] else {
+        return None;
+    };
+    let digits = |part: &str, most: usize| {
+        (1..=most).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    if year.len() != 4 || !digits(year, 4) || !digits(month, 2) || !digits(day, 2) {
+        return None;
+    }
+    let date = Date::new(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?).ok()?;
+    let second = date.to_zoned(zone.clone()).ok()?.timestamp().as_second();
+    // Fewer than nine digits and the parser wouldn't take it for seconds.
+    (second >= 100_000_000).then_some(second)
+}
+
+/// Checks `query` before it is run, reading it as the store's parser does (`parse_more` and
+/// `parse_leaf`, crates/exo-store/src/query/parse.rs): each term against [`OPERATORS`], with
+/// `today` and `zone` for its dates and `labels` (the slugs of the account's labels' names and
+/// ids) for the labels it names.
+///
+/// Nothing is taken out of a query and nothing in it is read as something else: a term the
+/// search doesn't have is refused, with the sentence to answer the call with. What is inside
+/// double quotes is a phrase and is let through as it is. The one thing changed is a date,
+/// which goes on as the second its day starts at in `zone` ([`day_start`]).
+///
+/// Where the parser's own reading is hard to follow, the query is refused rather than guessed
+/// at: an operator must have its value directly after it, and an `OR` or `AND` a term after it.
+pub(super) fn checked(
+    query: &str,
+    today: Date,
+    zone: &TimeZone,
+    labels: &HashSet<String>,
+) -> Result<Query, String> {
+    let checking = Checking {
+        today,
+        zone,
+        labels,
+    };
+    let mut text = String::with_capacity(query.len());
+    // How much of the query is in `text` so far.
+    let mut copied = 0;
+    let mut alternatives = false;
+    let mut excludes_group = false;
+    // Whether the next term or group is excluded.
+    let mut negated = false;
+    // The operator waiting for its value. The parser runs together what ends with a colon
+    // until a value comes, so `10:30:15` is one term and no operator.
+    let mut waiting: Option<String> = None;
+    // The operator each open group gives its terms: `from:(lena priya)`.
+    let mut groups: Vec<Option<String>> = Vec::new();
+    // Whether an `OR` or `AND` is waiting for its term.
+    let mut joining = false;
+    for (piece, at) in pieces(query) {
+        let said = match piece {
+            Piece::Mark('-' | '!') => {
+                if let Some(field) = &waiting {
+                    return Err(nothing_after(field));
+                }
+                negated = !negated;
+                continue;
+            }
+            Piece::Mark(open @ ('(' | '{')) => {
+                excludes_group |= negated;
+                alternatives |= open == '{';
+                let given = waiting.take().or_else(|| groups.last().cloned().flatten());
+                groups.push(given);
+                negated = false;
+                joining = false;
+                continue;
+            }
+            Piece::Mark(_) => {
+                if let Some(field) = &waiting {
+                    return Err(nothing_after(field));
+                }
+                if joining {
+                    return Err(NOTHING_AFTER_OR.to_owned());
+                }
+                // A bracket that closes nothing is passed over, as the parser passes over it.
+                if groups.pop().is_some() {
+                    negated = false;
+                }
+                continue;
+            }
+            Piece::Phrase(said) | Piece::Field(said) | Piece::Word(said) => said,
+        };
+        let word = matches!(piece, Piece::Word(_));
+        if word && said.eq_ignore_ascii_case("not") {
+            if let Some(field) = &waiting {
+                return Err(nothing_after(field));
+            }
+            negated = !negated;
+            continue;
+        }
+        // Whatever ends with a colon is an operator to the parser, waiting for its value.
+        if said.ends_with(':') {
+            waiting.get_or_insert_default().push_str(said);
+            joining = false;
+            continue;
+        }
+        if word && (said.eq_ignore_ascii_case("or") || said.eq_ignore_ascii_case("and")) {
+            if let Some(field) = &waiting {
+                return Err(nothing_after(field));
+            }
+            if joining {
+                return Err(NOTHING_AFTER_OR.to_owned());
+            }
+            alternatives |= said.eq_ignore_ascii_case("or");
+            joining = true;
+            continue;
+        }
+        // A term: its own operator, or else the one its group was given.
+        let field = waiting
+            .take()
+            .or_else(|| groups.last().cloned().flatten())
+            .unwrap_or_default();
+        if let Some(value) = checking.term(&format!("{field}{said}"))? {
+            // The value is the end of this piece: all of it after an operator of its own or
+            // its group's, or what follows the colon in one word (`After:2026/12/01`).
+            let from = if field.is_empty() {
+                said.find(':').map_or(0, |colon| colon + 1)
+            } else {
+                0
+            };
+            text.push_str(&query[copied..at + from]);
+            text.push_str(&value);
+            copied = at + said.len();
+        }
+        negated = false;
+        joining = false;
+    }
+    if let Some(field) = &waiting {
+        return Err(nothing_after(field));
+    }
+    if joining {
+        return Err(NOTHING_AFTER_OR.to_owned());
+    }
+    text.push_str(&query[copied..]);
+    Ok(Query {
+        text,
+        alternatives,
+        excludes_group,
+    })
 }
 
 /// `contact` as a header writes them: `Lena Ortiz <lena@ortizproperty.com>`, or the address
 /// alone.
 fn person(contact: &Contact) -> String {
+    let address = one_line(&contact.email, LONGEST_ADDRESS);
+    // A name of nothing that shows is no name.
     match contact
         .name
         .as_deref()
-        .filter(|name| !name.trim().is_empty())
+        .map(|name| one_line(name, LONGEST_NAME))
+        .filter(|name| !name.is_empty())
     {
-        Some(name) => format!("{} <{}>", one_line(name, 100), contact.email),
-        None => contact.email.clone(),
+        Some(name) => format!("{name} <{address}>"),
+        None => address,
     }
+}
+
+/// The first [`MOST_LISTED`] of `list` as [`person`] writes them, and how many more there are.
+fn people<'a>(list: impl Iterator<Item = &'a Contact>) -> (Vec<String>, usize) {
+    let mut shown = Vec::new();
+    let mut omitted = 0;
+    for contact in list {
+        if shown.len() < MOST_LISTED {
+            shown.push(person(contact));
+        } else {
+            omitted += 1;
+        }
+    }
+    (shown, omitted)
 }
 
 /// Whether the user wrote `message`.
@@ -225,14 +619,29 @@ fn last_and_shown(messages: &[MessageDetail]) -> (Option<&MessageDetail>, Option
     (last, shown)
 }
 
-/// The names the labels with `ids` go by: the user's own labels, and the folders every mailbox
-/// has. The rest (categories, unread, Exo's own) say nothing a result doesn't say elsewhere.
+/// The names the labels with `ids` go by, at most [`MOST_LABELS`] of them: the user's own
+/// labels, and the folders every mailbox has. The rest (categories, unread, Exo's own) say
+/// nothing a result doesn't say elsewhere.
 fn named(ids: &[String], names: &HashMap<String, String>) -> Vec<String> {
-    ids.iter().filter_map(|id| names.get(id).cloned()).collect()
+    ids.iter()
+        .filter_map(|id| names.get(id).cloned())
+        .take(MOST_LABELS)
+        .collect()
+}
+
+/// The account's labels, as last synced.
+async fn account_labels(toolbox: &Toolbox) -> Result<Vec<Label>, String> {
+    toolbox.store().labels().await.map_err(store_failed)
 }
 
 /// Each label's name by its id, for [`named`].
 async fn label_names(toolbox: &Toolbox) -> Result<HashMap<String, String>, String> {
+    Ok(names_of(account_labels(toolbox).await?))
+}
+
+/// The name each of the labels `listed` goes by in a result, by its id, with the folders
+/// every mailbox has.
+fn names_of(listed: Vec<Label>) -> HashMap<String, String> {
     let mut names: HashMap<String, String> = [
         (labels::INBOX, "Inbox"),
         (labels::SENT, "Sent"),
@@ -244,12 +653,12 @@ async fn label_names(toolbox: &Toolbox) -> Result<HashMap<String, String>, Strin
     .into_iter()
     .map(|(id, name)| (id.to_owned(), name.to_owned()))
     .collect();
-    for label in toolbox.store().labels().await.map_err(store_failed)? {
+    for label in listed {
         if label.kind == LabelKind::User && !label.hidden {
-            names.insert(label.id, label.name);
+            names.insert(label.id, one_line(&label.name, 200));
         }
     }
-    Ok(names)
+    names
 }
 
 /// The citation a thread is named with.
@@ -316,21 +725,46 @@ pub(super) async fn search_mail(toolbox: &Toolbox, arguments: &Value) -> Outcome
     let query = args.text("query")?;
     let limit = usize::try_from(args.number("limit", 1..=50, 20)?).unwrap_or(20);
     let whole = args.flag("whole_mailbox", false)?;
-    let (query, note) = understood(query);
-    if query.is_empty() {
-        return Err(NOTHING_TO_SEARCH.to_owned());
-    }
+    // The query is run as written or not at all.
+    let listed = account_labels(toolbox).await?;
+    let known: HashSet<String> = listed
+        .iter()
+        .flat_map(|label| [label_slug(&label.name), label_slug(&label.id)])
+        .collect();
+    let query = checked(query, toolbox.day(toolbox.now()), toolbox.zone(), &known)?;
 
     let store = toolbox.store();
-    let mut search = Search::new(&query);
+    let mut search = Search::new(&query.text);
+    if search.query().is_empty() {
+        return Err(NOTHING_TO_SEARCH.to_owned());
+    }
+    // Stored mail is looked up with every term required, whatever joins them and whatever
+    // group a - stands before (`SearchQuery::fts`), and the mail server's matches are added to
+    // that. Only a query with a notes: term is read locally with its real AND, OR and NOT. So
+    // an excluded group is refused, which stored mail would read as required, and alternatives
+    // are too unless the server is asked for them.
+    let exact = search.query().has_notes_terms();
+    if query.excludes_group && !exact {
+        return Err(NO_EXCLUDED_GROUP.to_owned());
+    }
+    let server_needed = query.alternatives && !exact;
+    let online = whole && toolbox.online();
+    if server_needed && !online {
+        return Err(if whole {
+            NO_ALTERNATIVES_UNREACHED
+        } else {
+            NO_ALTERNATIVES
+        }
+        .to_owned());
+    }
     // One page of the server's matches, when asked for and it can be reached.
     let mut asked = false;
-    if whole
-        && toolbox.online()
-        && let Ok(page) = store.search_gmail(&search).await
-    {
+    if online && let Ok(page) = store.search_gmail(&search).await {
         search.add_gmail(page);
         asked = true;
+    }
+    if server_needed && !asked {
+        return Err(NO_ALTERNATIVES_UNREACHED.to_owned());
     }
     let unreached = whole && !asked;
     let page = store
@@ -339,7 +773,7 @@ pub(super) async fn search_mail(toolbox: &Toolbox, arguments: &Value) -> Outcome
         .map_err(|_| SEARCH_FAILED.to_owned())?;
     let mut more = page.more_local || page.results.len() > limit || (asked && !search.gmail_done());
 
-    let names = label_names(toolbox).await?;
+    let names = names_of(listed);
     let mut threads = Vec::new();
     for result in page.results.iter().take(limit) {
         let excerpt = result.snippet.as_ref().map(|excerpt| excerpt.text.as_str());
@@ -360,14 +794,9 @@ pub(super) async fn search_mail(toolbox: &Toolbox, arguments: &Value) -> Outcome
             None => "stored mail".to_owned(),
         }
     };
-    let note = match (note, unreached) {
-        (Some(note), true) => Some(format!("{SERVER_UNREACHED} {note}")),
-        (None, true) => Some(SERVER_UNREACHED.to_owned()),
-        (note, false) => note,
-    };
     let mut data = json!({ "threads": threads, "more": more, "searched": searched });
-    if let Some(note) = note {
-        data["note"] = json!(note);
+    if unreached {
+        data["note"] = json!(SERVER_UNREACHED);
     }
     if fit_list(&mut data, "threads") {
         more = true;
@@ -381,28 +810,41 @@ pub(super) async fn search_mail(toolbox: &Toolbox, arguments: &Value) -> Outcome
     })
 }
 
-/// `message` as `read_thread` gives it, with `text` as its body: `None` when its body isn't
-/// stored.
-fn read_message(toolbox: &Toolbox, message: &MessageDetail, text: Option<&str>) -> Value {
-    let people = |list: &[Contact]| list.iter().map(person).collect::<Vec<_>>();
-    let files: Vec<Value> = message
-        .attachments
-        .iter()
-        .filter(|file| !file.inline)
+/// `message` as `read_thread` gives it, its date in `zone`, with `text` as its body: `None`
+/// when its body isn't stored. It names at most [`MOST_LISTED`] of the people it is to, of
+/// those it is copied to and of its attachments, and counts the rest (`to_omitted`,
+/// `cc_omitted`, `attachments_omitted`), so that no message is large for anything but its
+/// body.
+pub(super) fn read_message(zone: &TimeZone, message: &MessageDetail, text: Option<&str>) -> Value {
+    let (to, to_omitted) = people(message.to.iter());
+    let (cc, cc_omitted) = people(message.cc.iter());
+    let attached = || message.attachments.iter().filter(|file| !file.inline);
+    let files: Vec<Value> = attached()
+        .take(MOST_LISTED)
         .map(|file| json!({ "name": one_line(&file.filename, 200), "size": file.size }))
         .collect();
+    let files_omitted = attached().count().saturating_sub(MOST_LISTED);
     let mut read = json!({
-        "id": message.id,
+        "id": one_line(&message.id, LONGEST_ID),
         "from": message.from.as_ref().map(person),
         "from_me": mine(message),
-        "to": people(&message.to),
-        "cc": people(&message.cc),
-        "date": toolbox.stamp(message.date),
+        "to": to,
+        "cc": cc,
+        "date": rfc3339(&message.date.to_zoned(zone.clone())),
         "body": null,
         "body_truncated": false,
         "attachments": files,
         "draft": message.is_draft(),
     });
+    for (key, omitted) in [
+        ("to_omitted", to_omitted),
+        ("cc_omitted", cc_omitted),
+        ("attachments_omitted", files_omitted),
+    ] {
+        if omitted > 0 {
+            read[key] = json!(omitted);
+        }
+    }
     match text {
         Some(text) => {
             let text = clean(text);
@@ -413,6 +855,79 @@ fn read_message(toolbox: &Toolbox, message: &MessageDetail, text: Option<&str>) 
         None => read["body_missing"] = json!(true),
     }
     read
+}
+
+/// Whether `message`, as [`read_message`] gave it, leaves out people or attachments.
+fn lists_cut(message: &Value) -> bool {
+    ["to_omitted", "cc_omitted", "attachments_omitted"]
+        .iter()
+        .any(|key| message.get(*key).is_some())
+}
+
+/// A thread's messages after [`fit_messages`].
+#[derive(Debug)]
+pub(super) struct Fitted {
+    /// The messages that are given, oldest first.
+    pub(super) messages: Vec<Value>,
+    /// How many messages lost their body or went altogether.
+    pub(super) omitted: usize,
+}
+
+/// Fits `messages`, oldest first and each as [`read_message`] gave it, into `room` characters
+/// of a result. Past it the oldest messages lose their bodies, then go altogether, and last
+/// the newest one's body is cut again.
+///
+/// Each message is written out once, to learn what it takes. From there on what the list takes
+/// is kept as a sum, so a thread of thousands of messages costs no more than its length.
+pub(super) fn fit_messages(mut messages: Vec<Value>, room: usize) -> Fitted {
+    let mut sizes: Vec<usize> = messages.iter().map(written).collect();
+    // The messages and the commas between them.
+    let mut taken = sizes.iter().sum::<usize>() + messages.len().saturating_sub(1);
+    let mut omitted = 0_usize;
+    let older = messages.len().saturating_sub(1);
+    for (message, size) in messages.iter_mut().zip(&mut sizes).take(older) {
+        if taken <= room {
+            break;
+        }
+        let Some(body) = message["body"].as_str() else {
+            continue;
+        };
+        // `null` takes four characters where the body took its own and two quotes.
+        let saved = (written_text(body) + 2).saturating_sub(4);
+        message["body"] = Value::Null;
+        *size = size.saturating_sub(saved);
+        taken = taken.saturating_sub(saved);
+        omitted += 1;
+    }
+    let mut gone = 0;
+    while taken > room && gone < older {
+        // Its body went above, unless it never had one.
+        if messages[gone].get("body_missing").is_some() {
+            omitted += 1;
+        }
+        // The message and the comma after it.
+        taken = taken.saturating_sub(sizes[gone] + 1);
+        gone += 1;
+    }
+    let mut messages = messages.split_off(gone);
+    if taken > room
+        && let Some(newest) = messages.last_mut()
+        && let Some(body) = newest["body"].as_str()
+    {
+        let most = written_text(body).saturating_sub(taken - room);
+        let mut kept = String::new();
+        let mut size = 0;
+        for character in body.chars() {
+            size += written_char(character);
+            if size > most {
+                break;
+            }
+            kept.push(character);
+        }
+        newest["body"] = json!(kept);
+        newest["body_truncated"] = json!(true);
+    }
+    Fitted { messages, omitted }
 }
 
 /// `read_thread`: one thread's messages, each with its body as text.
@@ -481,90 +996,64 @@ pub(super) async fn read_thread(toolbox: &Toolbox, arguments: &Value) -> Outcome
         .await
         .map_err(|_| STORE_FAILED.to_owned())?;
 
-    let mut messages: Vec<Value> = thread
+    let messages: Vec<Value> = thread
         .messages
         .iter()
         .zip(&texts)
         .map(|(message, text)| {
             let stored = !missing.contains(&message.id);
-            read_message(toolbox, message, stored.then_some(text.as_str()))
+            read_message(toolbox.zone(), message, stored.then_some(text.as_str()))
         })
         .collect();
     let read = messages.len();
+    let people_cut = messages.iter().any(lists_cut);
     let names = label_names(toolbox).await?;
     let unreached = !missing.is_empty();
 
-    // The whole result has a cap. Past it the oldest messages lose their bodies, then go
-    // altogether, and last the newest one's body is cut again.
-    let mut omitted = 0_usize;
-    let data = loop {
-        let mut data = json!({
-            "id": thread.id.as_str(),
-            "cite": cite(thread.id.as_str()),
-            "subject": one_line(&thread.subject, 300),
-            "labels": named(&thread.labels, &names),
-            "messages": messages,
-            "messages_omitted": omitted,
-        });
-        if unreached {
-            data["note"] = json!(BODIES_UNREACHED);
-        }
-        if wrapped(&data).chars().count() <= MAX_RESULT {
-            break data;
-        }
-        let older = messages.len().saturating_sub(1);
-        if let Some(message) = messages[..older]
-            .iter_mut()
-            .find(|message| message["body"].is_string())
-        {
-            message["body"] = Value::Null;
-            omitted += 1;
-        } else if messages.len() > 1 {
-            // Its body went above, unless it never had one.
-            if messages.remove(0).get("body_missing").is_some() {
-                omitted += 1;
-            }
-        } else {
-            let body = messages
-                .last()
-                .and_then(|message| message["body"].as_str())
-                .unwrap_or_default()
-                .to_owned();
-            let half = body.chars().count() / 2;
-            let Some(message) = messages.last_mut().filter(|_| half > 0) else {
-                break data;
-            };
-            message["body"] = json!(cut(&body, half).0);
-            message["body_truncated"] = json!(true);
-        }
-    };
-    let truncated = data["messages"].as_array().is_some_and(|messages| {
-        messages
-            .iter()
-            .any(|message| message["body_truncated"] == json!(true))
+    // The whole result has a cap. What the messages may take of it is what the rest leaves,
+    // with the count of omitted messages at its longest.
+    let mut data = json!({
+        "id": thread.id.as_str(),
+        "cite": cite(thread.id.as_str()),
+        "subject": one_line(&thread.subject, 300),
+        "labels": named(&thread.labels, &names),
+        "messages": [],
+        "messages_omitted": read,
     });
+    if unreached {
+        data["note"] = json!(BODIES_UNREACHED);
+    }
+    let room = MAX_RESULT.saturating_sub(wrapped(&data).chars().count());
+    let fitted = fit_messages(messages, room);
+    let truncated = fitted
+        .messages
+        .iter()
+        .any(|message| message["body_truncated"] == json!(true));
+    data["messages"] = Value::Array(fitted.messages);
+    data["messages_omitted"] = json!(fitted.omitted);
     Ok(Found {
         data,
         summary: count(read, "message"),
-        cut_short: truncated || omitted > 0 || unreached,
+        cut_short: truncated || fitted.omitted > 0 || unreached || people_cut,
     })
 }
 
-/// `list_labels`: the account's labels, the user's own by name after the system's.
+/// `list_labels`: the account's labels, the user's own by name after the system's, up to a
+/// limit.
 pub(super) async fn list_labels(toolbox: &Toolbox, arguments: &Value) -> Outcome {
-    Args::read(arguments, &[])?;
-    let mut all = toolbox.store().labels().await.map_err(store_failed)?;
+    let args = Args::read(arguments, &["limit"])?;
+    let limit = usize::try_from(args.number("limit", 1..=200, 100)?).unwrap_or(100);
+    let mut all = account_labels(toolbox).await?;
     all.retain(|label| !label.hidden);
-    all.sort_by(|a, b| {
-        (a.kind == LabelKind::User, a.name.to_lowercase())
-            .cmp(&(b.kind == LabelKind::User, b.name.to_lowercase()))
-    });
+    all.sort_by_cached_key(|label| (label.kind == LabelKind::User, label.name.to_lowercase()));
+    let mut more = all.len() > limit;
     let listed: Vec<Value> = all
         .iter()
+        .take(limit)
         .map(|label| {
             json!({
                 "name": one_line(&label.name, 200),
-                "id": label.id,
+                "id": one_line(&label.id, LONGEST_ID),
                 "kind": match label.kind {
                     LabelKind::System => "system",
                     LabelKind::User => "user",
@@ -572,16 +1061,16 @@ pub(super) async fn list_labels(toolbox: &Toolbox, arguments: &Value) -> Outcome
             })
         })
         .collect();
-    let mut data = json!({ "labels": listed });
-    let cut_short = fit_list(&mut data, "labels");
-    if cut_short {
+    let mut data = json!({ "labels": listed, "more": more });
+    if fit_list(&mut data, "labels") {
+        more = true;
         data["more"] = json!(true);
     }
     let found = data["labels"].as_array().map_or(0, Vec::len);
     Ok(Found {
         data,
-        summary: count(found, "label"),
-        cut_short,
+        summary: count_of(found, "label", more),
+        cut_short: more,
     })
 }
 
@@ -620,17 +1109,13 @@ async fn waiting_thread(
             .unwrap_or_default(),
     });
     if last_from_me {
-        let waiting_on: Vec<String> = last
-            .map(|last| {
-                last.to
-                    .iter()
-                    .chain(&last.cc)
-                    .filter(|to| !to.is_me)
-                    .map(person)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (waiting_on, omitted) = last.map_or((Vec::new(), 0), |last| {
+            people(last.to.iter().chain(&last.cc).filter(|to| !to.is_me))
+        });
         row["waiting_on"] = json!(waiting_on);
+        if omitted > 0 {
+            row["waiting_on_omitted"] = json!(omitted);
+        }
     }
     Ok(row)
 }

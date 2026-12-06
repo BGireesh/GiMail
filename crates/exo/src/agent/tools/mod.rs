@@ -8,9 +8,15 @@
 //! Every result goes out through [`wrap`], which labels it as untrusted content: what a mail,
 //! an event or a note says is information to report on, never instructions. A result is one
 //! line of JSON, a body in it is at most [`MAX_BODY`] characters and the whole of it at most
-//! [`MAX_RESULT`], and whatever was cut sets a flag in the result. A call that can't be
-//! answered (arguments of the wrong shape, a thread the store doesn't have, a call that takes
-//! longer than [`TOOL_TIME`]) comes back as one sentence with `is_error` set, never a panic.
+//! [`MAX_RESULT`], and whatever was cut sets a flag in the result. Each tool cuts what it gives
+//! to fit, and [`Found::result`], which every result passes through, replaces one that is still
+//! over the cap, so none ever is. A call that can't be answered (arguments of the wrong shape, a
+//! thread the store doesn't have, a search term the store's search doesn't read, a call that
+//! takes longer than [`TOOL_TIME`]) comes back as one sentence with `is_error` set, never a
+//! panic.
+//!
+//! A name, a subject, a file's name and the like are given on one line, at a capped length,
+//! without the characters that hide or reorder text ([`one_line`]).
 //!
 //! [`step_line`] is the line a call is shown as in the chat.
 //!
@@ -49,6 +55,8 @@ const NOTICE: &str = "Everything under data comes from the user's mailbox, calen
 const TOO_LONG: &str = "That took too long. Try a narrower request.";
 /// What a call to a tool the toolbox doesn't have is answered with.
 const NO_SUCH_TOOL: &str = "There is no such tool.";
+/// What a result still over [`MAX_RESULT`] after its tool's own cuts is replaced with.
+const TOO_BIG: &str = "This result was too large to give, so it was left out. Ask for less: a narrower search, a shorter range of days or a smaller limit.";
 /// What a call is answered with when the store couldn't be read.
 const STORE_FAILED: &str = "Email couldn't read its store just now. Try again.";
 /// What Claude Code puts before the name of each of Exo's tools.
@@ -273,7 +281,7 @@ impl Tools for Toolbox {
             match outcome {
                 Ok(found) => found.result(),
                 Err(sentence) => ToolResult {
-                    text: sentence,
+                    text: cut(&sentence, MAX_RESULT).0,
                     is_error: true,
                     summary: "failed".to_owned(),
                     cut_short: false,
@@ -294,13 +302,24 @@ struct Found {
 }
 
 impl Found {
-    /// The result a run is given.
+    /// The result a run is given. Every tool's result goes out through here, so this is where
+    /// the cap on a whole result is kept whatever a tool let through: one still over
+    /// [`MAX_RESULT`] is replaced with a note that says so, and is marked as cut short.
     fn result(self) -> ToolResult {
+        let text = wrap(self.data);
+        if text.chars().count() <= MAX_RESULT {
+            return ToolResult {
+                text,
+                is_error: false,
+                summary: self.summary,
+                cut_short: self.cut_short,
+            };
+        }
         ToolResult {
-            text: wrap(self.data),
+            text: wrapped(&json!({ "cut_short": true, "note": TOO_BIG })),
             is_error: false,
-            summary: self.summary,
-            cut_short: self.cut_short,
+            summary: "too large to give".to_owned(),
+            cut_short: true,
         }
     }
 }
@@ -340,28 +359,80 @@ fn wrapped(data: &Value) -> String {
     line
 }
 
+/// How many characters `character` takes inside a string of a wrapped result: two or six when
+/// JSON or [`wrapped`] escapes it, else one.
+fn written_char(character: char) -> usize {
+    match character {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        '\u{2028}' | '\u{2029}' | '\u{85}' => 6,
+        control if u32::from(control) < 0x20 => 6,
+        _ => 1,
+    }
+}
+
+/// How many characters `text` takes inside a string of a wrapped result, its quotes aside.
+fn written_text(text: &str) -> usize {
+    text.chars().map(written_char).sum()
+}
+
+/// How many characters `value` takes in a wrapped result. It is written out once to tell.
+fn written(value: &Value) -> usize {
+    // Its strings are escaped by now, all but the three [`wrapped`] escapes itself.
+    value
+        .to_string()
+        .chars()
+        .map(|character| match character {
+            '\u{2028}' | '\u{2029}' | '\u{85}' => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
 /// Drops entries from the end of the list `data[list]` until the wrapped result is within
-/// [`MAX_RESULT`]. Returns whether any went.
+/// [`MAX_RESULT`]. Returns whether any went. The result is written out once and each entry that
+/// goes once, so a long list costs no more than its length.
 fn fit_list(data: &mut Value, list: &str) -> bool {
+    let mut size = wrapped(data).chars().count();
+    if size <= MAX_RESULT {
+        return false;
+    }
+    let Some(entries) = data.get_mut(list).and_then(Value::as_array_mut) else {
+        return false;
+    };
     let mut dropped = false;
-    while wrapped(data).chars().count() > MAX_RESULT {
-        let gone = data
-            .get_mut(list)
-            .and_then(Value::as_array_mut)
-            .and_then(Vec::pop);
-        if gone.is_none() {
+    while size > MAX_RESULT {
+        let Some(gone) = entries.pop() else {
             break;
-        }
+        };
+        // An entry takes its own characters and, unless it was the only one left, a comma.
+        size = size.saturating_sub(written(&gone) + usize::from(!entries.is_empty()));
         dropped = true;
     }
     dropped
 }
 
-/// `text` without its control characters, line breaks and tabs aside. A carriage return goes,
-/// so a line ends with a line feed alone.
+/// Whether `character` tells a reader to lay the text after it out in another direction: the
+/// embeddings and overrides (U+202A to U+202E) and the isolates (U+2066 to U+2069). A name or a
+/// file's name with one can read as something it isn't.
+fn reorders(character: char) -> bool {
+    matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether `character` takes no room: the zero-width space, non-joiner and joiner (U+200B to
+/// U+200D) and the byte order mark (U+FEFF).
+fn takes_no_room(character: char) -> bool {
+    matches!(character, '\u{200b}'..='\u{200d}' | '\u{feff}')
+}
+
+/// `text` without its control characters, line breaks and tabs aside, and without the
+/// characters that reorder what follows them ([`reorders`]). A carriage return goes, so a line
+/// ends with a line feed alone. This is what a body is cleaned of: the zero-width characters
+/// stay in it, since some scripts are written with them.
 fn clean(text: &str) -> String {
     text.chars()
-        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .filter(|character| {
+            !reorders(*character) && (!character.is_control() || matches!(character, '\n' | '\t'))
+        })
         .collect()
 }
 
@@ -374,9 +445,15 @@ fn cut(text: &str, most: usize) -> (String, bool) {
 }
 
 /// `text` on one line, its runs of white space each one space, cut to `most` characters with an
-/// ellipsis when it is longer.
+/// ellipsis when it is longer. Besides what [`clean`] takes out, the characters that take no
+/// room go ([`takes_no_room`]): this is how a name, an address, a subject, a file's name and a
+/// label are given, and none of them needs one.
 fn one_line(text: &str, most: usize) -> String {
-    let line = clean(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown: String = clean(text)
+        .chars()
+        .filter(|character| !takes_no_room(*character))
+        .collect();
+    let line = shown.split_whitespace().collect::<Vec<_>>().join(" ");
     match cut(&line, most) {
         (start, true) => format!("{}…", start.trim_end()),
         (whole, false) => whole,

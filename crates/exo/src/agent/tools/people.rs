@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 
 use super::{Args, Found, Outcome, Toolbox, count_of, fit_list, one_line, schema, store_failed};
 
+/// The most characters of an address in a result. No address a server takes is longer.
+const LONGEST_ADDRESS: usize = 254;
+
 /// The contacts tool, as a run lists it.
 pub(super) fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
@@ -79,9 +82,14 @@ pub(super) async fn find_contacts(toolbox: &Toolbox, arguments: &Value) -> Outco
             more = true;
             break;
         }
+        // A name of nothing that shows is no name.
+        let name = name
+            .as_deref()
+            .map(|name| one_line(name, 100))
+            .filter(|name| !name.is_empty());
         found.push(json!({
-            "name": name.as_deref().map(|name| one_line(name, 100)),
-            "email": email,
+            "name": name,
+            "email": one_line(&email, LONGEST_ADDRESS),
         }));
     }
     let mut data = json!({ "contacts": found, "more": more });

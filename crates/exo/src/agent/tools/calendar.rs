@@ -3,8 +3,16 @@
 //! Each reads the stored events of the calendars the user has shown and returns small JSON with
 //! a ready `cite` for every event. An event's key is the one the calendar itself gives it
 //! ([`crate::calendar::event_key`]), and its day is the day it starts on in the account's zone,
-//! so a card and a link made from the cite find it again. Nothing is fetched: days the calendar
-//! never loaded come back empty.
+//! so a card and a link made from the cite find it again.
+//!
+//! Nothing is fetched, and only the days the calendar has loaded are stored. The store keeps no
+//! record of which days those are, so a day with no stored event at all is either empty or not
+//! loaded, and nothing here can tell which. `list_events` and `free_time` name those days
+//! (`no_events_stored`, [`empty_days`]) with a note, and mark the result as cut short.
+//!
+//! "Me" on a calendar is the account the calendar is read through ([`Calendars`]), as in the
+//! week view: on a second calendar account's calendar it is that account's address, not the
+//! mail account's.
 //!
 //! [`busy_spans`] and [`free_slots`] are the arithmetic `free_time` answers with.
 
@@ -12,11 +20,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use exo_ai::agent::ToolSpec;
 use exo_store::{
-    AccessRole, Calendar, EventPerson, EventStatus, EventType, RsvpStatus, ShowAs, StoredEvent,
+    AccessRole, AccountCalendar, Calendar, EventPerson, EventStatus, EventType, RsvpStatus, ShowAs,
+    StoredEvent,
 };
 use jiff::civil::{Date, Time, time};
 use jiff::tz::TimeZone;
-use jiff::{Span, ToSpan, Unit, Zoned};
+use jiff::{Span, Timestamp, ToSpan, Unit, Zoned};
 use serde_json::{Value, json};
 
 use super::{
@@ -33,8 +42,15 @@ const NO_EVENT: &str = "No event with that key is stored on that day. List the d
 const NO_SUCH_DAY: &str = "That date is too far off to read.";
 /// The note on a calendar tool's result when no calendar is shown.
 const NO_CALENDARS: &str = "No calendar is shown in Email, so there was nothing to read.";
-/// What `free_time` says it counted as busy.
-const COUNTED: &str = "your own calendars; declined and free events left out";
+/// What `free_time` says it counted as busy when some shown calendar is the user's own.
+pub(super) const COUNTED_OWN: &str = "your own calendars; declined and free events left out";
+/// What `free_time` says it counted as busy when no shown calendar is listed as the user's own,
+/// so every shown one counted.
+pub(super) const COUNTED_SHOWN: &str = "every calendar shown in Email, since none of them is listed as your own; declined and free events left out";
+/// The note on a result some of whose days have no stored event.
+const NOT_SURE: &str = "No event is stored for the days in `no_events_stored`. Each of them is either empty or a day the calendar hasn't loaded yet, and Email can't tell which: open those days in the calendar first to be sure.";
+/// The most characters of an address in a result. No address a server takes is longer.
+const LONGEST_ADDRESS: usize = 254;
 
 /// The calendar tools, as a run lists them.
 pub(super) fn specs() -> Vec<ToolSpec> {
@@ -42,7 +58,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "list_events",
             description: "Lists the events on the user's shown calendars from one day to another, the last day included and at most 31 days, in order of start, each with a `cite` to copy when naming it. \
-Times are in the account's time zone (`timezone`). An all-day event gives dates, its last day included. `truncated` says there were more than 100. Only days the calendar has loaded are stored, so a far-off range may come back empty."
+Times are in the account's time zone (`timezone`). An all-day event gives dates, its last day included. `my_rsvp` is the answer of the account the event's calendar belongs to. `truncated` says there were more than 100. \
+Only the days the calendar has loaded are stored. `no_events_stored` lists the days of the range with no stored event at all: each is either empty or not loaded yet, and nothing here can tell which, so say so rather than that those days are empty, and suggest opening them in the calendar."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -67,8 +84,9 @@ Times are in the account's time zone (`timezone`). An all-day event gives dates,
         },
         ToolSpec {
             name: "free_time",
-            description: "Finds when the user is free from one day to another, the last day included and at most 14 days, within the working hours given, from the stored events of the user's own calendars. \
-Events the user declined, cancelled events and events marked free don't count as busy. Time already past isn't offered. Each slot has its `start`, `end` and length in `minutes`."
+            description: "Finds when the user is free from one day to another, the last day included and at most 14 days, within the working hours given, from the stored events of the user's own calendars among those shown, or of every shown calendar when none is listed as the user's own: `counted` says which. \
+Events the user declined, cancelled events and events marked free don't count as busy. Time already past isn't offered. Each slot has its `start`, `end` and length in `minutes`, and `more` says there were over 100. \
+Only the days the calendar has loaded are stored. `no_events_stored` lists the days of the range with no stored event at all: each is either really free or not loaded yet, and nothing here can tell which. Slots on those days are given, but don't call them free without saying so, and suggest opening those days in the calendar first."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -84,19 +102,78 @@ Events the user declined, cancelled events and events marked free don't count as
     ]
 }
 
-/// The account's calendars by id, as last listed. None when they were never listed.
-async fn known_calendars(toolbox: &Toolbox) -> Result<HashMap<String, Calendar>, String> {
-    Ok(toolbox
-        .store()
-        .calendars()
-        .await
-        .map_err(store_failed)?
-        .into_iter()
-        .map(|listed| (listed.calendar.id.clone(), listed.calendar))
-        .collect())
+/// The account's calendars as last listed, each with the account it is read through. None are
+/// listed until the calendar has been opened once.
+pub(super) struct Calendars {
+    /// Each listed calendar by its id.
+    listed: HashMap<String, AccountCalendar>,
+    /// The mail account's address: "me" on a calendar no list has.
+    mail: String,
+}
+
+impl Calendars {
+    /// The calendars `listed`, of the mail account `mail`.
+    pub(super) fn new(listed: Vec<AccountCalendar>, mail: &str) -> Self {
+        Self {
+            listed: listed
+                .into_iter()
+                .map(|listed| (listed.calendar.id.clone(), listed))
+                .collect(),
+            mail: mail.to_owned(),
+        }
+    }
+
+    /// The calendars of `toolbox`'s account.
+    async fn of(toolbox: &Toolbox) -> Result<Self, String> {
+        let listed = toolbox.store().calendars().await.map_err(store_failed)?;
+        Ok(Self::new(listed, toolbox.me()))
+    }
+
+    /// The calendar with `id`, when a list has it.
+    fn get(&self, id: &str) -> Option<&Calendar> {
+        self.listed.get(id).map(|listed| &listed.calendar)
+    }
+
+    /// Who "me" is on the calendar with `id`: the account it is read through, or the mail
+    /// account for a calendar no list has. Me on another account's calendar is that account.
+    pub(super) fn me(&self, id: &str) -> &str {
+        self.listed
+            .get(id)
+            .map_or(self.mail.as_str(), |listed| listed.email.as_str())
+    }
+
+    /// The answer of the owner of `stored`'s calendar to it. Whatever asks what the user
+    /// answered asks here, so a list and the free time agree.
+    pub(super) fn my_rsvp(&self, stored: &StoredEvent) -> Option<RsvpStatus> {
+        stored.event.my_rsvp(self.me(&stored.calendar_id))
+    }
+
+    /// The calendars among `shown` whose events count as the user's busy time, and what a
+    /// result says of them: the user's own, or every one of `shown` when none is listed as
+    /// theirs (among them, when the calendars were never listed and nothing says whose each
+    /// is).
+    pub(super) fn counted(&self, shown: Vec<String>) -> (Vec<String>, &'static str) {
+        let own: Vec<String> = shown
+            .iter()
+            .filter(|id| {
+                self.get(id.as_str())
+                    .is_some_and(|calendar| calendar.access_role == AccessRole::Owner)
+            })
+            .cloned()
+            .collect();
+        if own.is_empty() {
+            (shown, COUNTED_SHOWN)
+        } else {
+            (own, COUNTED_OWN)
+        }
+    }
 }
 
 /// The stored events of `calendars` from `from` to `to`, the last day included.
+///
+/// [`exo_store::Store::events`] is the store's one way to read stored events, and it also
+/// remembers the days as read this session, which keeps their events from eviction until Email
+/// quits. A tool's call does that too, for want of a read that doesn't.
 async fn stored_events(
     toolbox: &Toolbox,
     calendars: &[String],
@@ -111,17 +188,69 @@ async fn stored_events(
         .map_err(store_failed)
 }
 
+/// The days from `from` to `to`, the last included, that none of `events` touches, as the days
+/// fall in `zone`. Such a day is empty, or the calendar never loaded it: the store doesn't say
+/// which.
+pub(super) fn empty_days(
+    events: &[StoredEvent],
+    from: Date,
+    to: Date,
+    zone: &TimeZone,
+) -> Vec<Date> {
+    let spans: Vec<(Timestamp, Timestamp)> = events
+        .iter()
+        .filter_map(|stored| {
+            let start = stored.event.start.as_ref()?.zoned(zone)?;
+            let end = stored.event.end.as_ref()?.zoned(zone)?;
+            Some((start.timestamp(), end.timestamp()))
+        })
+        .collect();
+    let midnight = |day: Date| {
+        day.to_zoned(zone.clone())
+            .ok()
+            .map(|start| start.timestamp())
+    };
+    let mut empty = Vec::new();
+    let mut day = from;
+    while day <= to {
+        let next = day.tomorrow().ok();
+        // An event touches a day it overlaps, or starts in when it has no length.
+        if let (Some(opens), Some(closes)) = (midnight(day), next.and_then(&midnight))
+            && !spans
+                .iter()
+                .any(|(start, end)| *start < closes && (*end > opens || *start >= opens))
+        {
+            empty.push(day);
+        }
+        let Some(next) = next else {
+            break;
+        };
+        day = next;
+    }
+    empty
+}
+
+/// Says in `data` that `days` have no stored event, when there are any. Returns whether it did.
+fn flag_empty_days(data: &mut Value, days: &[Date]) -> bool {
+    if days.is_empty() {
+        return false;
+    }
+    let listed: Vec<String> = days
+        .iter()
+        .map(|day| day.strftime("%Y-%m-%d").to_string())
+        .collect();
+    data["no_events_stored"] = json!(listed);
+    data["note"] = json!(NOT_SURE);
+    true
+}
+
 /// `stored` as the calendar shows it, which is where its key and title come from.
-fn shown(
-    toolbox: &Toolbox,
-    stored: &StoredEvent,
-    known: &HashMap<String, Calendar>,
-) -> Option<Event> {
+fn shown(toolbox: &Toolbox, stored: &StoredEvent, calendars: &Calendars) -> Option<Event> {
     Event::new(
         stored,
-        known.get(&stored.calendar_id),
+        calendars.get(&stored.calendar_id),
         &BTreeMap::new(),
-        toolbox.me(),
+        calendars.me(&stored.calendar_id),
         toolbox.zone(),
     )
 }
@@ -136,12 +265,7 @@ fn guests(stored: &StoredEvent) -> impl Iterator<Item = &exo_store::EventAttende
 }
 
 /// An event as a result gives it: `stored`, which the calendar shows as `event`.
-fn listed(
-    toolbox: &Toolbox,
-    stored: &StoredEvent,
-    event: &Event,
-    known: &HashMap<String, Calendar>,
-) -> Value {
+fn listed(stored: &StoredEvent, event: &Event, calendars: &Calendars) -> Value {
     let day = event.start.date();
     let (start, end) = if event.all_day {
         // An all-day event ends at the start of the day after its last.
@@ -157,7 +281,7 @@ fn listed(
     } else {
         (rfc3339(&event.start), rfc3339(&event.end))
     };
-    let calendar = known
+    let calendar = calendars
         .get(&stored.calendar_id)
         .map_or(stored.calendar_id.as_str(), Calendar::display_name);
     json!({
@@ -169,7 +293,7 @@ fn listed(
         "all_day": event.all_day,
         "calendar": one_line(calendar, 200),
         "guests": guests(stored).count(),
-        "my_rsvp": stored.event.my_rsvp(toolbox.me()).map(RsvpStatus::as_google),
+        "my_rsvp": calendars.my_rsvp(stored).map(RsvpStatus::as_google),
         "has_meeting_link": meeting_link(stored).is_some(),
     })
 }
@@ -207,15 +331,15 @@ pub(super) async fn list_events(toolbox: &Toolbox, arguments: &Value) -> Outcome
         .optional_text("query")?
         .map(|query| query.split_whitespace().map(str::to_lowercase).collect())
         .unwrap_or_default();
-    let calendars = toolbox.calendars();
-    let known = known_calendars(toolbox).await?;
-    let stored = stored_events(toolbox, &calendars, from, to).await?;
+    let read = toolbox.calendars();
+    let calendars = Calendars::of(toolbox).await?;
+    let stored = stored_events(toolbox, &read, from, to).await?;
     let mut events: Vec<Value> = stored
         .iter()
         .filter(|stored| stored.event.status != EventStatus::Cancelled)
-        .filter_map(|stored| Some((stored, shown(toolbox, stored, &known)?)))
+        .filter_map(|stored| Some((stored, shown(toolbox, stored, &calendars)?)))
         .filter(|(stored, event)| holds(stored, event, &words))
-        .map(|(stored, event)| listed(toolbox, stored, &event, &known))
+        .map(|(stored, event)| listed(stored, &event, &calendars))
         .collect();
     let mut truncated = events.len() > MOST;
     events.truncate(MOST);
@@ -224,9 +348,13 @@ pub(super) async fn list_events(toolbox: &Toolbox, arguments: &Value) -> Outcome
         "truncated": truncated,
         "timezone": zone_name(toolbox.zone()),
     });
-    if calendars.is_empty() {
+    // The days nothing is stored for, whatever was asked for of their events.
+    let unsure = if read.is_empty() {
         data["note"] = json!(NO_CALENDARS);
-    }
+        false
+    } else {
+        flag_empty_days(&mut data, &empty_days(&stored, from, to, toolbox.zone()))
+    };
     if fit_list(&mut data, "events") {
         truncated = true;
         data["truncated"] = json!(true);
@@ -235,7 +363,7 @@ pub(super) async fn list_events(toolbox: &Toolbox, arguments: &Value) -> Outcome
     Ok(Found {
         data,
         summary: count(found, "event"),
-        cut_short: truncated,
+        cut_short: truncated || unsure,
     })
 }
 
@@ -252,10 +380,14 @@ fn organizer(person: &EventPerson) -> Option<String> {
         .as_deref()
         .filter(|name| !name.trim().is_empty())
         .map(|name| one_line(name, 100));
-    match (name, person.email.as_deref()) {
+    let email = person
+        .email
+        .as_deref()
+        .map(|email| one_line(email, LONGEST_ADDRESS));
+    match (name, email) {
         (Some(name), Some(email)) => Some(format!("{name} <{email}>")),
         (Some(name), None) => Some(name),
-        (None, Some(email)) => Some(email.to_owned()),
+        (None, Some(email)) => Some(email),
         (None, None) => None,
     }
 }
@@ -265,18 +397,18 @@ pub(super) async fn read_event(toolbox: &Toolbox, arguments: &Value) -> Outcome 
     let args = Args::read(arguments, &["key", "day"])?;
     let key = args.text("key")?;
     let day = args.date("day")?;
-    let known = known_calendars(toolbox).await?;
+    let calendars = Calendars::of(toolbox).await?;
     let stored = stored_events(toolbox, &toolbox.calendars(), day, day).await?;
     let Some((stored, event)) = stored
         .iter()
         .filter(|stored| stored.event.status != EventStatus::Cancelled)
-        .filter_map(|stored| Some((stored, shown(toolbox, stored, &known)?)))
+        .filter_map(|stored| Some((stored, shown(toolbox, stored, &calendars)?)))
         .find(|(_, event)| event.key == key)
     else {
         return Err(NO_EVENT.to_owned());
     };
 
-    let mut data = listed(toolbox, stored, &event, &known);
+    let mut data = listed(stored, &event, &calendars);
     // The description as the event's details show it, a line of text for each of its lines.
     let description = stored.event.description.as_deref().map(|description| {
         crate::calendar::description::lines(description)
@@ -296,7 +428,10 @@ pub(super) async fn read_event(toolbox: &Toolbox, arguments: &Value) -> Outcome 
         .map(|guest| {
             json!({
                 "name": guest.display_name.as_deref().map(|name| one_line(name, 100)),
-                "email": guest.email,
+                "email": guest
+                    .email
+                    .as_deref()
+                    .map(|email| one_line(email, LONGEST_ADDRESS)),
                 "rsvp": guest.response_status.as_google(),
             })
         })
@@ -325,17 +460,21 @@ pub(super) async fn read_event(toolbox: &Toolbox, arguments: &Value) -> Outcome 
     })
 }
 
-/// When the user is busy with `events`, as they see the events in `zone`. An event the user
-/// (`me`) declined isn't busy time, and neither is a cancelled one, one marked free, a working
-/// location or a birthday.
-pub(super) fn busy_spans(events: &[StoredEvent], me: &str, zone: &TimeZone) -> Vec<(Zoned, Zoned)> {
+/// When the user is busy with `events`, as they see the events in `zone`. An event its
+/// calendar's owner declined ([`Calendars::my_rsvp`]) isn't busy time, and neither is a
+/// cancelled one, one marked free, a working location or a birthday.
+pub(super) fn busy_spans(
+    events: &[StoredEvent],
+    calendars: &Calendars,
+    zone: &TimeZone,
+) -> Vec<(Zoned, Zoned)> {
     events
         .iter()
         .filter(|stored| {
             let event = &stored.event;
             event.status != EventStatus::Cancelled
                 && event.show_as != ShowAs::Free
-                && event.my_rsvp(me) != Some(RsvpStatus::Declined)
+                && calendars.my_rsvp(stored) != Some(RsvpStatus::Declined)
                 && !matches!(
                     event.event_type,
                     EventType::WorkingLocation | EventType::Birthday
@@ -423,23 +562,23 @@ pub(super) async fn free_time(toolbox: &Toolbox, arguments: &Value) -> Outcome {
         return Err("\"day_start\" must be before \"day_end\".".to_owned());
     }
 
-    // The user's own calendars among the ones shown. When the calendars were never listed,
-    // nothing says whose each is, and all that are shown count.
+    // What counts is read from the user's own calendars among the ones shown. Which days have
+    // anything stored is read from every shown one.
     let shown = toolbox.calendars();
-    let known = known_calendars(toolbox).await?;
-    let own: Vec<String> = shown
-        .iter()
-        .filter(|id| {
-            known
-                .get(*id)
-                .is_some_and(|calendar| calendar.access_role == AccessRole::Owner)
-        })
-        .cloned()
-        .collect();
-    let read = if own.is_empty() { shown } else { own };
-    let stored = stored_events(toolbox, &read, from, to).await?;
+    let calendars = Calendars::of(toolbox).await?;
     let zone = toolbox.zone();
-    let mut busy = busy_spans(&stored, toolbox.me(), zone);
+    let stored = stored_events(toolbox, &shown, from, to).await?;
+    let unsure = if shown.is_empty() {
+        Vec::new()
+    } else {
+        empty_days(&stored, from, to, zone)
+    };
+    let (read, counted) = calendars.counted(shown);
+    let counting: Vec<StoredEvent> = stored
+        .into_iter()
+        .filter(|stored| read.contains(&stored.calendar_id))
+        .collect();
+    let mut busy = busy_spans(&counting, &calendars, zone);
     // What has gone by isn't free.
     let now = toolbox.now().to_zoned(zone.clone());
     if let Ok(start) = from.to_zoned(zone.clone())
@@ -464,11 +603,12 @@ pub(super) async fn free_time(toolbox: &Toolbox, arguments: &Value) -> Outcome {
         "free": slots,
         "more": more,
         "timezone": zone_name(zone),
-        "counted": COUNTED,
+        "counted": counted,
     });
     if read.is_empty() {
         data["note"] = json!(NO_CALENDARS);
     }
+    let unsure = flag_empty_days(&mut data, &unsure);
     if fit_list(&mut data, "free") {
         more = true;
         data["more"] = json!(true);
@@ -477,6 +617,6 @@ pub(super) async fn free_time(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     Ok(Found {
         data,
         summary: count(found, "free slot"),
-        cut_short: more,
+        cut_short: more || unsure,
     })
 }
