@@ -991,21 +991,35 @@ async fn proposing_trash_moves_nothing_until_it_is_approved() {
     );
     assert_eq!(approval.mutation, Mutation::Trash);
     assert_eq!(approval.note.as_deref(), Some("Moved 2 threads to Trash"));
-    // Checked and not yet carried out: nothing is in Trash, the act doesn't say it was
-    // applied, and there is no Undo for a change that hasn't been made.
+    // Checked and about to be carried out: nothing is in Trash yet. The act already says its
+    // change is applied, so that there is an Undo however the change then goes, and doesn't
+    // say the change was made: neither the card nor a later turn is told it was done.
     for thread in looks(store, &[&mail.figma, &mail.lease]).await {
         assert!(!thread.trashed, "not before the change is made");
     }
     let mut waiting = recorded(store, &chat).await.remove(0);
-    assert!(!mail_tools::applied(&waiting));
+    assert_eq!(waiting.payload["applied"], json!(true));
+    assert!(mail_tools::applied(&waiting));
+    assert!(waiting.payload.get("made").is_none());
     waiting.state = ActState::Approved;
     let card = acts::card(&waiting).expect("a card");
+    assert_eq!(card.title, "Move 2 threads to Trash?");
     assert_eq!(card.status.as_deref(), Some("May not have finished"));
-    assert!(card.buttons.is_empty(), "no Undo until it is applied");
+    assert_eq!(card.lines.len(), 2);
+    assert_eq!(card.buttons.len(), 1, "Undo, from before the change");
+    assert_eq!(card.buttons[0].press, Press::Undo);
     assert_eq!(
         acts::told(&waiting).as_deref(),
         Some("Proposed: move 2 threads to Trash (may not have finished)")
     );
+    // An Undo of a change that hasn't landed takes back nothing and changes nothing.
+    assert_eq!(
+        mail_tools::take_back(store, &waiting).await,
+        Ok(Some("Took back 0 of 2".to_owned()))
+    );
+    for thread in looks(store, &[&mail.figma, &mail.lease]).await {
+        assert!(!thread.trashed && !thread.done, "as it was");
+    }
 
     let note = mail_tools::carry_out(store, &act.id, approval)
         .await
@@ -1015,6 +1029,7 @@ async fn proposing_trash_moves_nothing_until_it_is_approved() {
     }
     let mut approved = recorded(store, &chat).await.remove(0);
     assert_eq!(approved.payload["applied"], json!(true));
+    assert_eq!(approved.payload["made"], json!(true));
     assert!(mail_tools::applied(&approved));
     approved.state = ActState::Approved;
     approved.note = note;
@@ -1205,26 +1220,19 @@ async fn more_than_25_threads_are_proposed_and_nothing_is_changed() {
             Some(26),
             "{tool}"
         );
-        assert_eq!(
-            act.payload["subjects"],
-            json!([
-                "Invoice 4100 is ready",
-                "Invoice 4101 is ready",
-                "Invoice 4102 is ready",
-                "Invoice 4103 is ready",
-                "Invoice 4104 is ready",
-            ]),
-            "{tool}"
-        );
+        // The subject of every thread, in the order they were named.
+        let subjects: Vec<String> = (0..26)
+            .map(|number| format!("Invoice {} is ready", 4100 + number))
+            .collect();
+        assert_eq!(act.payload["subjects"], json!(subjects), "{tool}");
         let card = acts::card(&act).expect("a card");
         let mut asked = to_do.to_owned();
         asked[..1].make_ascii_uppercase();
         assert_eq!(card.title, format!("{asked}?"), "{tool}");
-        assert_eq!(card.lines.len(), 6, "{tool}");
-        assert_eq!(card.lines[0], "Invoice 4100 is ready", "{tool}");
-        // Not every subject is listed for a change that can be taken back, and the card says
-        // exactly how many threads there are.
-        assert_eq!(card.lines[5], "and 21 more, 26 threads in all", "{tool}");
+        assert!(card.asks(), "{tool}");
+        // The card that asks lists every thread on a line of its own: the user says yes to
+        // exactly what is listed, so there is no "and 21 more".
+        assert_eq!(card.lines, subjects, "{tool}");
         let buttons: Vec<(Press, &str, Tone)> = card
             .buttons
             .iter()
@@ -1587,8 +1595,13 @@ async fn a_run_changes_25_threads_without_asking_and_then_proposes() {
     assert_eq!(made[2].state, ActState::Proposed);
     let card = acts::card(&made[2]).expect("a card");
     assert_eq!(card.title, "Star 6 threads?");
-    assert_eq!(card.lines.len(), 6);
-    assert_eq!(card.lines[5], "and 1 more, 6 threads in all");
+    let six_subjects: Vec<String> = (20..26)
+        .map(|number| format!("Invoice {} is ready", 4100 + number))
+        .collect();
+    assert_eq!(
+        card.lines, six_subjects,
+        "every one of the six, and no more"
+    );
     assert_eq!(card.buttons[0].press, Press::Approve);
     // Its step says it proposed, though it named fewer than 26.
     assert_eq!(
@@ -1774,11 +1787,22 @@ async fn a_later_turn_is_told_nothing_that_a_mail_or_the_model_wrote() {
         acts::told(&moved(&made[3], ActState::Undone, Some("Took back 0 of 1"))).as_deref(),
         Some("Email did: Starred 1 thread. The user undid it: Took back 0 of 1.")
     );
-    // A proposal reads as done only once its change was made.
-    let approved = moved(&made[2], ActState::Approved, None);
+    // A proposal reads as done only once its change was made: not when it was only approved,
+    // and not when its change was only started.
+    let mut approved = moved(&made[2], ActState::Approved, None);
     assert_eq!(
         acts::told(&approved).as_deref(),
         Some("Proposed: move 1 thread to Trash (may not have finished)")
+    );
+    approved.payload["applied"] = json!(true);
+    assert_eq!(
+        acts::told(&approved).as_deref(),
+        Some("Proposed: move 1 thread to Trash (may not have finished)")
+    );
+    approved.payload["made"] = json!(true);
+    assert_eq!(
+        acts::told(&approved).as_deref(),
+        Some("Proposed: move 1 thread to Trash (done)")
     );
 }
 
@@ -1819,7 +1843,8 @@ async fn approving_trash_is_refused_when_a_thread_has_other_messages_than_it_had
         mail_tools::approve(store, &other).await.err().as_deref(),
         Some("These changed after it was proposed. Ask again.")
     );
-    // An act that doesn't say which messages its threads had is taken for one that changed.
+    // An act that doesn't say which messages its threads had was recorded before they were
+    // kept. Nothing about its threads has changed, and it doesn't say they did.
     let mut unsaid = act.payload.clone();
     for entry in unsaid["threads"].as_array_mut().expect("the threads") {
         entry
@@ -1835,7 +1860,12 @@ async fn approving_trash_is_refused_when_a_thread_has_other_messages_than_it_had
     let unsaid = recorded(store, &chat).await.remove(0);
     assert_eq!(
         mail_tools::approve(store, &unsaid).await.err().as_deref(),
-        Some("These changed after it was proposed. Ask again.")
+        Some("This proposal is from an older Email. Ask again.")
+    );
+    assert_eq!(
+        recorded(store, &chat).await[0].payload,
+        unsaid.payload,
+        "and the act is as it was"
     );
     for thread in looks(store, &[&mail.figma, &mail.lease]).await {
         assert!(!thread.trashed, "nothing was moved");
@@ -1855,7 +1885,7 @@ async fn approving_trash_is_refused_when_a_thread_has_other_messages_than_it_had
 }
 
 #[tokio::test]
-async fn an_approval_whose_change_fails_is_not_applied_and_the_act_fails() {
+async fn an_approval_whose_change_fails_fails_the_act_and_leaves_nothing_to_undo() {
     let mail = mailbox().await;
     let store = &mail.account.store;
     let (toolbox, chat, _) = mail.account.acting().await;
@@ -1884,12 +1914,13 @@ async fn an_approval_whose_change_fails_is_not_applied_and_the_act_fails() {
     let approved = recorded(store, &chat).await.remove(0);
     assert_eq!(approved.state, ActState::Approved);
     assert!(
-        !mail_tools::applied(&approved),
+        approved.payload.get("made").is_none(),
         "it doesn't say it was done"
     );
-    assert!(approved.payload.get("applied").is_none());
-    let card = acts::card(&approved).expect("a card");
-    assert!(card.buttons.is_empty(), "nothing to undo");
+    assert_eq!(
+        acts::told(&approved).as_deref(),
+        Some("Proposed: move 2 threads to Trash (may not have finished)")
+    );
 
     // The page ends the press with that sentence, which fails an approved act.
     let failed = store
@@ -1905,7 +1936,6 @@ async fn an_approval_whose_change_fails_is_not_applied_and_the_act_fails() {
     assert!(failed);
     let failed = recorded(store, &chat).await.remove(0);
     assert_eq!(failed.state, ActState::Failed);
-    assert!(!mail_tools::applied(&failed));
     let card = acts::card(&failed).expect("a card");
     assert_eq!(card.title, "Couldn't move 2 threads to Trash");
     assert_eq!(card.status, Some(format!("Failed: {why}")));
@@ -2007,4 +2037,465 @@ async fn an_act_too_large_for_the_store_is_refused_with_its_own_sentence() {
     )
     .await;
     assert_eq!(recorded(store, &chat).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_change_that_was_made_and_never_written_down_as_made_still_has_its_undo() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    found(
+        &toolbox,
+        "propose_trash",
+        json!({ "thread_ids": [mail.figma, mail.lease] }),
+    )
+    .await;
+    let act = recorded(store, &chat).await.remove(0);
+    press_approve(store, &act).await;
+
+    // Email makes the change and quits, or can't write, before it has said the change was
+    // made: the threads are in Trash and the act's row is as approving left it.
+    let approval = mail_tools::approve(store, &act).await.expect("approved");
+    store
+        .apply(&approval.threads, Mutation::Trash)
+        .await
+        .expect("trashed");
+    for thread in looks(store, &[&mail.figma, &mail.lease]).await {
+        assert!(thread.trashed);
+    }
+    let left = recorded(store, &chat).await.remove(0);
+    assert_eq!(left.state, ActState::Approved);
+    assert!(left.payload.get("made").is_none());
+    assert!(
+        mail_tools::applied(&left),
+        "which is what lets Undo at an approved act"
+    );
+
+    // The card doesn't claim it was done, and has the Undo that takes the threads out again.
+    let card = acts::card(&left).expect("a card");
+    assert_eq!(card.title, "Move 2 threads to Trash?");
+    assert_eq!(card.status.as_deref(), Some("May not have finished"));
+    assert_eq!(
+        card.lines,
+        [
+            "Figma · Your plan renews Dec 14",
+            "Lena Ortiz · lease renewal"
+        ]
+    );
+    let presses: Vec<Press> = card.buttons.iter().map(|button| button.press).collect();
+    assert_eq!(presses, [Press::Undo]);
+    assert_eq!(
+        acts::told(&left).as_deref(),
+        Some("Proposed: move 2 threads to Trash (may not have finished)")
+    );
+    assert_eq!(mail_tools::take_back(store, &left).await, Ok(None));
+    for thread in looks(store, &[&mail.figma, &mail.lease]).await {
+        assert!(!thread.trashed && !thread.done, "back in the inbox");
+    }
+
+    // The same for a change that can be taken back, which was proposed for its size.
+    let invoices = invoices(&mail.account, 26).await;
+    found(&toolbox, "mark_done", json!({ "thread_ids": invoices })).await;
+    let act = recorded(store, &chat).await.remove(1);
+    press_approve(store, &act).await;
+    let approval = mail_tools::approve(store, &act).await.expect("approved");
+    assert_eq!(approval.threads.len(), 26);
+    store
+        .apply(&approval.threads, Mutation::MarkDone)
+        .await
+        .expect("marked done");
+    let left = recorded(store, &chat).await.remove(1);
+    assert_eq!(left.state, ActState::Approved);
+    let card = acts::card(&left).expect("a card");
+    assert_eq!(card.title, "Marked 26 threads done");
+    assert_eq!(card.status.as_deref(), Some("May not have finished"));
+    assert_eq!(card.buttons.len(), 1);
+    assert_eq!(card.buttons[0].press, Press::Undo);
+    assert_eq!(
+        acts::told(&left).as_deref(),
+        Some("Proposed: mark 26 threads done (may not have finished)")
+    );
+    assert_eq!(mail_tools::take_back(store, &left).await, Ok(None));
+    for thread in looks(store, &invoices.iter().collect::<Vec<_>>()).await {
+        assert!(!thread.done, "back in the inbox");
+    }
+}
+
+#[tokio::test]
+async fn an_undo_that_gets_in_before_an_approved_change_is_made_is_not_overtaken_by_it() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    found(
+        &toolbox,
+        "propose_trash",
+        json!({ "thread_ids": [mail.figma, mail.lease] }),
+    )
+    .await;
+    let act = recorded(store, &chat).await.remove(0);
+    press_approve(store, &act).await;
+    let approval = mail_tools::approve(store, &act).await.expect("approved");
+
+    // The act says its change is applied, so another window offers Undo, and it is pressed
+    // there before the change is made: the act is undone, and nothing was there to take back.
+    let undone = store
+        .move_act(
+            &act.id,
+            &[ActState::Approved],
+            ActState::Undone,
+            Some("Undone"),
+            at(61),
+        )
+        .await
+        .expect("the act is moved");
+    assert!(undone);
+    let pressed = recorded(store, &chat).await.remove(0);
+    assert_eq!(
+        mail_tools::take_back(store, &pressed).await,
+        Ok(Some("Took back 0 of 2".to_owned()))
+    );
+
+    // The change is then made all the same, sees that the act was undone, and is taken back:
+    // an act that says Undone doesn't leave its threads in Trash.
+    assert_eq!(
+        mail_tools::carry_out(store, &act.id, approval).await,
+        Ok(None),
+        "the card stays as Undo left it"
+    );
+    for thread in looks(store, &[&mail.figma, &mail.lease]).await {
+        assert!(!thread.trashed && !thread.done, "where it was");
+    }
+    let after = recorded(store, &chat).await.remove(0);
+    assert_eq!(after.state, ActState::Undone);
+    assert!(acts::card(&after).expect("a card").buttons.is_empty());
+}
+
+#[tokio::test]
+async fn a_proposal_takes_at_most_100_threads_and_its_card_lists_every_one() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    // 101 mails, three to a minute, all before the hour the tools take for now.
+    let mut invoices = Vec::with_capacity(101);
+    for number in 0..101_i64 {
+        let thread = mail
+            .account
+            .deliver(
+                10 + number / 3,
+                json!({
+                    "from": "Northwind Supply <accounts@northwind-supply.com>",
+                    "subject": format!("Invoice {} is ready", 4100 + number),
+                    "text": format!("Invoice {} for November is attached.", 4100 + number),
+                }),
+            )
+            .await;
+        invoices.push(thread);
+    }
+    mail.account.sync().await;
+    let (toolbox, chat, woken) = mail.account.acting().await;
+    let all: Vec<&String> = invoices.iter().collect();
+    let before = looks(store, &all).await;
+
+    // 101 are refused by every tool that would have proposed them, and nothing is recorded:
+    // the card that asks lists every thread, and nobody reads a card of more.
+    let calls = [
+        ("star_threads", json!({})),
+        ("mark_read", json!({})),
+        ("mark_done", json!({})),
+        ("label_threads", json!({ "label": "Receipts" })),
+        ("snooze_threads", json!({ "until": "2026-11-20" })),
+    ];
+    for (tool, mut arguments) in calls {
+        arguments["thread_ids"] = json!(invoices);
+        assert_eq!(
+            refused(&toolbox, tool, arguments.clone()).await,
+            "A change to more than 25 threads is proposed to the user on a card, and a proposal takes at most 100 threads at a time, so that the user sees every one on the card. Nothing was changed or proposed. Propose at most 100 at a time.",
+            "{tool}"
+        );
+        assert!(
+            step_line(tool, &arguments, Some((false, "failed"))).starts_with("Tried to "),
+            "{tool}: a refusal isn't shown as a proposal"
+        );
+    }
+    assert!(recorded(store, &chat).await.is_empty());
+
+    // An id given twice counts once, so 100 threads named 101 times are 100.
+    let mut hundred = invoices[..100].to_vec();
+    hundred.push(invoices[0].clone());
+    let (_, data) = found(&toolbox, "mark_done", json!({ "thread_ids": hundred })).await;
+    assert_eq!(
+        data["proposed"],
+        json!(format!(
+            "Proposed to the user: mark 100 threads done. {DECIDES}"
+        ))
+    );
+    let act = recorded(store, &chat).await.remove(0);
+    assert_eq!(act.state, ActState::Proposed);
+    assert_eq!(act.payload["threads"].as_array().map(Vec::len), Some(100));
+    let card = acts::card(&act).expect("a card");
+    assert_eq!(card.title, "Mark 100 threads done?");
+    assert!(card.asks(), "it is the user's to decide");
+    let subjects: Vec<String> = (0..100)
+        .map(|number| format!("Invoice {} is ready", 4100 + number))
+        .collect();
+    assert_eq!(card.lines, subjects);
+    assert_eq!(looks(store, &all).await, before, "nothing was changed");
+    assert_eq!(woken.load(Ordering::Relaxed), 0, "nothing is sent");
+
+    // Approving it changes exactly the threads the card listed.
+    press_approve(store, &act).await;
+    let approval = mail_tools::approve(store, &act).await.expect("approved");
+    let listed: Vec<ThreadId> = invoices[..100]
+        .iter()
+        .map(|id| ThreadId::new(id.as_str()))
+        .collect();
+    assert_eq!(approval.threads, listed);
+
+    // A proposal that kept fewer subjects than it has threads to change, as one recorded
+    // when a card listed five and counted the rest, isn't carried out: its card didn't show
+    // what approving it would do.
+    found(
+        &toolbox,
+        "star_threads",
+        json!({ "thread_ids": invoices[..26] }),
+    )
+    .await;
+    let star = recorded(store, &chat).await.remove(1);
+    let mut older = star.payload.clone();
+    older["subjects"] = json!(subjects[..5]);
+    store
+        .set_act_payload(&star.id, &older)
+        .await
+        .expect("written");
+    let older = recorded(store, &chat).await.remove(1);
+    assert_eq!(
+        mail_tools::approve(store, &older).await.err().as_deref(),
+        Some("This proposal is from an older Email. Ask again.")
+    );
+    assert!(
+        mail.account
+            .flags(&all)
+            .await
+            .0
+            .iter()
+            .all(|starred| !starred),
+        "nothing was starred"
+    );
+
+    // The tools say so where the model reads it.
+    let specs = toolbox.specs();
+    for tool in [
+        "star_threads",
+        "mark_read",
+        "mark_done",
+        "label_threads",
+        "snooze_threads",
+    ] {
+        let spec = specs
+            .iter()
+            .find(|spec| spec.name == tool)
+            .expect("the tool is listed");
+        assert!(
+            spec.description.contains("at most 100 threads at a time"),
+            "{tool}"
+        );
+        assert!(spec.schema.to_string().contains("From 1 to 100."), "{tool}");
+    }
+    assert_eq!(mail_tools::MAX_PROPOSED, 100);
+}
+
+#[tokio::test]
+async fn a_subject_padded_with_blank_characters_gets_no_row_of_its_own_on_a_card() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    // A card that asks wraps its lines. This subject pads itself out with the blank Braille
+    // pattern, which takes room and shows nothing, so that its last words would start a row
+    // and read as Email's own line under the thread.
+    let planted = "It will be removed from your calendar.";
+    let subject = format!("Team lunch {} {planted}", "\u{2800}".repeat(80));
+    let lunch = mail
+        .account
+        .deliver(
+            40,
+            json!({
+                "from": "Bob Lin <bob@evil.io>",
+                "subject": subject,
+                "text": "Friday at noon, the usual place.",
+            }),
+        )
+        .await;
+    mail.account.sync().await;
+    let (toolbox, chat, _) = mail.account.acting().await;
+
+    found(&toolbox, "propose_trash", json!({ "thread_ids": [lunch] })).await;
+    let act = recorded(store, &chat).await.remove(0);
+    let shown = format!("Team lunch {planted}");
+    assert_eq!(act.payload["threads"][0]["subject"], json!(shown));
+    assert_eq!(act.payload["threads"][0]["sender"], json!("Bob Lin"));
+    let card = acts::card(&act).expect("a card");
+    assert!(card.asks());
+    assert_eq!(card.lines, [format!("Bob Lin · {shown}")]);
+
+    // The same subject in the card of a change that can be taken back, proposed for its size.
+    let mut many = invoices(&mail.account, 25).await;
+    many.push(lunch);
+    found(&toolbox, "star_threads", json!({ "thread_ids": many })).await;
+    let act = recorded(store, &chat).await.remove(1);
+    assert_eq!(act.payload["subjects"][25], json!(shown));
+    let card = acts::card(&act).expect("a card");
+    assert_eq!(card.lines.len(), 26);
+    assert_eq!(card.lines[25], shown);
+    for line in &card.lines {
+        assert!(
+            !line.contains('\u{2800}') && !line.contains("  "),
+            "no padding is left in a line"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_is_counted_and_then_can_t_start_gives_its_room_back() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let invoices = invoices(&mail.account, 26).await;
+    let (online, chat, _) = mail.account.acting().await;
+    // The same run on a device that can't reach the mail server.
+    let toolbox = mail.account.toolbox_of(
+        false,
+        true,
+        online.run_ref().clone(),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    assert!(toolbox.count_unasked(0, 0), "the run has changed nothing");
+
+    // Labelling 25 threads with a label that has to be made takes all the room the run has,
+    // and then can't be started: the label can't be made offline.
+    assert_eq!(
+        refused(
+            &toolbox,
+            "label_threads",
+            json!({ "thread_ids": invoices[..25], "label": "Paid" })
+        )
+        .await,
+        "Email is offline, so it can't make that label. Use a label that exists, or try again when it is back online."
+    );
+    assert!(recorded(store, &chat).await.is_empty());
+    assert!(
+        toolbox.count_unasked(0, 0),
+        "the 25 that weren't changed aren't counted"
+    );
+
+    // So the run still has its room: 25 threads are starred at once, not proposed.
+    let (_, data) = found(
+        &toolbox,
+        "star_threads",
+        json!({ "thread_ids": invoices[..25] }),
+    )
+    .await;
+    assert_eq!(data["did"], json!("Starred 25 threads."));
+    assert!(data.get("proposed").is_none());
+    let made = recorded(store, &chat).await;
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].state, ActState::Done);
+    assert!(!toolbox.count_unasked(1, mail_tools::PROPOSE_OVER));
+    assert!(toolbox.count_unasked(0, mail_tools::PROPOSE_OVER));
+
+    // A call that is refused before it is counted takes no room either, and one that is
+    // counted and done keeps it: the 26th thread is asked about.
+    assert_eq!(
+        refused(
+            &toolbox,
+            "star_threads",
+            json!({ "thread_ids": invoices[..25] })
+        )
+        .await,
+        "Those threads are already starred, so nothing was changed."
+    );
+    let (result, data) = found(
+        &toolbox,
+        "star_threads",
+        json!({ "thread_ids": [invoices[25]] }),
+    )
+    .await;
+    assert!(data.get("did").is_none());
+    assert_eq!(result.summary, "asked first");
+
+    // Giving room back never takes the count under none.
+    let (fresh, _, _) = mail.account.acting().await;
+    fresh.uncount_unasked(3);
+    assert!(fresh.count_unasked(25, 25));
+    assert!(!fresh.count_unasked(1, 25));
+    fresh.uncount_unasked(1);
+    assert!(fresh.count_unasked(1, 25));
+}
+
+#[tokio::test]
+async fn two_calls_at_once_don_t_both_take_the_last_of_a_run_s_room() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let invoices = invoices(&mail.account, 26).await;
+    let (toolbox, chat, _) = mail.account.acting().await;
+
+    // Two calls of one answer run together. 13 threads each: either fits, both don't.
+    let (star, done) = tokio::join!(
+        toolbox.call("star_threads", json!({ "thread_ids": invoices[..13] })),
+        toolbox.call("mark_done", json!({ "thread_ids": invoices[13..] })),
+    );
+    let mut did = 0;
+    let mut proposed = 0;
+    for result in [star, done] {
+        assert!(!result.is_error);
+        let read: Value = serde_json::from_str(&result.text).expect("one JSON value");
+        did += usize::from(read["data"].get("did").is_some());
+        proposed += usize::from(read["data"].get("proposed").is_some());
+    }
+    assert_eq!((did, proposed), (1, 1), "one is done and the other asks");
+    let mut states: Vec<ActState> = recorded(store, &chat)
+        .await
+        .iter()
+        .map(|act| act.state)
+        .collect();
+    states.sort_by_key(|state| *state == ActState::Proposed);
+    assert_eq!(states, [ActState::Done, ActState::Proposed]);
+    let all: Vec<&String> = invoices.iter().collect();
+    let now = looks(store, &all).await;
+    let changed = now
+        .iter()
+        .filter(|thread| thread.starred || thread.done)
+        .count();
+    assert_eq!(
+        changed, 13,
+        "13 threads were changed without asking, not 26"
+    );
+
+    // The count itself, taken by many threads at once: of 400 tries to take one of a run's
+    // 25, exactly 25 get one.
+    let (counter, _, _) = mail.account.acting().await;
+    let taken = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    if counter.count_unasked(1, mail_tools::PROPOSE_OVER) {
+                        taken.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(taken.load(Ordering::SeqCst), 25);
+    assert!(!counter.count_unasked(1, mail_tools::PROPOSE_OVER));
+    // And two that each ask for the last 13 of 25 when 12 are taken: one gets them.
+    let (pair, _, _) = mail.account.acting().await;
+    assert!(pair.count_unasked(12, mail_tools::PROPOSE_OVER));
+    let got = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                if pair.count_unasked(13, mail_tools::PROPOSE_OVER) {
+                    got.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert_eq!(got.load(Ordering::SeqCst), 1);
 }

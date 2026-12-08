@@ -1752,12 +1752,17 @@ async fn a_mail_to_many_people_reads_short() {
 fn text_that_reads_as_something_else_is_taken_out_of_names() {
     // A file that shows as "invoice_exe.pdf" and is "invoice_fdp.exe".
     assert_eq!(one_line("invoice_\u{202e}fdp.exe", 200), "invoice_fdp.exe");
-    // Every one of the characters that reorder text, and of those that take no room.
+    // Every one of the characters that reorder text, and of those that take no room or show
+    // nothing in the room they take, the ends of each range among them.
+    let blank = "\u{2800}\u{3164}\u{115f}\u{1160}\u{ffa0}\u{2061}\u{2062}\u{2063}\u{2064}\u{180e}\u{034f}\u{fe00}\u{fe0f}\u{e0100}\u{e01ef}\u{e0000}\u{e0020}\u{e007f}";
     for hidden in [
         '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
         '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', '\u{200e}',
         '\u{200f}', '\u{061c}', '\u{2060}', '\u{00ad}',
-    ] {
+    ]
+    .into_iter()
+    .chain(blank.chars())
+    {
         let name = format!("Lena{hidden} Ortiz{hidden}");
         assert_eq!(
             one_line(&name, 100),
@@ -1770,6 +1775,24 @@ fn text_that_reads_as_something_else_is_taken_out_of_names() {
         one_line("billing\u{200b}@figma.com\u{2069}", 254),
         "billing@figma.com"
     );
+    // A subject padded with characters that take room and show nothing, to push words of its
+    // own onto a row by themselves where a card wraps: the padding goes, and every run of
+    // white space, whichever kind, is one space.
+    let padded = format!(
+        "Team lunch {} It will be removed from your calendar.",
+        "\u{2800}".repeat(80)
+    );
+    assert_eq!(
+        one_line(&padded, usize::MAX),
+        "Team lunch It will be removed from your calendar."
+    );
+    assert_eq!(
+        one_line(
+            "Team\u{3000}\u{2003}lunch\u{a0}\u{2007} \u{202f}on\u{2028}\u{2029}Friday\n\t at\u{1680}noon",
+            usize::MAX
+        ),
+        "Team lunch on Friday at noon"
+    );
     // A body loses what reorders it and keeps the joiners some scripts are written with.
     assert_eq!(
         clean("Pay \u{202e}0081$\u{202c} by Friday.\u{2066}\nमैं\u{200d}"),
@@ -1781,7 +1804,7 @@ fn text_that_reads_as_something_else_is_taken_out_of_names() {
         "Pay $1800 by Friday."
     );
     // The tools take out exactly what the chat's own text is cleaned of: one list, not two.
-    for code in 0..=0xFFFF_u32 {
+    for code in 0..=u32::from(char::MAX) {
         let Some(character) = char::from_u32(code) else {
             continue;
         };

@@ -3,10 +3,10 @@
 //! card and a draft on Gmail and sends nothing; `Discard draft` takes the draft off Gmail and
 //! `Open draft` opens it in the composer; a proposal to send shows a card and sends nothing
 //! until `Send` is pressed, which sends once, held for undo as any send is, and says `Sent`
-//! only once the mail has gone; a send the user takes back says so; `Don't send` and an edit
-//! by the user since both leave it unsent, while a draft that was only opened and closed is
-//! still sent; and a mail that tells the agent to send something gets at most a draft and a
-//! card.
+//! only once the mail has gone; a send the user takes back says so; a send that was held when
+//! Email quit is watched again; `Don't send` and an edit by the user since both leave it
+//! unsent, while a draft that was only opened and closed is still sent; and a mail that tells
+//! the agent to send something gets at most a draft and a card.
 
 use crate::support;
 
@@ -505,6 +505,39 @@ fn a_send_the_user_takes_back_is_not_said_to_be_sent() {
     app.wait(2.0);
     assert!(sent(&app).is_empty(), "what was taken back isn't sent");
     assert!(drafted_on_gmail(&app, &lena), "and it is a draft again");
+}
+
+#[test]
+fn a_send_that_was_held_when_email_quit_is_watched_again_and_says_sent_once_it_went() {
+    let (mut app, stand_ins, lena) = asked("agent-drafts-resume", proposes);
+    assert!(in_gmail(|| drafted_on_gmail(&app, &lena)));
+    let held = draft_ids(&app);
+    assert_eq!(held.len(), 1, "the one draft the agent wrote");
+    app.click(button(&app, "act-1-approve"));
+    assert_eq!(act_lines(&app), [DRAFT_CARD, SENDING_CARD]);
+    app.run_until("the send to be held", |app| {
+        let snapshot = app.mail().account().snapshot();
+        snapshot.drafts.iter().any(|draft| draft.send_at.is_some())
+    });
+
+    // Email quits while the send is held, so nothing watches it any more. Opened again, the
+    // chat's card is watched again and ends as any send's does.
+    app.relaunch();
+    app.with_ai_again(&stand_ins);
+    app.key(Key::Num3);
+    app.click(button(&app, "chat-0"));
+    end_the_hold(&mut app, &held);
+    assert!(
+        in_gmail(|| !sent(&app).is_empty()),
+        "sent once the hold is over"
+    );
+    until_cards(&mut app, &[DRAFT_CARD, SENT_CARD]);
+    assert_eq!(acts(&app), [act("draft", "done"), act("send", "done")]);
+    let went = sent(&app);
+    assert_eq!(went.len(), 1, "sent once");
+    assert_eq!(went[0].0, SUBJECT);
+    assert!(went[0].1.contains(LENA_ADDRESS), "{}", went[0].1);
+    assert_eq!(stand_ins.started(), 1, "sending asks the agent nothing");
 }
 
 #[test]

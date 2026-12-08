@@ -218,12 +218,30 @@ pub(crate) fn turns(c: char) -> bool {
     )
 }
 
-/// Whether `c` takes no room: the zero-width space, non-joiner and joiner (U+200B to U+200D),
-/// the byte order mark (U+FEFF), the word joiner (U+2060) and the soft hyphen (U+00AD).
+/// Whether `c` takes no room, or takes room and shows nothing in it, so that it can pad a line
+/// out or hide in a word: the zero-width space, non-joiner and joiner (U+200B to U+200D), the
+/// byte order mark (U+FEFF), the word joiner and the unseen operators of mathematics (U+2060 to
+/// U+2064), the soft hyphen (U+00AD), the combining grapheme joiner (U+034F), the Mongolian
+/// vowel separator (U+180E), the Hangul fillers (U+115F, U+1160, U+3164 and U+FFA0), the blank
+/// Braille pattern (U+2800), the variation selectors (U+FE00 to U+FE0F and U+E0100 to U+E01EF)
+/// and the tag characters (U+E0000 to U+E007F).
 pub(crate) fn has_no_width(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{2060}' | '\u{00AD}'
+        '\u{200B}'..='\u{200D}'
+            | '\u{FEFF}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{00AD}'
+            | '\u{034F}'
+            | '\u{180E}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{3164}'
+            | '\u{FFA0}'
+            | '\u{2800}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -1508,11 +1526,16 @@ mod tests {
                 Block::Code("open leasefdp.exe".to_owned()),
             ]
         );
+        // The ones that pad a line out or hide in a word, the ends of each range among them.
+        let blank = "\u{2800}\u{3164}\u{115f}\u{1160}\u{ffa0}\u{2061}\u{2062}\u{2063}\u{2064}\u{180e}\u{034f}\u{fe00}\u{fe0f}\u{e0100}\u{e01ef}\u{e0000}\u{e0020}\u{e007f}";
         for unseen in [
             '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
             '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', '\u{200e}',
             '\u{200f}', '\u{061c}', '\u{2060}', '\u{00ad}',
-        ] {
+        ]
+        .into_iter()
+        .chain(blank.chars())
+        {
             let written = format!("{unseen}lease{unseen}renewal{unseen}");
             assert_eq!(clean(&written), "leaserenewal", "{:x}", u32::from(unseen));
             assert_eq!(plain(&parse(&written)), "leaserenewal");
@@ -1527,6 +1550,11 @@ mod tests {
         assert!(turns('\u{200f}') && !has_no_width('\u{200f}'));
         assert!(has_no_width('\u{2060}') && !turns('\u{2060}'));
         assert!(!is_unseen('-') && !is_unseen(' ') && !is_unseen('\u{5d0}'));
+        // What is next to a range that goes is kept: a Braille letter, a Hangul one, the
+        // ideographic space, which is white space and is seen as such.
+        for kept in "\u{2801}\u{1161}\u{3165}\u{2065}\u{fe10}\u{e01f0}\u{3000}".chars() {
+            assert!(!is_unseen(kept), "{:x}", u32::from(kept));
+        }
     }
 
     #[test]

@@ -9,8 +9,12 @@
 //! - `propose_send` asks the user to send a draft this chat wrote. Its act is of the `send`
 //!   kind and is only ever recorded as proposed: its card shows the address the mail is from,
 //!   every recipient on a line of their own, the whole subject, whether the mail carries a
-//!   quoted mail or files, and all of its text with the signature it goes out with, and has
-//!   `Send`, `Edit` and `Don't send`. Nothing on that card is cut.
+//!   quoted mail or files, and all of its text with the signature it would go out with now,
+//!   and has `Send`, `Edit` and `Don't send`. Nothing on that card is cut.
+//!
+//! A reply may copy someone who isn't in its thread. Both cards then say so on that
+//! recipient's line (`Cc: priya@northwind-supply.com (new to this thread)`), and the card that
+//! asks to send says that the new recipients get the quoted mail.
 //!
 //! Neither tool sends anything. A mail goes out only when the user presses `Send` on the
 //! card, which `agent/press/draft.rs` carries out, and only if the draft is still the one the
@@ -64,8 +68,13 @@ const NOBODY: &str = "Nobody else has written in that thread, so there is nothin
 /// What a reply to a mail whose text isn't stored is answered with.
 const NO_TEXT: &str =
     "That mail's text isn't stored yet, so a reply can't quote it. Try again when Email is online.";
-/// What a reply that names someone who isn't in its thread is answered with, after the address.
-const NEWCOMER: &str = "isn't in that thread, and a reply carries the thread's quoted mail, which they would get. To write to someone new, leave out \"reply_to\" and write a new mail with \"to\" and \"subject\".";
+/// How a card's line of a reply's recipient who isn't in its thread ends.
+const NEW: &str = " (new to this thread)";
+/// What a card that asks to send a reply says of the quote it carries.
+const QUOTED: &str = "Includes the quoted mail it replies to";
+/// What it says of the quote instead when someone the reply goes to isn't in its thread.
+const QUOTED_TO_NEW: &str =
+    "Includes the quoted mail it replies to, which the new recipients will get";
 /// What a reply to an address that can't be shown as it is written is answered with.
 const ODD_ADDRESS: &str = "One of that thread's addresses has characters that can't be shown plainly, so Email won't draft a mail to it.";
 /// What a draft that couldn't be saved is answered with, and what its card says.
@@ -78,6 +87,9 @@ const NOT_A_DRAFT: &str = "\"draft\" must be the \"draft\" that create_draft gav
 const GONE: &str = "That draft is no longer there: it was discarded or sent. Write a new one with create_draft if the user still wants it.";
 /// What `propose_send` answers for a draft the user has changed.
 const CHANGED: &str = "The user has changed that draft, so it is theirs to send. Write a new one with create_draft if they ask for it.";
+/// What `propose_send` answers for a draft whose act an earlier Email recorded, with a seal
+/// that can't be compared with the draft.
+const NOT_COMPARABLE: &str = "Email can't tell whether that draft is still as it was written, so it isn't proposed. Write a new one with create_draft if the user still wants it sent.";
 /// What `propose_send` answers for a draft that already has a card asking to send it.
 const ASKED: &str =
     "That draft already has a card that asks the user to send it. The user decides on that card.";
@@ -96,8 +108,13 @@ const NOT_SENT: &str = "Not sent";
 const UNFINISHED_SEND: &str = "May not have finished. Check Sent and Drafts.";
 /// What a proposal's card says once its mail went, when its note says no more.
 const SENT: &str = "Sent";
-/// What a proposal's card says once the user took the send back, when its note says no more.
+/// What a proposal's act notes once the user took the send back.
 const TOOK_BACK: &str = "Not sent: you took it back";
+/// What a proposal's act notes once its draft was discarded while it was held to be sent.
+const DRAFT_DISCARDED: &str = "Not sent: the draft was discarded";
+/// What a later turn is told of a send the user said yes to and that nothing confirms.
+const MAY_BE_SENT: &str =
+    "the user said yes; it may not have finished, so it may or may not be sent";
 
 /// How a payload says that a draft carries the quoted mail it replies to.
 const QUOTES_REPLY: &str = "reply";
@@ -116,7 +133,7 @@ pub(super) fn specs(_toolbox: &Toolbox) -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "create_draft",
-            description: "Writes a draft and saves it to the user's drafts. It never sends anything: the user sees a card with the draft and can open or discard it. Give either `reply_to`, to reply in a thread to its last mail from someone else (the recipients and the subject come from the thread, and `cc` and `bcc` may only name people already in it, since a reply carries the thread's quoted mail), or `to` and `subject` for a new mail. The user's signature and, for a reply, the quoted original are added for you, so `body` is only what you write. The result's `draft` is what propose_send takes. To change a draft, write a new one."
+            description: "Writes a draft and saves it to the user's drafts. It never sends anything: the user sees a card with the draft and can open or discard it. Give either `reply_to`, to reply in a thread to its last mail from someone else (the recipients and the subject come from the thread; a reply carries the thread's quoted mail, so anyone `cc` or `bcc` adds who isn't in the thread yet is marked as new to it on the card), or `to` and `subject` for a new mail. The user's signature and, for a reply, the quoted original are added for you, so `body` is only what you write. The result's `draft` is what propose_send takes. To change a draft, write a new one."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -180,10 +197,11 @@ pub(super) fn line(tool: &str, arguments: &Value, outcome: Option<(bool, &str)>)
 
 /// What an act of this module's recorded: the draft it wrote, or the draft it asks to send,
 /// as it was then. Stored as `{ "draft": "…", "thread": "…", "of": "…", "from": "…",
-/// "to": ["…"], "cc": [], "bcc": [], "subject": "…", "body": "…", "signature": "…",
-/// "quotes": "reply", "attachments": 0, "seal": "…" }`, where `thread` is there for a reply,
-/// `of` for a proposal to send, `signature` when the mail goes out with one and `quotes` when
-/// it carries another mail.
+/// "to": ["…"], "cc": [], "bcc": [], "new": [], "subject": "…", "body": "…", "signature": "…",
+/// "quotes": "reply", "attachments": 0, "seal": "…", "rfc822": "…" }`, where `thread` is
+/// there for a reply, `of` for a proposal to send, `signature` when the mail goes out with one
+/// and `quotes` when it carries another mail. An act an earlier Email recorded has no `new`
+/// and no `rfc822`.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Written {
     /// The draft's id in the account's store.
@@ -200,6 +218,9 @@ pub(crate) struct Written {
     pub cc: Vec<String>,
     /// The addresses that get a copy the others don't see.
     pub bcc: Vec<String>,
+    /// Those of a reply's recipients who aren't in its thread: neither the user nor anyone a
+    /// mail of the thread is from or to. They get the thread's quoted mail.
+    pub new: Vec<String>,
     /// Its subject.
     pub subject: String,
     /// Its text, as the model gave it, without the signature and the quote.
@@ -212,6 +233,8 @@ pub(crate) struct Written {
     pub attachments: usize,
     /// The seal of the draft's record as it was saved ([`compose::seal`]).
     pub seal: String,
+    /// The `Message-ID` the mail goes out with, which is how its sent copy is known.
+    pub rfc822: Option<String>,
 }
 
 impl std::fmt::Debug for Written {
@@ -222,6 +245,7 @@ impl std::fmt::Debug for Written {
             .field("to", &self.to.len())
             .field("cc", &self.cc.len())
             .field("bcc", &self.bcc.len())
+            .field("new", &self.new.len())
             .field("subject", &self.subject.chars().count())
             .field("body", &self.body.chars().count())
             .field("signed", &self.signature.is_some())
@@ -247,6 +271,10 @@ impl Written {
                 .map(|address| Some(address.as_str()?.to_owned()))
                 .collect::<Option<Vec<String>>>()
         };
+        let new = match payload.get("new") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => list("new")?,
+        };
         Some(Self {
             draft: text("draft")?,
             thread: optional("thread")?,
@@ -255,6 +283,7 @@ impl Written {
             to: list("to")?,
             cc: list("cc")?,
             bcc: list("bcc")?,
+            new,
             subject: text("subject")?,
             body: text("body")?,
             signature: optional("signature")?,
@@ -265,6 +294,7 @@ impl Written {
                 .and_then(|count| usize::try_from(count).ok())
                 .unwrap_or(0),
             seal: text("seal")?,
+            rfc822: optional("rfc822")?,
         })
     }
 
@@ -278,12 +308,14 @@ impl Written {
             "to": self.to,
             "cc": self.cc,
             "bcc": self.bcc,
+            "new": self.new,
             "subject": self.subject,
             "body": self.body,
             "signature": self.signature,
             "quotes": self.quotes,
             "attachments": self.attachments,
             "seal": self.seal,
+            "rfc822": self.rfc822,
         })
     }
 
@@ -305,19 +337,23 @@ impl Written {
 
     /// The lines of a card that say who it goes to, one recipient to a line with the whole
     /// address: `To: a@x.com`, then `Cc: b@y.com` and `Bcc: c@z.com` for each there is.
-    /// However many there are, every one has a line and none is cut.
+    /// However many there are, every one has a line and none is cut. The line of someone a
+    /// reply goes to who isn't in its thread ends with [`NEW`].
     fn lines(&self) -> Vec<String> {
         [("To", &self.to), ("Cc", &self.cc), ("Bcc", &self.bcc)]
             .into_iter()
             .flat_map(|(label, list)| {
-                list.iter()
-                    .map(move |address| format!("{label}: {address}"))
+                list.iter().map(move |address| {
+                    let new = if self.new.contains(address) { NEW } else { "" };
+                    format!("{label}: {address}{new}")
+                })
             })
             .collect()
     }
 
     /// The lines of a card that asks to send it: the address it is from, every recipient
-    /// ([`Written::lines`]), the whole subject, and what it carries besides its text.
+    /// ([`Written::lines`]), the whole subject, and what it carries besides its text. A reply
+    /// that goes to someone new to its thread says that they get the quoted mail.
     fn asked_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.from.is_empty() {
@@ -328,7 +364,8 @@ impl Written {
         lines.push(format!("Subject: {}", one_line(&self.subject, usize::MAX)));
         match self.quotes.as_deref() {
             Some(QUOTES_FORWARD) => lines.push("Includes the forwarded mail".to_owned()),
-            Some(_) => lines.push("Includes the quoted mail it replies to".to_owned()),
+            Some(_) if self.new.is_empty() => lines.push(QUOTED.to_owned()),
+            Some(_) => lines.push(QUOTED_TO_NEW.to_owned()),
             None => {}
         }
         if self.attachments > 0 {
@@ -361,34 +398,72 @@ fn quotes(record: &DraftRecord) -> Option<String> {
     Some(what.to_owned())
 }
 
-/// Whether `email` is written with nothing but what shows as itself: ASCII with no blank and
-/// no control character. Only such an address is the same on a card as in the mail.
-fn plain(email: &str) -> bool {
-    !email.is_empty() && email.chars().all(|character| character.is_ascii_graphic())
+/// Whether `character` takes no room on a line or turns the text around it: a soft hyphen, a
+/// joiner, a mark of direction and the like. An address with one doesn't read as it is
+/// written.
+fn unseen(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
-/// The first of `added`, the people a reply was asked to copy, who isn't in `thread` already:
-/// neither the user (their address `me` and their `aliases`) nor anyone a mail of the thread
-/// is from or to. A reply carries the thread's quoted mail, so it goes to nobody new.
-fn newcomer<'a>(
-    added: &'a [Address],
-    thread: &ThreadDetail,
+/// Whether the address `email` shows on a card as it is written. One that is `known`, the
+/// user's own or one of the thread a reply is in, may be in any script, as long as it has no
+/// blank, no control character and nothing that doesn't show ([`unseen`]). Any other, which
+/// the model gave, must be ASCII with no blank and no control character.
+pub(super) fn shows(email: &str, known: bool) -> bool {
+    if email.is_empty() {
+        return false;
+    }
+    if known {
+        !email.chars().any(|character| {
+            character.is_whitespace() || character.is_control() || unseen(character)
+        })
+    } else {
+        email.chars().all(|character| character.is_ascii_graphic())
+    }
+}
+
+/// The addresses a draft's recipient is no stranger among: the user's own (their address `me`
+/// and their `aliases`) and, for a reply in `thread`, everyone a mail of the thread is from or
+/// to.
+pub(super) fn participants(
+    thread: Option<&ThreadDetail>,
     me: &str,
     aliases: &[Alias],
-) -> Option<&'a Address> {
-    let mut known: Vec<&str> = vec![me];
-    known.extend(aliases.iter().map(|alias| alias.email.as_str()));
-    for message in &thread.messages {
-        known.extend(message.from.iter().map(|contact| contact.email.as_str()));
+) -> Vec<String> {
+    let mut known = vec![me.to_owned()];
+    known.extend(aliases.iter().map(|alias| alias.email.clone()));
+    for message in thread.into_iter().flat_map(|thread| &thread.messages) {
+        known.extend(message.from.iter().map(|contact| contact.email.clone()));
         for list in [&message.to, &message.cc, &message.bcc, &message.reply_to] {
-            known.extend(list.iter().map(|contact| contact.email.as_str()));
+            known.extend(list.iter().map(|contact| contact.email.clone()));
         }
     }
-    added.iter().find(|address| {
-        !known
-            .iter()
-            .any(|email| recipients::same_address(email, &address.email))
-    })
+    known
+}
+
+/// Whether `email` is one of `known`, whatever its case. An address that only starts or ends
+/// as one of them does is not.
+pub(super) fn among(known: &[String], email: &str) -> bool {
+    known.iter().any(|one| recipients::same_address(one, email))
 }
 
 /// What `act` recorded, when it is an act of this module's whose payload can be read: its
@@ -568,15 +643,11 @@ async fn create_draft(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     let store = toolbox.store();
     let aliases = store.aliases().await.map_err(store_failed)?;
     let settings: Settings = store.settings().await.map_err(store_failed)?;
-    if let Some((thread, _)) = &replied {
-        let added: Vec<Address> = cc.iter().chain(&bcc).cloned().collect();
-        if let Some(new) = newcomer(&added, thread, toolbox.me(), &aliases) {
-            return Err(format!(
-                "\"{}\" {NEWCOMER}",
-                one_line(&quotable(&new.email), 80)
-            ));
-        }
-    }
+    let known = participants(
+        replied.as_ref().map(|(thread, _)| thread),
+        toolbox.me(),
+        &aliases,
+    );
     // The draft is built in one go, with no wait while the composer's editor holds its body.
     let drafted = {
         let writer = Writer {
@@ -600,6 +671,18 @@ async fn create_draft(toolbox: &Toolbox, arguments: &Value) -> Outcome {
         list.iter().map(|address| address.email.clone()).collect()
     };
     let (draft, signature) = (drafted.draft, drafted.signature);
+    // Who a reply goes to that its thread doesn't know: they get its quoted mail, so both
+    // cards say who they are.
+    let new: Vec<String> = if draft.thread.is_some() {
+        let record = &draft.record;
+        let everyone = record.to.iter().chain(&record.cc).chain(&record.bcc);
+        everyone
+            .filter(|address| !among(&known, &address.email))
+            .map(|address| address.email.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let recorded = Written {
         draft: draft.id.clone(),
         thread: draft
@@ -616,12 +699,14 @@ async fn create_draft(toolbox: &Toolbox, arguments: &Value) -> Outcome {
         to: emails(&draft.record.to),
         cc: emails(&draft.record.cc),
         bcc: emails(&draft.record.bcc),
+        new,
         subject: draft.record.subject.clone(),
         body,
         signature,
         quotes: quotes(&draft.record),
         attachments: draft.record.attachments.len(),
         seal: compose::seal(&draft.record),
+        rfc822: Some(draft.record.rfc822_id.clone()),
     };
     if recorded.to.is_empty() {
         return Err(NOBODY.to_owned());
@@ -629,11 +714,12 @@ async fn create_draft(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     if recorded.recipients() > MAX_RECIPIENTS {
         return Err(TOO_MANY.to_owned());
     }
-    // A reply's recipients are the thread's, which a mail's sender wrote. One that wouldn't
-    // show on the card as it is written is not drafted to.
+    // A reply's recipients are the thread's, which a mail's sender wrote, in whatever script
+    // they write. One that wouldn't show on the card as it is written is not drafted to.
+    let shown = |email: &String| shows(email, among(&known, email));
     let mut everyone = recorded.to.iter().chain(&recorded.cc).chain(&recorded.bcc);
-    let from_shows = recorded.from.is_empty() || plain(&recorded.from);
-    if !from_shows || !everyone.all(|email| plain(email)) {
+    let from_shows = recorded.from.is_empty() || shown(&recorded.from);
+    if !from_shows || !everyone.all(shown) {
         return Err(ODD_ADDRESS.to_owned());
     }
     let act = acts::record(toolbox, Kind::Draft, ActState::Doing, recorded.payload()).await?;
@@ -671,6 +757,11 @@ async fn create_draft(toolbox: &Toolbox, arguments: &Value) -> Outcome {
 /// It records a proposal and does nothing else. The draft must be one a `create_draft` of this
 /// very chat wrote, must still be in the store, and must still be as it was written: one the
 /// user has changed is theirs. A draft has at most one open proposal.
+///
+/// The proposal records the draft as it would go out now. The signature isn't in the draft:
+/// it is the account's, added as the mail goes out, so it is read again here and not taken
+/// from when the draft was written. `Send` sends only what the card shows, so a card with a
+/// signature the account no longer has could never be sent.
 async fn propose_send(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     let args = Args::read(arguments, &["draft"])?;
     let id = args.text("draft")?;
@@ -701,6 +792,9 @@ async fn propose_send(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     if stored.send_at.is_some() || stored.failure.is_some() {
         return Err(GONE.to_owned());
     }
+    if !crate::Mail::compose_comparable(&drafted.seal) {
+        return Err(NOT_COMPARABLE.to_owned());
+    }
     if compose::seal(&stored.record) != drafted.seal {
         return Err(CHANGED.to_owned());
     }
@@ -708,8 +802,24 @@ async fn propose_send(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     if others.iter().any(|other| asks_to_send(other, &id)) {
         return Err(ASKED.to_owned());
     }
+    let aliases = store.aliases().await.map_err(store_failed)?;
+    let settings: Settings = store.settings().await.map_err(store_failed)?;
+    // Read in one go, with no wait while the composer's editor holds the draft's body.
+    let signature = {
+        let writer = Writer {
+            aliases: &aliases,
+            email: toolbox.me(),
+            zone: toolbox.zone().clone(),
+            settings: &settings,
+            outlook: !toolbox.inner.sources.gmail,
+            now: toolbox.now(),
+        };
+        writer.signature(&stored)
+    };
     let asked = Written {
         of: Some(id.0.clone()),
+        signature,
+        rfc822: Some(stored.record.rfc822_id.clone()),
         ..drafted
     };
     let proposal = acts::record(toolbox, Kind::Send, ActState::Proposed, asked.payload()).await?;
@@ -740,7 +850,7 @@ fn button(press: Press, label: &str, tone: Tone) -> ActButton {
 /// reply?` or `Send this mail?` with everything that would go out ([`Written::asked_lines`])
 /// and all of its text, and `Send`, `Edit` and `Don't send` until the user has decided. After
 /// that either says what became of it and has no button. Both show the signature the mail
-/// goes out with under its text.
+/// goes out with under its text, and both mark who a reply goes to that isn't in its thread.
 ///
 /// A proposal the user said yes to says `Sent` only once its act says the mail went. Until
 /// then it says what its note does (`Sending…` while the send is held), and with no note that
@@ -780,8 +890,8 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
         let status = match act.state {
             ActState::Approved => Some(note.unwrap_or_else(|| UNFINISHED_SEND.to_owned())),
             ActState::Done => Some(note.unwrap_or_else(|| SENT.to_owned())),
-            ActState::Undone => Some(note.unwrap_or_else(|| TOOK_BACK.to_owned())),
-            ActState::Declined | ActState::Failed => {
+            // Why it wasn't sent is its note's to say: nothing else says who took it back.
+            ActState::Undone | ActState::Declined | ActState::Failed => {
                 Some(note.unwrap_or_else(|| NOT_SENT.to_owned()))
             }
             _ => note,
@@ -816,17 +926,23 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
 /// `Proposed: send the draft of draft act ID (waiting for the user)`, with what became of it
 /// once the user has decided. It says `sent` only when the act says the mail went: one the
 /// user said yes to and that says no more may not have finished, and one the user took back
-/// was not sent.
+/// was not sent. It says who took a send back, or that its draft was discarded, only when the
+/// act's note does, and otherwise only that the mail wasn't sent.
 pub(crate) fn told(act: &Act) -> Option<String> {
     let (kind, recorded) = written(act)?;
     if kind == Kind::Send {
+        // The note is one of Email's own, and only its own are matched: none is passed on.
+        let note = act.note.as_deref();
         let stands = match act.state {
             ActState::Proposed => "waiting for the user",
             ActState::Done => "sent",
-            ActState::Approved | ActState::Doing => {
-                "the user said yes; it may not have finished, so it may or may not be sent"
+            ActState::Approved | ActState::Doing => MAY_BE_SENT,
+            ActState::Undone if note == Some(TOOK_BACK) => "not sent: the user took it back",
+            ActState::Undone if note == Some(DRAFT_DISCARDED) => {
+                "not sent: the draft was discarded"
             }
-            ActState::Undone => "not sent: the user took it back",
+            ActState::Undone => "not sent",
+            ActState::Failed if note == Some(UNFINISHED_SEND) => MAY_BE_SENT,
             ActState::Failed => "not sent: it couldn't be",
             ActState::Declined => "not sent: declined",
         };

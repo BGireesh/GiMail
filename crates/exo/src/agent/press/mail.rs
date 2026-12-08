@@ -18,9 +18,12 @@
 //! couldn't be made ends with the sentence that says so, which fails an approval and leaves a
 //! change that couldn't be taken back as it was.
 //!
-//! An approval says in the act's payload that it was applied only once its change is made
-//! (`act_mail::applied`). `Undo` is for an approved act only from then on, so it can't take
-//! back a change that is still on its way and be overtaken by it.
+//! An approval says in the act's payload that its change is applied (`act_mail::applied`)
+//! just before the change is made, and `Undo` is for an approved act from then on. So a change
+//! never stands without an `Undo`, whatever fails or quits after it is made; an `Undo` of a
+//! change that didn't land takes back nothing. While the approval's own press is in flight
+//! this page shows the card no buttons, and an `Undo` from another window that gets in before
+//! the change is caught up with when the change is made (`act_mail::carry_out`).
 //!
 //! Taking a change back follows one rule: read what each thread the act changed is like now,
 //! and take back only the ones that still show what the act did. A thread the user has
@@ -72,9 +75,9 @@ impl Mail {
     }
 
     /// Carries out `act`, a proposal the user has just approved, off the frame: it is checked
-    /// against the store as it is now, its change is made in the store, and only then does
-    /// its payload say it was applied and the press end as done. When the check refuses it or
-    /// the change can't be made, the press ends with why, which fails the act.
+    /// against the store as it is now, its payload is made to say the change is applied, the
+    /// change is made in the store, and only then does the press end as done. When the check
+    /// refuses it or the change can't be made, the press ends with why, which fails the act.
     fn agent_approve_mail(&mut self, act: Act) {
         let (store, ui) = (self.account.loader().store, self.ui_sender());
         let flush = self.account.flush_wake();

@@ -547,8 +547,9 @@ fn reorders(character: char) -> bool {
     markdown::turns(character)
 }
 
-/// Whether `character` takes no room, so that one word with it passes for another
-/// ([`markdown::has_no_width`]).
+/// Whether `character` takes no room, so that one word with it passes for another, or takes
+/// room and shows nothing in it, so that a run of them pushes what follows onto a row of its
+/// own where a line is wrapped ([`markdown::has_no_width`]).
 fn takes_no_room(character: char) -> bool {
     markdown::has_no_width(character)
 }
@@ -573,10 +574,12 @@ fn cut(text: &str, most: usize) -> (String, bool) {
     }
 }
 
-/// `text` on one line, its runs of white space each one space, cut to `most` characters with an
-/// ellipsis when it is longer. Besides what [`clean`] takes out, the characters that take no
-/// room go ([`takes_no_room`]): this is how a name, an address, a subject, a file's name and a
-/// label are given, and none of them needs one.
+/// `text` on one line, its runs of white space each one space, whichever kind of white space
+/// they are, cut to `most` characters with an ellipsis when it is longer. Besides what
+/// [`clean`] takes out, the characters that take no room or show nothing go
+/// ([`takes_no_room`]): this is how a name, an address, a subject, a file's name and a label
+/// are given, and none of them needs one. So nothing in a line given this way can pad it out:
+/// a card that wraps a line breaks it only where its words are.
 fn one_line(text: &str, most: usize) -> String {
     let shown: String = clean(text)
         .chars()

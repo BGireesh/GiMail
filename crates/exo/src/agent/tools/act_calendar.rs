@@ -20,12 +20,20 @@
 //! - What to do: the answer, the new event, the fields to change, or nothing more for a
 //!   deletion.
 //!
+//! A proposal for a whole series also holds how the series repeats ([`At::rule`]). A day's
+//! event of a series carries no rule of its own, so the rule is read from the calendar's
+//! server when the proposal is made and again at the press: a series that repeats otherwise
+//! by then is not the one the user said yes to. One whose rule can't be compared is not
+//! proposed for as a whole.
+//!
 //! A card's words are Email's own or read from the payload. An event's title and place come
 //! from whoever made the event, which may be a stranger who sent an invitation, so they are
-//! shown as text on one line and never read as anything else. A card that asks shows every
-//! value whole and every guest on a line of their own: the user decides on what it shows. The
-//! line a later turn is given ([`told`]) has none of an event's words at all, only its key,
-//! its day and where the proposal stands.
+//! shown as text on one line and never read as anything else, and every line that holds any
+//! starts with Email's own label for it (`Title: …`, `Guest: …`): no line of a card is
+//! somebody else's words alone, which could read as a line of Email's. A card that asks shows
+//! every value whole and every guest on a line of their own: the user decides on what it
+//! shows. The line a later turn is given ([`told`]) has none of an event's words at all, only
+//! its key, its day and where the proposal stands.
 //!
 //! Nothing here is logged, and the types that hold a payload show only lengths when debugged.
 
@@ -108,8 +116,15 @@ pub(crate) const NO_HOME: &str =
 /// server may still refuse it, and Email says so in a notice when it does.
 pub(crate) const SENT: &str = "Sent to the calendar. If it is refused, Email says so in a notice.";
 
-/// What a card says of a proposal that was approved and never said how it ended.
-const UNFINISHED: &str = "May not have been sent";
+/// What a tool says when how a series repeats can't be read from the calendar's server.
+const SERIES_UNREAD: &str = "The calendar couldn't be reached to read how that series repeats, so a change to all of it can't be proposed now. Try again later, or leave `all` out for this one event.";
+/// What a tool says of a series whose rule can't be compared at the press.
+const SERIES_UNCOMPARED: &str = "That series repeats in a way that can't be checked here, so a change to all of it isn't available: the user can make it in the calendar. Leave `all` out for this one event.";
+
+/// What a card says of a proposal that was approved and never said how it ended: Email quit,
+/// or its window closed, between the yes and the change. Nothing sends it again, since a
+/// change sent twice would be made twice, so the card says what the user can do.
+const UNFINISHED: &str = "May not have been sent. Check the calendar, and ask again if it wasn't.";
 /// What a card says of a proposal the user said no to, when its note says no more.
 const DECLINED: &str = "Not done";
 /// The line that says a change is to a whole series.
@@ -230,6 +245,37 @@ pub(super) fn line(
     Some(with_outcome(did, outcome))
 }
 
+/// Whether `refusal`, a sentence a press was refused with, is of a check that couldn't be
+/// made, and not of an event found to be gone or changed: the calendar's server couldn't be
+/// reached, Email's store couldn't be read, the event's calendar is hidden, Email's zone is
+/// another, or the event is still on its way to the calendar. Nothing was changed and nothing
+/// is known to be wrong with the proposal, so it is put back for the user to press again
+/// (`agent/press/calendar.rs`) with the sentence on its card.
+pub(crate) fn unchecked(refusal: &str) -> bool {
+    [
+        UNCHECKED,
+        ZONE_CHANGED,
+        HIDDEN,
+        STORE_FAILED,
+        proposed::NOT_SAVED_YET,
+    ]
+    .contains(&refusal)
+}
+
+/// How the series `series` on `calendar` repeats now: its rule as the calendar's server gives
+/// it, or `None` for a rule that can't be held as one here.
+///
+/// # Errors
+/// When the server can't be reached or refuses.
+async fn series_rule(
+    store: &Store,
+    calendar: &str,
+    series: &str,
+) -> exo_store::Result<Option<Value>> {
+    let rule = store.series_recurrence(calendar, series).await?;
+    Ok(rule.and_then(|rule| serde_json::to_value(rule).ok()))
+}
+
 /// A day's stored events with the account's list of calendars: what an event is found in by
 /// its key, by a tool when it proposes and by the press when the user has said yes.
 pub(crate) struct Day {
@@ -282,6 +328,9 @@ impl Day {
     /// one the proposal was made in (its day and its times would be read as others), when the
     /// user has hidden the event's calendar since, and when the server can't be reached or
     /// won't answer: an event that can't be checked is not changed.
+    ///
+    /// For a proposal for a whole series, how the series repeats is read from the server
+    /// again too ([`At::series_holds`]), and the press is refused when it isn't as it was.
     pub(crate) async fn refreshed(
         store: &Store,
         shown: &[String],
@@ -300,7 +349,18 @@ impl Day {
             .sync_events(&at.seen.calendar, at.day..end, zone)
             .await
             .map_err(|_| UNCHECKED.to_owned())?;
-        Self::read(store, shown, at.day, zone).await
+        let day = Self::read(store, shown, at.day, zone).await?;
+        // With no event of the series left on the day there is no series to ask after, and
+        // finding the event again says that it is gone.
+        let on_the_day = at.series().is_some_and(|series| {
+            day.events
+                .iter()
+                .any(|stored| stored.event.recurring_event_id.as_deref() == Some(series))
+        });
+        if on_the_day {
+            at.series_holds(store).await?;
+        }
+        Ok(day)
     }
 
     /// The event `at` names, found again in this day and still as its proposal's card shows
@@ -618,6 +678,10 @@ pub(crate) struct At {
     pub day: Date,
     /// What it was like when the change was proposed.
     seen: Seen,
+    /// How its series repeated when a change to the whole series was proposed: the series'
+    /// rule as the calendar's server gave it then. `None` for a proposal about the one event.
+    /// Stored beside the event as `"series_rule"`.
+    rule: Option<Value>,
 }
 
 /// Shows what [`Seen`] shows of the event, and not its key, which holds its calendar's
@@ -626,6 +690,7 @@ impl std::fmt::Debug for At {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("At")
             .field("seen", &self.seen)
+            .field("rule", &self.rule.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -637,16 +702,73 @@ impl At {
             key: key.to_owned(),
             day,
             seen: Seen::of(found),
+            rule: None,
         }
     }
 
-    /// What the payload `payload` keeps of its event, under `key`, `day` and `event`.
+    /// What the payload `payload` keeps of its event, under `key`, `day`, `event` and
+    /// `series_rule`.
     fn read(payload: &Value) -> Option<Self> {
         Some(Self {
             key: text_at(payload, "key")?,
             day: parse_date(payload.get("day")?.as_str()?)?,
             seen: Seen::read(payload.get("event")?)?,
+            rule: payload
+                .get("series_rule")
+                .filter(|rule| !rule.is_null())
+                .cloned(),
         })
+    }
+
+    /// The id of the series the event is one of, if it is one of any.
+    fn series(&self) -> Option<&str> {
+        self.seen.repeats.get("series")?.as_str()
+    }
+
+    /// This, for a proposal for the event's whole series: with how the series repeats now,
+    /// read from the calendar's server through `store`. Refused with a sentence for the model
+    /// when the event is one of no series, when the server can't be asked, and when the
+    /// series' rule can't be held to be compared at the press.
+    async fn of_series(mut self, store: &Store) -> Result<Self, String> {
+        let Some(series) = self.series() else {
+            return Err(proposed::NOT_A_SERIES.to_owned());
+        };
+        // An error may quote what it was reading, so it is dropped.
+        let rule = series_rule(store, &self.seen.calendar, series)
+            .await
+            .map_err(|_| SERIES_UNREAD.to_owned())?;
+        self.rule = Some(rule.ok_or_else(|| SERIES_UNCOMPARED.to_owned())?);
+        Ok(self)
+    }
+
+    /// Checks, for a proposal for the event's whole series, that the series still repeats as
+    /// it did when that was proposed, by asking the calendar's server through `store`. A
+    /// proposal about the one event has nothing to check. Refused with the sentence for a
+    /// server that can't be asked, and with the one for an event that changed when the series
+    /// repeats otherwise now.
+    async fn series_holds(&self, store: &Store) -> Result<(), String> {
+        let Some(was) = &self.rule else {
+            return Ok(());
+        };
+        let Some(series) = self.series() else {
+            return Err(CHANGED.to_owned());
+        };
+        // An error may quote what it was reading, so it is dropped.
+        let now = series_rule(store, &self.seen.calendar, series)
+            .await
+            .map_err(|_| UNCHECKED.to_owned())?;
+        if now.as_ref() == Some(was) {
+            Ok(())
+        } else {
+            Err(CHANGED.to_owned())
+        }
+    }
+
+    /// Whether a proposal for `found`, the event found again, may still be for its whole
+    /// series when it is (`all`): the event is one of a series, and how that series repeated
+    /// was kept to be compared. A proposal about the one event always may.
+    fn covers(&self, found: &proposed::Found<'_>, all: bool) -> bool {
+        !all || (found.repeats() && self.rule.is_some())
     }
 
     /// Whether `found`, the event as it is now, is still as the proposal's card shows it.
@@ -667,7 +789,8 @@ impl std::fmt::Debug for Shown {
 }
 
 /// A proposal to answer an invitation. Stored as `{ "key": …, "day": …, "event": {…},
-/// "organizer": … | null, "response": "yes" | "no" | "maybe", "all": false }`.
+/// "series_rule": {…} | null, "organizer": … | null, "response": "yes" | "no" | "maybe", "all":
+/// false }`.
 #[derive(Clone, Debug)]
 pub(crate) struct Answer {
     /// The event.
@@ -692,9 +815,10 @@ fn answer_word(status: RsvpStatus) -> &'static str {
 
 impl Answer {
     /// Whether the user may still give this answer to `found`, the event found again: they
-    /// are invited to it, and it is one of a series when the answer is to the series.
+    /// are invited to it, and it is one of a series, whose rule was kept, when the answer is
+    /// to the series.
     pub(crate) fn still(&self, found: &proposed::Found<'_>) -> bool {
-        found.can_answer() && (!self.all || found.repeats())
+        found.can_answer() && self.at.covers(found, self.all)
     }
 
     /// As a payload keeps it.
@@ -708,6 +832,7 @@ impl Answer {
             "key": self.at.key,
             "day": ymd(self.at.day),
             "event": self.at.seen.json(),
+            "series_rule": self.at.rule,
             "organizer": self.organizer.as_ref().map(|organizer| organizer.0.as_str()),
             "response": response,
             "all": self.all,
@@ -845,8 +970,8 @@ impl Creation {
     }
 }
 
-/// A proposal to change an event. Stored as `{ "key": …, "day": …, "event": {…}, "all":
-/// false, "changes": { "title": … | null, "start": … | null, "end": … | null, "location": … |
+/// A proposal to change an event. Stored as `{ "key": …, "day": …, "event": {…},
+/// "series_rule": {…} | null, "all": false, "changes": { "title": … | null, "start": … | null, "end": … | null, "location": … |
 /// null, "description": … | null, "add_guests": […], "remove_guests": […] }, "notify": true
 /// }`. Only what changes is in `changes`, and a new start comes with its end.
 #[derive(Clone)]
@@ -900,6 +1025,7 @@ impl Edit {
             "key": self.at.key,
             "day": ymd(self.at.day),
             "event": self.at.seen.json(),
+            "series_rule": self.at.rule,
             "all": self.all,
             "changes": {
                 "title": self.title,
@@ -941,12 +1067,16 @@ impl Edit {
     /// The edit of `found`, the event found again, that this proposes, worked out by the
     /// rules it was proposed under, its new times in `zone`. It is refused, as an event that
     /// changed, when the user may no longer make it, when it would no longer change anything,
-    /// and when whether the guests are told is no longer what the card says.
+    /// when whether the guests are told is no longer what the card says, and when it is for a
+    /// whole series whose rule wasn't kept to be compared.
     pub(crate) fn plan(
         &self,
         found: &proposed::Found<'_>,
         zone: &TimeZone,
     ) -> Result<proposed::Plan, String> {
+        if !self.at.covers(found, self.all) {
+            return Err(CHANGED.to_owned());
+        }
         let changes = self.changes(zone).ok_or_else(|| CHANGED.to_owned())?;
         let plan = proposed::plan(found, &changes, self.all).map_err(|_| CHANGED.to_owned())?;
         if plan.tells_guests() != self.notify {
@@ -972,8 +1102,8 @@ impl Edit {
     }
 }
 
-/// A proposal to delete an event. Stored as `{ "key": …, "day": …, "event": {…}, "all":
-/// false, "mine": true, "notify": true, "everyone": false }`.
+/// A proposal to delete an event. Stored as `{ "key": …, "day": …, "event": {…},
+/// "series_rule": {…} | null, "all": false, "mine": true, "notify": true, "everyone": false }`.
 #[derive(Clone, Debug)]
 pub(crate) struct Deletion {
     /// The event.
@@ -1003,11 +1133,12 @@ impl Deletion {
     }
 
     /// Whether deleting `found`, the event found again, is still what the card says: the user
-    /// may delete it, it is one of a series when the series is to go, and who organizes it,
-    /// whether its guests are told and whether it goes for everyone are as they were.
+    /// may delete it, it is one of a series, whose rule was kept, when the series is to go,
+    /// and who organizes it, whether its guests are told and whether it goes for everyone are
+    /// as they were.
     pub(crate) fn still(&self, found: &proposed::Found<'_>) -> bool {
         found.can_delete()
-            && (!self.all || found.repeats())
+            && self.at.covers(found, self.all)
             && found.mine() == self.mine
             && found.delete_tells_guests() == self.notify
             && found.delete_is_for_everyone() == self.everyone
@@ -1019,6 +1150,7 @@ impl Deletion {
             "key": self.at.key,
             "day": ymd(self.at.day),
             "event": self.at.seen.json(),
+            "series_rule": self.at.rule,
             "all": self.all,
             "mine": self.mine,
             "notify": self.notify,
@@ -1223,6 +1355,18 @@ async fn with_event<T>(
     then(&found, at)
 }
 
+/// `at` for a proposal that is for the event's whole series when `all`, which then holds how
+/// the series repeats now ([`At::of_series`]), or the sentence that says why the whole series
+/// can't be proposed for. Called once a tool has found that the user may do what it proposes,
+/// so that nothing is asked of the calendar's server for a proposal that is refused anyway.
+async fn scoped(toolbox: &Toolbox, at: At, all: bool) -> Result<At, String> {
+    if all {
+        at.of_series(toolbox.store()).await
+    } else {
+        Ok(at)
+    }
+}
+
 /// `person` as an invitation's card names its organizer: the address first and whole, then
 /// the name in brackets, like `jordan@calloway-freight.com (Jordan Blake)`. The name is
 /// whatever the organizer chose to call themselves, which may be someone else's name or
@@ -1260,7 +1404,7 @@ async fn propose_rsvp(toolbox: &Toolbox, arguments: &Value) -> Outcome {
         }
     };
     let all = args.flag("all", false)?;
-    let answer = with_event(toolbox, &args, |found, at| {
+    let mut answer = with_event(toolbox, &args, |found, at| {
         if !found.can_answer() {
             return Err(NOT_INVITED.to_owned());
         }
@@ -1288,6 +1432,7 @@ async fn propose_rsvp(toolbox: &Toolbox, arguments: &Value) -> Outcome {
         })
     })
     .await?;
+    answer.at = scoped(toolbox, answer.at, all).await?;
     let act = acts::record(toolbox, Kind::Rsvp, ActState::Proposed, answer.json()).await?;
     Ok(recorded(
         &act,
@@ -1411,7 +1556,7 @@ async fn propose_event_change(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     }
     let now = toolbox.now();
 
-    let edit = with_event(toolbox, &args, |found, at| {
+    let mut edit = with_event(toolbox, &args, |found, at| {
         // A new start alone moves the event and keeps its length. A new end alone leaves
         // where it starts.
         let (was_start, was_end) = (&found.event.start, &found.event.end);
@@ -1454,6 +1599,7 @@ async fn propose_event_change(toolbox: &Toolbox, arguments: &Value) -> Outcome {
         })
     })
     .await?;
+    edit.at = scoped(toolbox, edit.at, all).await?;
     let act = acts::record(toolbox, Kind::EventChange, ActState::Proposed, edit.json()).await?;
     Ok(recorded(&act, "Proposed changing the event."))
 }
@@ -1462,7 +1608,7 @@ async fn propose_event_change(toolbox: &Toolbox, arguments: &Value) -> Outcome {
 async fn propose_event_delete(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     let args = Args::read(arguments, &["event_key", "day", "all"])?;
     let all = args.flag("all", false)?;
-    let deletion = with_event(toolbox, &args, |found, at| {
+    let mut deletion = with_event(toolbox, &args, |found, at| {
         if !found.can_delete() {
             return Err(READ_ONLY.to_owned());
         }
@@ -1472,6 +1618,7 @@ async fn propose_event_delete(toolbox: &Toolbox, arguments: &Value) -> Outcome {
         Ok(Deletion::of(found, at, all))
     })
     .await?;
+    deletion.at = scoped(toolbox, deletion.at, all).await?;
     let act = acts::record(
         toolbox,
         Kind::EventDelete,
@@ -1482,15 +1629,23 @@ async fn propose_event_delete(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     Ok(recorded(&act, "Proposed deleting the event."))
 }
 
+/// A card's line for `text`, which someone else may have written (an event's title, its
+/// place, a calendar's name, an address): Email's own `label`, then the text on one line,
+/// whole and without what hides or reorders text. The label is what tells the line from one
+/// of Email's own, so no such text is ever a line by itself.
+fn labelled(label: &str, text: &str) -> String {
+    format!("{label}: {}", one_line(text, WHOLE))
+}
+
 /// Adds to `lines` the line `heading` and then each of `addresses` on a line of its own,
-/// whole. With no address nothing is added. A card never counts guests in place of naming
-/// them: who is emailed is what the user says yes to.
+/// whole, as `Guest: …`. With no address nothing is added. A card never counts guests in
+/// place of naming them: who is emailed is what the user says yes to.
 fn each(lines: &mut Vec<String>, heading: &str, addresses: &[String]) {
     if addresses.is_empty() {
         return;
     }
     lines.push(heading.to_owned());
-    lines.extend(addresses.iter().map(|address| one_line(address, WHOLE)));
+    lines.extend(addresses.iter().map(|address| labelled("Guest", address)));
 }
 
 /// `count` guests in words: `no guests`, `1 guest`, `4 guests`.
@@ -1502,13 +1657,24 @@ fn guests_counted(count: usize) -> String {
     }
 }
 
+/// Whether the record of `act`, a proposal the user approved, says its change was handed to
+/// the calendar: its note is the one the press writes once the change is queued. Any other
+/// note is from before the yes (that of a press that couldn't check, which the yes after it
+/// leaves in place until the press ends), and says nothing of the change.
+fn handed_over(act: &Act) -> bool {
+    act.note.as_deref() == Some(SENT)
+}
+
 /// Where a proposal stands, as its card says it, and whether it still has its buttons: only
-/// one the user hasn't decided has them.
+/// one the user hasn't decided has them. One that waits says nothing, unless a press of it
+/// couldn't check its event ([`unchecked`]) and put it back: then it says why, over its
+/// buttons. No other note is shown on a card that asks.
 fn standing(act: &Act) -> (Option<String>, bool) {
     let note = act.note.clone().filter(|note| !note.trim().is_empty());
     match act.state {
-        ActState::Proposed => (None, true),
-        ActState::Approved => (Some(note.unwrap_or_else(|| UNFINISHED.to_owned())), false),
+        ActState::Proposed => (note.filter(|note| unchecked(note)), true),
+        ActState::Approved if handed_over(act) => (Some(SENT.to_owned()), false),
+        ActState::Approved => (Some(UNFINISHED.to_owned()), false),
         ActState::Declined => (Some(note.unwrap_or_else(|| DECLINED.to_owned())), false),
         ActState::Failed => (
             Some(note.map_or_else(|| "Failed".to_owned(), |why| format!("Failed: {why}"))),
@@ -1545,12 +1711,12 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
             let word = answer_word(answer.status);
             let seen = &answer.at.seen;
             let mut lines = vec![
-                seen.title.clone(),
+                labelled("Title", &seen.title),
                 seen.when()?,
-                format!("Calendar: {}", seen.calendar_name),
+                labelled("Calendar", &seen.calendar_name),
             ];
             if let Some(organizer) = &answer.organizer {
-                lines.push(format!("Organizer: {}", organizer.0));
+                lines.push(labelled("Organizer", &organizer.0));
             }
             if answer.all {
                 lines.push(WHOLE_SERIES.to_owned());
@@ -1565,12 +1731,12 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
         }
         Proposal::Create(made) => {
             let mut lines = vec![
-                one_line(&made.title, WHOLE),
+                labelled("Title", &made.title),
                 span(&made.start, &made.end, false)?,
-                format!("Calendar: {}", one_line(&made.calendar_name, WHOLE)),
+                labelled("Calendar", &made.calendar_name),
             ];
             if let Some(place) = &made.location {
-                lines.push(format!("Where: {}", one_line(place, WHOLE)));
+                lines.push(labelled("Where", place));
             }
             if made.meeting.is_some() {
                 lines.push("With a meeting link".to_owned());
@@ -1593,12 +1759,9 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
             let was = seen.when()?;
             // What changes is two lines: as it is, then as it would be.
             let mut lines = Vec::new();
-            match &edit.title {
-                Some(title) => {
-                    lines.push(format!("Title: {}", seen.title));
-                    lines.push(format!("New title: {}", one_line(title, WHOLE)));
-                }
-                None => lines.push(seen.title.clone()),
+            lines.push(labelled("Title", &seen.title));
+            if let Some(title) = &edit.title {
+                lines.push(labelled("New title", title));
             }
             match &edit.when {
                 Some((start, end)) => {
@@ -1607,12 +1770,12 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
                 }
                 None => lines.push(was),
             }
-            lines.push(format!("Calendar: {}", seen.calendar_name));
+            lines.push(labelled("Calendar", &seen.calendar_name));
             if let Some(place) = &edit.location {
                 if let Some(was) = &seen.location {
-                    lines.push(format!("Where: {was}"));
+                    lines.push(labelled("Where", was));
                 }
-                lines.push(format!("New place: {}", one_line(place, WHOLE)));
+                lines.push(labelled("New place", place));
             }
             if edit.description.is_some() {
                 lines.push("New description:".to_owned());
@@ -1648,9 +1811,9 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
         Proposal::Delete(deletion) => {
             let seen = &deletion.at.seen;
             let mut lines = vec![
-                seen.title.clone(),
+                labelled("Title", &seen.title),
                 seen.when()?,
-                format!("Calendar: {}", seen.calendar_name),
+                labelled("Calendar", &seen.calendar_name),
             ];
             if deletion.all {
                 lines.push(WHOLE_SERIES.to_owned());
@@ -1666,10 +1829,11 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
                     &others,
                 );
             } else if deletion.everyone {
-                lines.push(format!(
-                    "You don't organize this event. It will be removed for everyone on the calendar {}.",
-                    seen.calendar_name
-                ));
+                // The calendar is named on its own line above, and not in Email's sentence.
+                lines.push(
+                    "You don't organize this event. It will be removed for everyone on that calendar."
+                        .to_owned(),
+                );
             } else if !deletion.mine {
                 lines.push("It will be removed from your calendar.".to_owned());
             }
@@ -1724,8 +1888,9 @@ fn and_series(all: bool) -> &'static str {
 /// It is fed to the model as Email's own record, so it holds nothing anyone else wrote: no
 /// title, no place, no description, no name, no address of a guest, and not the note of an
 /// act that failed. The event is named by its key and its day, which the read tools take. It
-/// says `sent to the calendar` only of an act whose record says it was handed over, and of
-/// one that was approved and never said how it ended, that it may not have finished.
+/// says `sent to the calendar` only of an act whose record says it was handed over
+/// ([`handed_over`]), and of one that was approved and never said how it ended, that it may
+/// not have finished.
 pub(crate) fn told(act: &Act) -> Option<String> {
     let event = |at: &At, all: bool| {
         format!(
@@ -1749,13 +1914,9 @@ pub(crate) fn told(act: &Act) -> Option<String> {
         Proposal::Change(edit) => format!("change {}", event(&edit.at, edit.all)),
         Proposal::Delete(deletion) => format!("delete {}", event(&deletion.at, deletion.all)),
     };
-    let handed_over = act
-        .note
-        .as_deref()
-        .is_some_and(|note| !note.trim().is_empty());
     let became = match act.state {
         ActState::Proposed => "waiting",
-        ActState::Approved if handed_over => "sent to the calendar",
+        ActState::Approved if handed_over(act) => "sent to the calendar",
         ActState::Approved | ActState::Doing => "may not have finished",
         ActState::Declined => "declined",
         ActState::Failed => "failed, nothing was changed",

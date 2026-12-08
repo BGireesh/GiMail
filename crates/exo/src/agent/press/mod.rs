@@ -149,12 +149,30 @@ fn moves(
     }
 }
 
+/// The state an act is in while the press `press` of it is being carried out: the one the press
+/// moved it to, or, for a press that moves nothing, the one it was in before (`was`). `None`
+/// when that isn't known: no press is in flight, or the act's state before one that moves
+/// nothing was never read.
+fn held(press: Option<Press>, was: Option<ActState>) -> Option<ActState> {
+    // Where a press moves an act to doesn't depend on the act's domain or on what was applied.
+    match moves(press?, None, false) {
+        Some((_, to, _)) => Some(to),
+        None => was,
+    }
+}
+
 /// Writes how the press `press` of act `id` ended.
 ///
-/// With a note and no error, the note is put on the act as it stands. With an error, an act
-/// that was approved has failed, and one whose change couldn't be taken back is again what it
-/// was before the press (`was`; done, when that isn't known), so that its `Undo` is there to
-/// try once more. Either way the sentence is its note.
+/// With a note and no error, the note is put on the act only while it is still in the state
+/// the press left it in ([`held`]). An act that has moved on since, taken back in the account's
+/// other tab while the approval was being carried out, keeps what that wrote: `Undone` is not
+/// written over by what the approval had to say. With an error, an act that was approved has
+/// failed, and one whose change couldn't be taken back is again what it was before the press
+/// (`was`; done, when that isn't known), so that its `Undo` is there to try once more, and the
+/// sentence is its note. An act that isn't where the press left it keeps its note then too.
+///
+/// Only when nothing is known of where the press left the act is the note put on it as it
+/// stands.
 async fn end(
     store: &Store,
     id: &ActId,
@@ -182,10 +200,15 @@ async fn end(
             why
         }
     };
-    // A move to the state it is in changes its note and nothing else.
-    if let Some(act) = store.act(id).await? {
+    let state = match held(press, was) {
+        Some(state) => Some(state),
+        None => store.act(id).await?.map(|act| act.state),
+    };
+    // A move to the state it is in changes its note and nothing else, and the store makes it
+    // only if the act is in that state as it writes.
+    if let Some(state) = state {
         store
-            .move_act(id, &[act.state], act.state, Some(note.as_str()), now)
+            .move_act(id, &[state], state, Some(note.as_str()), now)
             .await?;
     }
     Ok(())
@@ -407,6 +430,240 @@ mod tests {
         let (unknown, to, note) = moves(Press::Undo, None, true).expect("a press that moves");
         assert_eq!(unknown, [ActState::Done, ActState::Doing]);
         assert_eq!((to, note), (ActState::Undone, Some(UNDONE)));
+    }
+
+    /// A store of maya's with nothing in it, on a mail server that is never asked, and the
+    /// folder to remove at the end.
+    async fn store(tag: &str) -> (Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "exo-agent-press-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let endpoints =
+            gmail::Endpoints::mock(&"http://127.0.0.1:9/".parse().expect("mock origin"));
+        let store = Store::open_with(
+            &dir,
+            "maya@brightmoor.co",
+            exo_store::Remote::gmail(endpoints, gmail::StaticToken("dev".into())),
+            exo_store::Options::default(),
+        )
+        .await
+        .expect("the store opens");
+        (store, dir)
+    }
+
+    /// A proposal to move Figma's and Lena's renewals to the trash, in a chat of its own.
+    async fn proposed(store: &Store) -> ActId {
+        use exo_store::{ChatRole, ChatState, NewAct, NewChatMessage};
+        let now = at(0);
+        let chat = store
+            .create_chat("trash the two renewals", now)
+            .await
+            .expect("the chat is written")
+            .id;
+        let mut answer = String::new();
+        for (role, text, state) in [
+            (ChatRole::User, "trash the two renewals", ChatState::Done),
+            (ChatRole::Assistant, "", ChatState::Running),
+        ] {
+            let new = NewChatMessage {
+                role,
+                text: text.to_owned(),
+                context: Vec::new(),
+                state,
+            };
+            answer = store
+                .add_chat_message(&chat, new, now)
+                .await
+                .expect("the message is written")
+                .expect("the chat is there")
+                .id;
+        }
+        let new = NewAct {
+            chat,
+            message: answer,
+            kind: "trash".to_owned(),
+            state: ActState::Proposed,
+            payload: serde_json::json!({
+                "threads": [{ "id": "18c2a91f0b3d77e4" }, { "id": "18c3b07d5e1a9c42" }],
+            }),
+        };
+        store
+            .add_act(new, now)
+            .await
+            .expect("the act is written")
+            .expect("the chat and the answer are there")
+            .id
+    }
+
+    /// A time `minutes` after the proposal was made.
+    fn at(minutes: i64) -> Timestamp {
+        let made: Timestamp = "2026-12-06T09:30:00Z".parse().expect("a time");
+        made + jiff::SignedDuration::from_mins(minutes)
+    }
+
+    /// Where act `id` stands and what its card says of it.
+    async fn stands(store: &Store, id: &ActId) -> (ActState, Option<String>) {
+        let act = store
+            .act(id)
+            .await
+            .expect("the act is read")
+            .expect("the act is there");
+        (act.state, act.note)
+    }
+
+    #[test]
+    fn a_press_leaves_an_act_where_it_moved_it_or_where_it_was() {
+        assert_eq!(held(Some(Press::Approve), None), Some(ActState::Approved));
+        assert_eq!(
+            held(Some(Press::Approve), Some(ActState::Proposed)),
+            Some(ActState::Approved)
+        );
+        assert_eq!(
+            held(Some(Press::Undo), Some(ActState::Done)),
+            Some(ActState::Undone)
+        );
+        assert_eq!(
+            held(Some(Press::Decline), Some(ActState::Proposed)),
+            Some(ActState::Declined)
+        );
+        // A press that moves nothing leaves it where it was, when that is known.
+        for press in [Press::Edit, Press::Open, Press::Discard] {
+            assert_eq!(
+                held(Some(press), Some(ActState::Done)),
+                Some(ActState::Done)
+            );
+            assert_eq!(held(Some(press), None), None);
+        }
+        assert_eq!(held(None, Some(ActState::Done)), None);
+    }
+
+    #[tokio::test]
+    async fn what_an_approval_says_is_not_written_over_an_act_taken_back_meanwhile() {
+        let (store, dir) = store("approve-undone").await;
+        let id = proposed(&store).await;
+        // The user approves it, and the press moves it.
+        let (from, to, note) =
+            moves(Press::Approve, Some(Domain::Mail), false).expect("a press that moves");
+        assert!(
+            store
+                .move_act(&id, from, to, note, at(1))
+                .await
+                .expect("the act is moved")
+        );
+        // While the move to the trash is carried out, its record says it was made, and the
+        // account's other tab takes it back.
+        let (from, to, note) =
+            moves(Press::Undo, Some(Domain::Mail), true).expect("a press that moves");
+        assert!(
+            store
+                .move_act(&id, from, to, note, at(2))
+                .await
+                .expect("the act is moved")
+        );
+        assert_eq!(
+            stands(&store, &id).await,
+            (ActState::Undone, Some(UNDONE.to_owned()))
+        );
+
+        // The approval ends with something to say. The act isn't approved any more, so the
+        // card goes on saying it was taken back.
+        let said = Ok(Some("Moved 2 threads to Trash".to_owned()));
+        end(
+            &store,
+            &id,
+            Some(Press::Approve),
+            Some(ActState::Proposed),
+            said,
+            at(3),
+        )
+        .await
+        .expect("the store is written");
+        assert_eq!(
+            stands(&store, &id).await,
+            (ActState::Undone, Some(UNDONE.to_owned()))
+        );
+        // And one that ends with an error doesn't make it failed, or say why over `Undone`.
+        let failed = Err("Couldn't reach the mail server.".to_owned());
+        end(
+            &store,
+            &id,
+            Some(Press::Approve),
+            Some(ActState::Proposed),
+            failed,
+            at(4),
+        )
+        .await
+        .expect("the store is written");
+        assert_eq!(
+            stands(&store, &id).await,
+            (ActState::Undone, Some(UNDONE.to_owned()))
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn what_a_press_says_is_written_on_an_act_that_is_where_the_press_left_it() {
+        let (store, dir) = store("approve-noted").await;
+        let id = proposed(&store).await;
+        let (from, to, note) =
+            moves(Press::Approve, Some(Domain::Mail), false).expect("a press that moves");
+        assert!(
+            store
+                .move_act(&id, from, to, note, at(1))
+                .await
+                .expect("the act is moved")
+        );
+        let said = Ok(Some("Moved 2 threads to Trash".to_owned()));
+        end(
+            &store,
+            &id,
+            Some(Press::Approve),
+            Some(ActState::Proposed),
+            said,
+            at(2),
+        )
+        .await
+        .expect("the store is written");
+        assert_eq!(
+            stands(&store, &id).await,
+            (
+                ActState::Approved,
+                Some("Moved 2 threads to Trash".to_owned())
+            )
+        );
+        // Nothing to say changes nothing.
+        end(&store, &id, Some(Press::Approve), None, Ok(None), at(3))
+            .await
+            .expect("the store is written");
+        assert_eq!(stands(&store, &id).await.0, ActState::Approved);
+        // With no press known to be in flight, a note goes on the act as it stands.
+        let late = Ok(Some("Sent".to_owned()));
+        end(&store, &id, None, None, late, at(4))
+            .await
+            .expect("the store is written");
+        assert_eq!(
+            stands(&store, &id).await,
+            (ActState::Approved, Some("Sent".to_owned()))
+        );
+        // An approval that couldn't be carried out has failed, and says why.
+        let failed = Err("Couldn't reach the mail server.".to_owned());
+        end(&store, &id, Some(Press::Approve), None, failed, at(5))
+            .await
+            .expect("the store is written");
+        assert_eq!(
+            stands(&store, &id).await,
+            (
+                ActState::Failed,
+                Some("Couldn't reach the mail server.".to_owned())
+            )
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

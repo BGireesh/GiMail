@@ -26,6 +26,12 @@ use super::{
 /// What `Send` on a card ends with when the draft isn't the one the card showed any more.
 const CHANGED: &str =
     "The draft changed after this was proposed. Ask again, or send it from the draft.";
+/// What `Send` on a card ends with when its act's seal can't be compared with the draft: an
+/// earlier Email sealed drafts another way, so nothing says who changed what.
+const NOT_THE_ONE: &str = "This draft isn't the one that was proposed. Ask again.";
+/// How every seal that [`seal`] makes starts. One that starts otherwise was made another way, by
+/// an earlier Email, and can't be compared with one made now.
+const SEALED: &str = "2:";
 /// What `Send` on a card ends with when the signature the mail would go out with isn't the one
 /// the card showed.
 const SIGNATURE_CHANGED: &str =
@@ -45,6 +51,24 @@ pub(crate) struct Writer<'a> {
     pub outlook: bool,
     /// The time the draft is made at.
     pub now: Timestamp,
+}
+
+impl Writer<'_> {
+    /// The text of the signature the stored draft `stored` would go out with if it were sent
+    /// now from this account, as a card shows it under the draft's text. `None` when it would
+    /// go out with none. It is what `Send` on a card compares with what the card showed
+    /// ([`crate::Mail::compose_send_stored`]).
+    pub(crate) fn signature(&self, stored: &StoredDraft) -> Option<String> {
+        let mut open = Open::stored(stored);
+        open.body.signature_on_replies = self.settings.include_signature_on_replies();
+        open.body.outlook = self.outlook;
+        open.body.local_signature = self
+            .settings
+            .local_signature
+            .clone()
+            .filter(|text| !text.trim().is_empty());
+        signature_text(&open, self.aliases)
+    }
 }
 
 /// The draft [`write`] is to make.
@@ -184,12 +208,12 @@ pub(crate) fn write(
     }
 }
 
-/// What tells whether a draft is still as it was written: a SHA-256, in hex, of what `record`
-/// sends and of nothing else. That is who it is from and to (To, Cc and Bcc, names and
-/// addresses), its subject, its body as the editor holds it, its quote and whether the quote
-/// is still outside the body, what it answers (the headers that thread it), its files, and a
-/// time it is to be sent later at. Two records with the same seal send the same message to the
-/// same people.
+/// What tells whether a draft is still as it was written: [`SEALED`] and then a SHA-256, in
+/// hex, of what `record` sends and of nothing else. That is who it is from and to (To, Cc and
+/// Bcc, names and addresses), its subject, its body as the editor holds it, its quote and
+/// whether the quote is still outside the body, what it answers (the headers that thread it),
+/// its files, and a time it is to be sent later at. Two records with the same seal send the
+/// same message to the same people.
 ///
 /// What the composer keeps for itself is left out, so a draft that was opened, looked at and
 /// closed has the seal it had: its reminder (Automatic Reminders may give it one when it is
@@ -232,10 +256,12 @@ pub(crate) fn seal(record: &DraftRecord) -> String {
         hash.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
         hash.update(part.as_bytes());
     }
-    hash.finalize()
+    let hex: String = hash
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .collect();
+    format!("{SEALED}{hex}")
 }
 
 /// Where a stored draft opens: a new message in the pane, a reply under its message.
@@ -255,6 +281,13 @@ impl crate::Mail {
         open.body.outlook = self.account.is_outlook();
         open.body.local_signature = self.account.local_signature().map(str::to_owned);
         open
+    }
+
+    /// Whether `sealed`, the seal an act recorded, was made as [`seal`] makes one now, so that
+    /// it can be compared with a draft's. One an earlier Email made can't be: a draft that
+    /// doesn't match it may not have changed at all.
+    pub(crate) fn compose_comparable(sealed: &str) -> bool {
+        sealed.starts_with(SEALED)
     }
 
     /// Whether the draft `stored` is still the one `sealed` was taken of: the store's copy has
@@ -304,8 +337,9 @@ impl crate::Mail {
     /// Sends the draft `stored` as the composer's Send does: the composer's checks, then the
     /// send, held for undo, with its toast. `sealed` is the seal of the draft that was agreed
     /// to, and `signed` the text of the signature it was shown with: a draft that differs now,
-    /// or that would go out with another signature, isn't sent. `Err` with a sentence for the
-    /// user when it wasn't sent, and then nothing has changed.
+    /// or that would go out with another signature, isn't sent, and neither is one whose seal
+    /// an earlier Email made, which can't be compared. `Err` with a sentence for the user when
+    /// it wasn't sent, and then nothing has changed.
     ///
     /// Unlike a Send in the composer it never marks the thread done, shows no first-send
     /// alert and no hint, and waves no check through: a draft a check stops is the user's to
@@ -316,6 +350,9 @@ impl crate::Mail {
         sealed: &str,
         signed: Option<&str>,
     ) -> Result<(), String> {
+        if !Self::compose_comparable(sealed) {
+            return Err(NOT_THE_ONE.to_owned());
+        }
         if !self.compose_unchanged(stored, sealed) {
             return Err(CHANGED.to_owned());
         }
@@ -494,7 +531,9 @@ mod tests {
     fn a_draft_that_was_opened_and_closed_has_the_seal_it_had() {
         let written = reply();
         let sealed = seal(&written);
-        assert_eq!(sealed.len(), 64, "a SHA-256 in hex");
+        let hex = sealed.strip_prefix("2:").expect("how a seal starts");
+        assert_eq!(hex.len(), 64, "a SHA-256 in hex");
+        assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()), "{hex}");
 
         // What opening a draft may change: Automatic Reminders give it a reminder, and the
         // composer's own bookkeeping is rewritten.
@@ -511,6 +550,25 @@ mod tests {
         let mut saved_again = written.clone();
         saved_again.body = Editor::from_html(&written.body).html();
         assert_eq!(seal(&saved_again), sealed);
+    }
+
+    #[test]
+    fn a_seal_an_earlier_email_made_can_t_be_compared() {
+        let written = reply();
+        let sealed = seal(&written);
+        assert!(crate::Mail::compose_comparable(&sealed));
+        // What an earlier Email recorded: a SHA-256 of the whole record, with no mark of how
+        // it was made. It differs from the seal of the very draft it was taken of.
+        let earlier: String = Sha256::digest(serde_json::to_vec(&written).expect("it serializes"))
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_ne!(earlier, sealed);
+        assert!(!crate::Mail::compose_comparable(&earlier));
+        // Nor can what isn't a seal at all, or one that only has the mark inside it.
+        for odd in ["", "2", "1:2:", " 2:", &format!("x{sealed}")] {
+            assert!(!crate::Mail::compose_comparable(odd), "{odd}");
+        }
     }
 
     #[test]

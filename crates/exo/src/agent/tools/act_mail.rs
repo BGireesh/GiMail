@@ -23,8 +23,10 @@
 //! [`ActState::Proposed`], and the user carries it out from the card, or doesn't. The same
 //! goes for a call that would take the threads its run has changed without asking past
 //! [`PROPOSE_OVER`], however few it names itself: the limit is the run's, not the call's.
-//! `propose_trash` only ever proposes, at most [`MAX_TRASH`] threads at a time, and its card
-//! lists every one of them.
+//! `propose_trash` only ever proposes. A proposal's card lists every thread it would change,
+//! one to a line, so a proposal takes no more threads than a card can list: [`MAX_PROPOSED`]
+//! for a change that can be taken back, [`MAX_TRASH`] for a move to Trash. A call that names
+//! more is refused.
 //!
 //! An act's payload is what its card, its line for later turns and its buttons all read, so it
 //! holds what each needs and nothing the model wrote but a new label's name and a note's text.
@@ -32,8 +34,12 @@
 //! Email's own record, so it has only Email's own words, counts and ids.
 //!
 //! A press's change is made in the store by the functions here ([`carry_out`], [`take_back`]),
-//! which answer only once it is made. A proposal that was approved says so in its payload
-//! (`"applied": true`, [`applied`]) only after its change was made.
+//! which answer only once it is made. A proposal that was approved says in its payload that
+//! its change is being applied (`"applied": true`, [`applied`]) before the change is made, so
+//! that there is no moment at which the change stands and its card has no `Undo`: an `Undo`
+//! of a change that never landed finds nothing to take back and changes nothing. Once the
+//! change is made the payload says that too (`"made": true`), and only then do the card and
+//! the line for later turns say it was done.
 
 use exo_ai::agent::ToolSpec;
 use exo_store::{
@@ -69,6 +75,8 @@ pub(super) const GMAIL_ONLY: &[&str] = &["label_threads"];
 pub(crate) const PROPOSE_OVER: usize = 25;
 /// The most threads one proposal to trash names: few enough that its card lists every one.
 pub(crate) const MAX_TRASH: usize = 50;
+/// The most threads one proposal of a change that can be taken back names, for the same reason.
+pub(crate) const MAX_PROPOSED: usize = 100;
 /// The most bytes of an act's payload, written as JSON, that the store keeps: 256 KiB.
 const MAX_PAYLOAD: usize = 256 * 1024;
 /// No limit on a line's length. What a card that asks for a yes shows is never cut.
@@ -77,8 +85,6 @@ const WHOLE: usize = usize::MAX;
 const MAX_LABEL: usize = 100;
 /// The most characters of a note.
 const MAX_NOTE: usize = 4_000;
-/// How many subjects the card of a proposal to change many threads lists.
-const SHOWN_SUBJECTS: usize = 5;
 /// The most characters of a thread's subject in a note's card.
 const NOTE_SUBJECT: usize = 60;
 /// The hour a thread snoozed until a date comes back at, which is the hour the app's own
@@ -103,6 +109,12 @@ const DECIDES: &str = "Nothing has happened yet: the user decides on the card.";
 const CHANGED: &str = "These changed after it was proposed. Ask again.";
 /// What a call to `propose_trash` that names more than [`MAX_TRASH`] threads is refused with.
 const TOO_MANY_TO_TRASH: &str = "propose_trash takes at most 50 threads at a time, so that the user sees every one on the card. Nothing was proposed. Propose at most 50 at a time.";
+/// What a call that names more than [`MAX_PROPOSED`] threads is refused with.
+const TOO_MANY_TO_PROPOSE: &str = "A change to more than 25 threads is proposed to the user on a card, and a proposal takes at most 100 threads at a time, so that the user sees every one on the card. Nothing was changed or proposed. Propose at most 100 at a time.";
+/// What approving a proposal is refused with when it doesn't say all that a proposal says now:
+/// the messages each thread to trash had, or the subject of every thread it would change. Its
+/// card can't have shown what approving it would do.
+const OLDER: &str = "This proposal is from an older Email. Ask again.";
 /// What a call is refused with when what it would record is more than the store keeps for one
 /// act.
 const TOO_LARGE: &str = "That is too much to show on one card, so nothing was changed or proposed. Name fewer threads at a time.";
@@ -136,7 +148,7 @@ pub(super) fn specs(_toolbox: &Toolbox) -> Vec<ToolSpec> {
     let ids = json!({
         "type": "array",
         "items": { "type": "string" },
-        "description": "The `id` of each thread to change, as a search or a thread gave it. From 1 to 500.",
+        "description": "The `id` of each thread to change, as a search or a thread gave it. From 1 to 100.",
     });
     let to_trash = json!({
         "type": "array",
@@ -146,7 +158,7 @@ pub(super) fn specs(_toolbox: &Toolbox) -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "star_threads",
-            description: "Stars threads, or with `starred` false takes their stars off. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead. Give only ids a search or a thread gave you."
+            description: "Stars threads, or with `starred` false takes their stars off. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead, which takes at most 100 threads at a time. Give only ids a search or a thread gave you."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -158,7 +170,7 @@ pub(super) fn specs(_toolbox: &Toolbox) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "mark_read",
-            description: "Marks threads read, or with `read` false marks them unread. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead. Give only ids a search or a thread gave you."
+            description: "Marks threads read, or with `read` false marks them unread. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead, which takes at most 100 threads at a time. Give only ids a search or a thread gave you."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -170,7 +182,7 @@ pub(super) fn specs(_toolbox: &Toolbox) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "mark_done",
-            description: "Marks threads done, which moves them out of the inbox, or with `done` false moves them back into it. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead."
+            description: "Marks threads done, which moves them out of the inbox, or with `done` false moves them back into it. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead, which takes at most 100 threads at a time."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -182,7 +194,7 @@ pub(super) fn specs(_toolbox: &Toolbox) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "label_threads",
-            description: "Puts one of the user's labels on threads, or with `remove` true takes it off. Give the label's name as list_labels gives it. A label that doesn't exist yet is made, unless it is being removed. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead."
+            description: "Puts one of the user's labels on threads, or with `remove` true takes it off. Give the label's name as list_labels gives it. A label that doesn't exist yet is made, unless it is being removed. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead, which takes at most 100 threads at a time."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -195,7 +207,7 @@ pub(super) fn specs(_toolbox: &Toolbox) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "snooze_threads",
-            description: "Snoozes threads: they leave the inbox and come back at `until`. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead."
+            description: "Snoozes threads: they leave the inbox and come back at `until`. It is done at once and shown to the user with an Undo button. With more than 25 threads, or once this run has changed 25 without asking, nothing is done: the user is asked on a card instead, which takes at most 100 threads at a time."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -599,7 +611,7 @@ struct Entry {
     /// The reminder it had, which a snooze replaces: when, and whether a reply left it set.
     reminder: Option<(Timestamp, bool)>,
     /// The ids of the messages it had when its trashing was proposed. `None` when the act
-    /// doesn't say, which approving it takes for a thread that has changed.
+    /// doesn't say, as one recorded before these were kept doesn't: approving it is refused.
     ids: Option<Vec<String>>,
     /// Who its last message was from, as a proposal to trash it shows.
     sender: String,
@@ -694,8 +706,8 @@ impl Entry {
 
 /// What an act that changes threads recorded. Stored as
 /// `{ "threads": [{ "id": "…", "was": false, … }, …], "to": true, … }`, with the label of an
-/// act that labels, the time of one that snoozes, and for a proposal `"proposed": true` and
-/// what its card lists.
+/// act that labels, the time of one that snoozes, and for a proposal `"proposed": true`, what
+/// its card lists, and once it is approved `"applied": true` and then `"made": true`.
 struct Recorded {
     /// What the act does.
     what: What,
@@ -704,9 +716,13 @@ struct Recorded {
     /// Whether the act was a proposal, which the user carries out, and not a change the tool
     /// made itself.
     proposed: bool,
-    /// Whether an approved proposal got as far as being carried out.
+    /// Whether an approved proposal got as far as its change being started: from then on the
+    /// change may stand, so from then on there is an `Undo`.
     applied: bool,
-    /// The subjects the card of a proposal to change many threads lists.
+    /// Whether an approved proposal's change was made.
+    made: bool,
+    /// The subject of each thread a proposal of a change that can be taken back would change,
+    /// in the order the threads are in: what its card lists.
     subjects: Vec<String>,
 }
 
@@ -722,6 +738,7 @@ impl Recorded {
             threads,
             proposed: false,
             applied: false,
+            made: false,
             subjects: Vec::new(),
         }
     }
@@ -781,6 +798,7 @@ impl Recorded {
             threads,
             proposed: flag("proposed"),
             applied: flag("applied"),
+            made: flag("made"),
             subjects,
         })
     }
@@ -814,6 +832,9 @@ impl Recorded {
         }
         if self.applied {
             payload["applied"] = json!(true);
+        }
+        if self.made {
+            payload["made"] = json!(true);
         }
         payload
     }
@@ -849,12 +870,11 @@ impl Recorded {
             .collect()
     }
 
-    /// The lines of a proposal's card. For Trash it is every thread that would be moved, its
-    /// sender and subject on a line of its own, none left out and none cut: the user says yes
-    /// to exactly what is listed. For a change that can be taken back it is the subjects the
-    /// proposal kept and then how many threads there are besides and in all.
+    /// The lines of a proposal's card: every thread that would be changed on a line of its
+    /// own, none left out and none cut, since the user says yes to exactly what is listed. For
+    /// Trash a line is the thread's sender and subject, and for a change that can be taken
+    /// back its subject.
     fn lines(&self) -> Vec<String> {
-        let count = self.changed().len();
         let mut lines: Vec<String> = if matches!(self.what, What::Trash) {
             self.threads
                 .iter()
@@ -862,15 +882,7 @@ impl Recorded {
                 .map(|entry| format!("{} · {}", entry.sender, entry.subject))
                 .collect()
         } else {
-            let mut lines = self.subjects.clone();
-            if count > lines.len() {
-                lines.push(format!(
-                    "and {} more, {} in all",
-                    count - lines.len(),
-                    threads(count)
-                ));
-            }
-            lines
+            self.subjects.clone()
         };
         if let What::Label {
             name,
@@ -885,9 +897,11 @@ impl Recorded {
 }
 
 /// Whether `act` says its change was applied: it is a proposal that was approved, and the
-/// change that approving it comes to was made in the store. `Undo` is for such an act only:
-/// one that was approved and doesn't say so yet may still be on its way, and taking it back
-/// then would be overtaken by it.
+/// change that approving it comes to was made in the store or was about to be. It says so
+/// from just before the change is made, so that a change never stands without it. `Undo` is
+/// for such an act only: one that was approved and doesn't say so yet has changed nothing.
+/// An `Undo` of one whose change didn't land after all takes back nothing, since it only
+/// touches a thread that shows what the act did ([`undoing`]).
 pub(crate) fn applied(act: &Act) -> bool {
     act.payload
         .get("applied")
@@ -1054,8 +1068,8 @@ pub(crate) struct Approval {
     pub mutation: Mutation,
     /// What the card then says, when it says more than that it was done.
     pub note: Option<String>,
-    /// The act's payload once the change is made: what it holds now, and that it was applied.
-    applied: Value,
+    /// The act's payload once the change is made: what it holds now, and that it was made.
+    made: Value,
 }
 
 /// Whether the thread read as `detail` has exactly the messages with the ids `had`, in any
@@ -1074,13 +1088,19 @@ fn same_messages(had: &[String], detail: &ThreadDetail) -> bool {
 
 /// What carrying out `act` does, a proposal the user has just approved. The threads are read
 /// again first, and the act's payload is written again with what they are like now, so that
-/// `Undo` takes back what the approval changed and nothing the user did in between. Nothing
-/// is changed here, and the payload doesn't yet say the change was applied: [`carry_out`]
-/// makes the change and then says so.
+/// `Undo` takes back what the approval changed and nothing the user did in between. No thread
+/// is changed here. The payload written here already says the change is applied
+/// ([`applied`]), which is what lets `Undo` at it: were that written after the change, a
+/// write that failed or an Email that quit in between would leave the change standing with
+/// nothing to take it back. When it can't be written, nothing is changed. [`carry_out`] makes
+/// the change next.
 ///
 /// A proposal to trash is refused when a thread of it is gone or its messages aren't the very
-/// ones it had: what the card showed is then not what would be moved. Any other proposal is
-/// carried out on the threads that are still there. A label that was to be made is made here.
+/// ones it had: what the card showed is then not what would be moved. One that doesn't say
+/// what its card had to show (the messages of each thread to trash, the subject of every
+/// thread of another change) is from an Email that showed less, and is refused as that. Any
+/// other proposal is carried out on the threads that are still there. A label that was to be
+/// made is made here.
 pub(crate) async fn approve(store: &Store, act: &Act) -> Result<Approval, String> {
     let mut recorded = Recorded::read(act)
         .filter(|recorded| recorded.proposed)
@@ -1090,8 +1110,16 @@ pub(crate) async fn approve(store: &Store, act: &Act) -> Result<Approval, String
         .iter()
         .map(|entry| entry.thread.clone())
         .collect();
-    let present = acts::present(store, &named).await?;
     let trash = matches!(recorded.what, What::Trash);
+    let shown = if trash {
+        recorded.threads.iter().all(|entry| entry.ids.is_some())
+    } else {
+        recorded.subjects.len() == recorded.changed().len()
+    };
+    if !shown {
+        return Err(OLDER.to_owned());
+    }
+    let present = acts::present(store, &named).await?;
     if trash {
         if present.len() != named.len() {
             return Err(CHANGED.to_owned());
@@ -1155,15 +1183,16 @@ pub(crate) async fn approve(store: &Store, act: &Act) -> Result<Approval, String
         .what
         .mutation()
         .ok_or_else(|| UNREADABLE.to_owned())?;
-    let unapplied = recorded.payload();
     recorded.applied = true;
     let applied = recorded.payload();
+    recorded.made = true;
+    let made = recorded.payload();
     // The store keeps no payload over its cap, and says nothing when it doesn't.
-    if too_large(&applied) {
+    if too_large(&made) {
         return Err(TOO_LARGE_NOW.to_owned());
     }
     store
-        .set_act_payload(&act.id, &unapplied)
+        .set_act_payload(&act.id, &applied)
         .await
         .map_err(|_| STORE_FAILED.to_owned())?;
     let note = trash.then(|| recorded.what.did(changing.len()));
@@ -1171,26 +1200,40 @@ pub(crate) async fn approve(store: &Store, act: &Act) -> Result<Approval, String
         threads: changing,
         mutation,
         note,
-        applied,
+        made,
     })
 }
 
-/// Carries out `approval`, which [`approve`] worked out for the act `act`: makes its change
-/// in `store`, and only then writes into the act's payload that it was applied. It answers
-/// once the change is made, with what the card should say, or with the sentence that says why
-/// the change couldn't be made, and then the act's payload doesn't say it was applied. The
-/// caller wakes the loop that sends the store's changes to the mail server.
+/// Carries out `approval`, which [`approve`] worked out for the act `act` and wrote down as
+/// applied: makes its change in `store`, and then writes into the act's payload that it was
+/// made. It answers once the change is made, with what the card should say, or with the
+/// sentence that says why the change couldn't be made, which fails the act: a failed act has
+/// no `Undo`, and the store makes a change to all of its threads or to none. The caller wakes
+/// the loop that sends the store's changes to the mail server.
 ///
-/// When the change was made and saying so couldn't be written, the act stays as one that may
-/// not have finished, which is the most that is known of it from its row.
+/// When the change was made and saying so couldn't be written, or Email quit in between, the
+/// act stays as one that may not have finished, which is the most that is known of it from
+/// its row, and it has its `Undo`.
+///
+/// The act says it is applied from before the change, so an `Undo` pressed in another window
+/// could move it to undone before the change is made, find nothing to take back, and be
+/// overtaken by the change. So the act is read once more after the change: one that was
+/// undone meanwhile has its change taken back here, and the card is left as that `Undo` left
+/// it.
 pub(crate) async fn carry_out(
     store: &Store,
     act: &ActId,
     approval: Approval,
 ) -> Result<Option<String>, String> {
     make(store, &approval.threads, approval.mutation).await?;
-    if store.set_act_payload(act, &approval.applied).await.is_err() {
+    if store.set_act_payload(act, &approval.made).await.is_err() {
         log::warn!("agent: that an approved act was carried out couldn't be written to the store");
+    }
+    if let Ok(Some(now)) = store.act(act).await
+        && now.state == ActState::Undone
+    {
+        take_back(store, &now).await?;
+        return Ok(None);
     }
     Ok(approval.note)
 }
@@ -1455,11 +1498,15 @@ fn until(toolbox: &Toolbox, given: Option<&str>) -> Result<(Timestamp, String), 
 /// harm. A call that names more than [`PROPOSE_OVER`] threads is recorded as a proposal and
 /// changes nothing ([`propose`]), and so is one that would take the threads its run has
 /// changed without asking past [`PROPOSE_OVER`]: a run can't change a mailbox 25 threads at a
-/// time.
+/// time. A call that names more than [`MAX_PROPOSED`] is refused before anything is read:
+/// its card couldn't list every thread.
 ///
 /// The act is recorded before anything is done for it, a label it has to make included, so
 /// nothing is made on the mail server that no card shows.
 async fn change(toolbox: &Toolbox, what: What, threads: &[ThreadId]) -> Outcome {
+    if threads.len() > MAX_PROPOSED {
+        return Err(TOO_MANY_TO_PROPOSE.to_owned());
+    }
     let before = acts::before(toolbox.store(), threads).await?;
     let to = what.to();
     let changing: Vec<ThreadId> = before
@@ -1555,10 +1602,11 @@ async fn carry(
 }
 
 /// Records `what` as a proposal for the user to decide, in place of doing it: the threads
-/// read as `before`, of which `changing` would change. Nothing is changed, and a label that
-/// doesn't exist isn't made until the user says yes. `for_the_run` is whether it is proposed
-/// because of what the run has changed already and not for how many threads the call names,
-/// which the answer then says.
+/// read as `before`, of which `changing` would change. The act keeps the subject of every one
+/// of those as it is now, whole, which is what the card lists. Nothing is changed, and a label
+/// that doesn't exist isn't made until the user says yes. `for_the_run` is whether it is
+/// proposed because of what the run has changed already and not for how many threads the call
+/// names, which the answer then says.
 async fn propose(
     toolbox: &Toolbox,
     what: What,
@@ -1566,16 +1614,15 @@ async fn propose(
     changing: &[ThreadId],
     for_the_run: bool,
 ) -> Outcome {
-    let mut subjects = Vec::new();
-    for thread in changing.iter().take(SHOWN_SUBJECTS) {
+    let mut subjects = Vec::with_capacity(changing.len());
+    for thread in changing {
         let detail = toolbox
             .store()
             .thread_headers(thread)
             .await
-            .map_err(store_failed)?;
-        if let Some(detail) = detail {
-            subjects.push(subject_of(&detail, WHOLE));
-        }
+            .map_err(store_failed)?
+            .ok_or_else(|| not_stored(thread.as_str()))?;
+        subjects.push(subject_of(&detail, WHOLE));
     }
     let mut recorded = Recorded::of(what, before);
     recorded.proposed = true;
@@ -1823,9 +1870,11 @@ fn button(press: Press, label: &str, tone: Tone) -> ActButton {
 /// as it stands. Once taken back the card says `Undone`, or `Took back 2 of 3` when the user
 /// had changed a thread since, and has no button. A proposal asks, `Move 3 threads to Trash?`,
 /// lists the threads, and has the button that carries it out and `Don't`. Once carried out it
-/// is the card of the change, with `Undo`: but only once its payload says the change was made
-/// ([`applied`]). Until then it says it may not have finished and has no button, since there
-/// is nothing yet that `Undo` could be sure to take back.
+/// is the card of the change, with `Undo`. It has that `Undo` from the moment its payload
+/// says the change is applied ([`applied`]), which is before the change is made: until then
+/// nothing was changed, and the card says it may not have finished and has no button. Between
+/// then and the payload saying the change was made, the card still says it may not have
+/// finished, and `Undo` takes back whatever of it there is.
 pub(crate) fn card(act: &Act) -> Option<ActCard> {
     if Kind::parse(&act.kind)? == Kind::Note {
         return note_card(act);
@@ -1874,6 +1923,10 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
         ActState::Doing => (did, standing(), Some(UNFINISHED.to_owned()), undo()),
         ActState::Approved if !recorded.applied => {
             (did, standing(), Some(UNFINISHED.to_owned()), Vec::new())
+        }
+        ActState::Approved if !recorded.made => {
+            let title = if trash { asked } else { did };
+            (title, standing(), Some(UNFINISHED.to_owned()), undo())
         }
         ActState::Approved | ActState::Done if trash => {
             (asked, standing(), Some(note.unwrap_or(did)), undo())
@@ -1949,8 +2002,9 @@ fn note_card(act: &Act) -> Option<ActCard> {
 /// is a word that a mail or the model wrote: no subject, no label's name, no note's text. A
 /// line says what kind of act it was, how many threads, the id of the label or of the note's
 /// thread, and where it stands. A subject that reads `(approved)` can't then pass for Email
-/// saying so. A proposal is `done` only when its payload says its change was made
-/// ([`applied`]): one that was approved and doesn't say so yet `may not have finished`.
+/// saying so. A proposal is `done` only when its payload says its change was made: one that
+/// was approved and says no more than that the change was started ([`applied`]), or not even
+/// that, `may not have finished`.
 pub(crate) fn told(act: &Act) -> Option<String> {
     if Kind::parse(&act.kind)? == Kind::Note {
         let noted = Noted::read(&act.payload)?;
@@ -1984,7 +2038,7 @@ pub(crate) fn told(act: &Act) -> Option<String> {
             ActState::Failed => "failed",
             ActState::Undone => "done, then undone",
             ActState::Done => "done",
-            ActState::Approved if recorded.applied => "done",
+            ActState::Approved if recorded.made => "done",
             ActState::Approved | ActState::Doing => "may not have finished",
         };
         return Some(format!("Proposed: {to_do} ({became})"));

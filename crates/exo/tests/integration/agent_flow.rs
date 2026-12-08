@@ -437,11 +437,29 @@ fn a_follow_up_s_run_is_told_what_email_did_after_the_answer_before() {
     stand_ins.plays(&Script::new().answer("Figma's and Lena's."));
     ask(&mut app, "which ones did you star?");
     let given = stand_ins.agent_stdin();
+    // The heading over it has letters made for this run, which its instructions name: the
+    // heading on the command line is the one in the turns, to the letter.
+    let instructions = stand_ins.agent_args().join("\n");
+    let heading: String = instructions
+        .split_once("[Email's record ")
+        .map(|(_, after)| after.chars().take_while(|c| *c != ']').collect())
+        .expect("the instructions name the heading");
+    let heading = format!("[Email's record {heading}]");
     assert!(
-        given.contains("[What Email did or proposed after this answer]"),
+        heading.ends_with(": what Email did or proposed after this answer]"),
+        "{heading}"
+    );
+    assert_eq!(given.matches(heading.as_str()).count(), 1, "{given}");
+    assert!(
+        !given.contains("[What Email did or proposed after this answer]"),
         "{given}"
     );
     assert!(given.contains("Email did: Starred 2 threads."), "{given}");
+    let headed = given.find(heading.as_str()).expect("the heading");
+    assert!(
+        headed < given.find("Email did:").expect("what Email did"),
+        "{given}"
+    );
     // After the answer it was done for, and before the new question.
     let (answered, told, asked) = (
         given.find(STARRED).expect("the first answer"),

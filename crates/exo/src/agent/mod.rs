@@ -47,6 +47,7 @@ mod view;
 pub(crate) use keys::register;
 
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
@@ -429,9 +430,10 @@ pub(crate) struct Agent {
     notice_asked: bool,
     /// The acts of the chat that shows, and the presses of their cards' buttons in flight.
     acts: press::Acts,
-    /// Whether the user lets the agent act on this device, as the page last saw the setting:
-    /// a copy that the tasks of runs can read, which each does when its run starts (`runs`).
-    may_act: Arc<AtomicBool>,
+    /// Whether the user lets the agent act on this device: the account's word, shared with the
+    /// account's other pages and read by the task of each run when the run starts, taken up
+    /// the first time the page needs it (`runs`).
+    may_act: OnceCell<Arc<AtomicBool>>,
     /// How the view looks: its scroll, its unfolded steps, the title being edited.
     view: view::State,
 }
@@ -1362,7 +1364,7 @@ impl Mail {
     /// The title of the `n`th act card from the top of the chat that shows, counted from 0, and
     /// then each of its lines, as the card has them (for tests). `None` when there is no such
     /// card. On a card that asks for a yes each of them is wrapped and drawn whole, which
-    /// [`Mail::agent_laid_out`] shows: it then has every one of them as a piece of its own.
+    /// [`Mail::agent_laid_out`] shows: it then has every one of them as a text of its own.
     pub fn agent_act_lines(&self, n: usize) -> Option<Vec<String>> {
         let shown = self.agent_shown();
         let mut cards = shown.iter().filter_map(|block| match block {
@@ -1463,10 +1465,10 @@ impl Mail {
         self.agent.view.hovered.clone()
     }
 
-    /// The transcript's text as it is laid out, a piece to a string, in no order (for tests):
+    /// The transcript's text as it is laid out, a text to a string, in no order (for tests):
     /// the text that wraps, which is an answer's, a question's, a note's, a card's preview,
-    /// and the title and each line of a card that asks for a yes. A line that is cut to one
-    /// row where it is painted isn't among them.
+    /// the line that says where a card's act stands, and the title and each line of a card
+    /// that asks for a yes. A line that is cut to one row where it is painted isn't among them.
     pub fn agent_laid_out(&self) -> Vec<String> {
         self.agent.view.laid_out()
     }

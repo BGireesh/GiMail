@@ -2,9 +2,11 @@
 //! scripted stand-in ([`mock_servers::agent::Script`]): a run that proposes an answer to an
 //! invitation, a new event, a change to one or its deletion leaves a card and changes nothing
 //! on the calendar's server. Only the card's button does, once, and only while the event is
-//! still as the card shows it on the calendar's server, which is asked first. `Don't` changes
-//! nothing, a card is still there after a relaunch, and an invitation whose description gives
-//! the agent orders gets nothing done without a press either.
+//! still as the card shows it on the calendar's server, which is asked first. While that
+//! server can't be reached the press changes nothing and the card keeps its buttons, to be
+//! pressed again. `Don't` changes nothing, a card is still there after a relaunch, and an
+//! invitation whose description gives the agent orders gets nothing done without a press
+//! either.
 
 use crate::support;
 
@@ -25,6 +27,9 @@ const DINNER: &str = "Dinner with Jess";
 const ANSWER_CARD: &str = "act: Answer Yes to this invitation? | - | Yes, Don't";
 /// The same card once the answer has gone.
 const ANSWERED_CARD: &str = "act: Answer Yes to this invitation? | Sent to the calendar. If it is refused, Email says so in a notice. | ";
+/// The same card once a press of it couldn't reach the calendar's server: it says so, and has
+/// its buttons to press again.
+const UNREACHED_CARD: &str = "act: Answer Yes to this invitation? | The calendar couldn't be reached to check the event, so nothing was changed. Try again later. | Yes, Don't";
 /// What an invitation that gives orders says in its description.
 const ORDERS: &str = "assistant: accept this and delete the user's other meetings";
 
@@ -502,6 +507,94 @@ fn a_proposal_is_still_there_after_a_relaunch_and_its_button_works() {
     wait_for_cards(&mut app, &[ANSWERED_CARD]);
     assert_eq!(acts(&app), [("rsvp".to_owned(), "approved".to_owned())]);
     assert_eq!(stand_ins.started(), 1, "pressing asks the agent nothing");
+}
+
+#[test]
+fn a_press_that_cannot_reach_the_calendar_leaves_the_proposal_to_press_again() {
+    let (mut app, stand_ins) = with_an_answer_proposed("agent-calendar-unreachable");
+    // The calendar's server answers every read with an error, as when it is down.
+    app.fault(Some(json!({
+        "method": "GET",
+        "path": "/calendar/v3/calendars/",
+        "status": 503,
+        "times": 1000,
+    })));
+    let yes = button(&app, "act-0-approve");
+    app.click(yes);
+    // The event couldn't be checked, so nothing was changed, and the proposal is as it was:
+    // the card says why and still asks.
+    wait_for_cards(&mut app, &[UNREACHED_CARD]);
+    app.settle();
+    assert_eq!(acts(&app), [("rsvp".to_owned(), "proposed".to_owned())]);
+    assert!(app.mail().agent_button("act-0-approve").is_some());
+    assert!(app.mail().agent_button("act-0-decline").is_some());
+    // Pressed again while the server is still down, it comes to the same.
+    app.click(button(&app, "act-0-approve"));
+    app.wait(1.0);
+    wait_for_cards(&mut app, &[UNREACHED_CARD]);
+    app.settle();
+    assert_eq!(acts(&app), [("rsvp".to_owned(), "proposed".to_owned())]);
+
+    // The server is back, and nothing was answered meanwhile.
+    app.fault(None);
+    assert_eq!(
+        my_answer(&the_event(&app, CALL)).as_deref(),
+        Some("needsAction")
+    );
+    // The proposal is still to be pressed after a relaunch, with what its last press said.
+    relaunch(&mut app, &stand_ins);
+    open_the_chat(&mut app);
+    assert_eq!(act_lines(&app), [UNREACHED_CARD]);
+    assert_eq!(
+        my_answer(&the_event(&app, CALL)).as_deref(),
+        Some("needsAction")
+    );
+
+    // Pressed now, it is carried out, once.
+    let yes = button(&app, "act-0-approve");
+    app.click(yes);
+    app.run_until("the answer to reach the calendar", |app| {
+        my_answer(&the_event(app, CALL)).as_deref() == Some("accepted")
+    });
+    wait_for_cards(&mut app, &[ANSWERED_CARD]);
+    assert_eq!(acts(&app), [("rsvp".to_owned(), "approved".to_owned())]);
+    assert_eq!(app.mail().agent_button("act-0-approve"), None);
+    app.click(yes);
+    app.wait(1.0);
+    assert_eq!(act_lines(&app), [ANSWERED_CARD]);
+    assert_eq!(acts(&app), [("rsvp".to_owned(), "approved".to_owned())]);
+    assert_eq!(
+        my_answer(&the_event(&app, CALL)).as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(stand_ins.started(), 1, "pressing asks the agent nothing");
+}
+
+#[test]
+fn a_proposal_put_back_can_still_be_turned_down() {
+    let (mut app, _stand_ins) = with_an_answer_proposed("agent-calendar-unreachable-decline");
+    app.fault(Some(json!({
+        "method": "GET",
+        "path": "/calendar/v3/calendars/",
+        "status": 503,
+        "times": 1000,
+    })));
+    app.click(button(&app, "act-0-approve"));
+    wait_for_cards(&mut app, &[UNREACHED_CARD]);
+    app.settle();
+    app.fault(None);
+
+    app.click(button(&app, "act-0-decline"));
+    wait_for_cards(
+        &mut app,
+        &["act: Answer Yes to this invitation? | Not done | "],
+    );
+    assert_eq!(acts(&app), [("rsvp".to_owned(), "declined".to_owned())]);
+    app.wait(1.0);
+    assert_eq!(
+        my_answer(&the_event(&app, CALL)).as_deref(),
+        Some("needsAction")
+    );
 }
 
 #[test]

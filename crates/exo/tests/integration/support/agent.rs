@@ -161,7 +161,7 @@ pub fn whole_lines(app: &Fixture, n: usize) -> Vec<String> {
     let laid_out = app.mail().agent_laid_out();
     for line in &lines {
         assert!(
-            laid_out.iter().any(|piece| piece == line),
+            laid_out.iter().any(|text| text == line),
             "act card {n} doesn't show this line whole: {line:?}"
         );
     }

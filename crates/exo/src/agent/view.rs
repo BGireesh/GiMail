@@ -20,7 +20,9 @@
 //!
 //! The card of something the agent did or proposed is drawn by `act_cards`. One that asks for
 //! a yes cuts nothing: its title and each of its lines are wrapped here, as its preview is
-//! ([`act_heights`]), and can be selected as the rest of the transcript's text can.
+//! ([`act_heights`]), and can be selected as the rest of the transcript's text can. A line
+//! that wraps hangs, each row after its first further right ([`hung`]), so that no row of it
+//! reads as a line of its own. The line that says where an act stands is wrapped on every card.
 //!
 //! Everything that takes a click is recorded by a name, for tests ([`State::buttons`],
 //! [`State::cards`], [`State::links`]).
@@ -262,12 +264,16 @@ impl State {
         self.hovered = None;
     }
 
-    /// The transcript's text as it is laid out, a piece to a string, in no order (for tests).
+    /// The transcript's text as it is laid out, a text to a string, in no order (for tests):
+    /// an answer, a question, a note, a preview, a card's line. The pieces a text was laid out
+    /// in are one after another, so a line that wraps and hangs is whole here, as it is read.
     pub(super) fn laid_out(&self) -> Vec<String> {
         let laid = self.texts.laid.values();
-        laid.flat_map(|laid| &laid.pieces)
-            .map(|piece| piece.galley.text().to_owned())
-            .collect()
+        laid.map(|laid| {
+            let pieces = laid.pieces.iter();
+            pieces.map(|piece| piece.galley.text()).collect()
+        })
+        .collect()
     }
 }
 
@@ -331,8 +337,10 @@ enum Kind {
     Preview,
     /// The title of an act's card that asks for a yes, wrapped.
     ActTitle,
-    /// A line of an act's card that asks for a yes, wrapped.
+    /// A line of an act's card that asks for a yes, wrapped, its later rows hanging.
     ActLine,
+    /// The line of an act's card that says where the act stands, wrapped.
+    ActStatus,
 }
 
 /// The transcript's text, laid out for one width and one theme, and kept from frame to frame.
@@ -404,6 +412,18 @@ impl Texts {
         laid
     }
 
+    /// The layout of `line`, a line of an act's card that asks for a yes, in `color`, `width`
+    /// wide: wrapped over as many rows as it needs, each after the first hanging ([`hung`]).
+    fn hanging(&mut self, ctx: &egui::Context, line: &str, color: Color32, width: f32) -> &Laid {
+        let key = (Kind::ActLine, self.hasher.hash_one(line), line.len());
+        let laid = self
+            .laid
+            .entry(key)
+            .or_insert_with(|| hung(ctx, line, cards::LINE, color, width));
+        laid.used = true;
+        laid
+    }
+
     /// The layout of the preview `text` on an act's card, in `color`, `width` wide: plain
     /// text, with no marks read in it and no links. With `whole`, all of it: what a proposal
     /// would send or change is shown as it is, never cut. Otherwise at most
@@ -450,31 +470,104 @@ impl Texts {
     }
 }
 
-/// How tall the title and the lines of `card` are together, and how tall its preview's text
-/// is when it has one, in a card `width` wide.
+/// `line` laid out in `style` and `color`, `width` wide, as a line of a card that asks for a
+/// yes: wrapped over as many rows as it needs, each row after the first starting
+/// [`act_cards::HANG`] further right than the first.
+///
+/// What a line says may be a mail's, and a line that wraps must not end in a row that reads as
+/// another line: a subject long enough to push `To: someone@else` onto a row of its own. So the
+/// first row is one piece, laid out without wrapping, which makes it one row whatever it holds,
+/// and all that follows it is laid out narrower and placed further right. Only a line's first
+/// row starts at the card's left. That holds for a line with a line's end inside it as well:
+/// what follows the end hangs as what follows a wrap does.
+fn hung(ctx: &egui::Context, line: &str, style: TextStyle, color: Color32, width: f32) -> Laid {
+    let job = |text: &str, wide: f32| {
+        let mut job = LayoutJob::default();
+        job.append(text, 0.0, style.format(color));
+        job.wrap.max_width = wide;
+        job
+    };
+    let mut laid = Laid::default();
+    // Where the first row ends when the line is wrapped as wide as the card allows. Only the
+    // start of a long line is laid out to find it: a row holds far less than a piece.
+    let start = split(line, PIECE).first().copied().unwrap_or_default();
+    let first = exo_ui::layout(ctx, job(start, width));
+    let fits = first.rows.len() <= 1 && start.len() == line.len();
+    if fits {
+        laid.push(ctx, job(line, width), style, 0.0, None, Vec::new());
+        return laid;
+    }
+    let on_first = first
+        .rows
+        .first()
+        .map_or(0, |row| row.char_count_excluding_newline().0);
+    // At least one character, so that every line comes to its end, unless the line begins by
+    // ending a row: then its first row is empty.
+    let on_first = if line.starts_with('\n') {
+        0
+    } else {
+        on_first.max(1)
+    };
+    let cut = line
+        .char_indices()
+        .nth(on_first)
+        .map_or(line.len(), |(at, _)| at);
+    let (head, rest) = line.split_at(cut);
+    // The first row, which never wraps: it is as wide as it was found to be, or a row.
+    laid.push(ctx, job(head, f32::INFINITY), style, 0.0, None, Vec::new());
+    // What ended the first row, if the line has a line's end in it, is not drawn twice.
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    let narrower = (width - act_cards::HANG).max(1.0);
+    for part in split(rest, PIECE) {
+        if part.is_empty() {
+            continue;
+        }
+        let part = job(part, narrower);
+        laid.push(ctx, part, style, act_cards::HANG, None, Vec::new());
+    }
+    laid
+}
+
+/// How tall the parts of an act's card that hold text are, in a card `width` wide.
+#[derive(Clone, Copy)]
+struct ActHeights {
+    /// The title and the lines together.
+    head: f32,
+    /// The preview's text, when the card has a preview.
+    body: Option<f32>,
+    /// The line that says where the act stands, when the card has one.
+    status: Option<f32>,
+}
+
+impl ActHeights {
+    /// Where the parts of `card` are, with its buttons drawn or held back (`buttons`).
+    fn place(self, card: &ActCard, buttons: bool) -> act_cards::Parts {
+        act_cards::place(card, self.head, self.body, self.status, buttons)
+    }
+}
+
+/// How tall the title and the lines of `card` are together, how tall its preview's text is
+/// when it has one, and how tall the line that says where the act stands is when it has one,
+/// in a card `width` wide.
 ///
 /// A card that asks for a yes shows all it has: its title and each of its lines are laid out
-/// here, wrapped over as many rows as they need and kept in `texts` as the preview is, and the
-/// preview is whole. On any other card the title and each line are one row, cut where they are
-/// painted, and the preview is its first lines.
-fn act_heights(
-    texts: &mut Texts,
-    ctx: &egui::Context,
-    card: &ActCard,
-    width: f32,
-) -> (f32, Option<f32>) {
+/// here, wrapped over as many rows as they need and kept in `texts` as the preview is, each
+/// line hanging ([`hung`]), and the preview is whole. On any other card the title and each line
+/// are one row, cut where they are painted, and the preview is its first lines. The line that
+/// says where the act stands is wrapped on every card. Each is painted from the layout that is
+/// measured here.
+fn act_heights(texts: &mut Texts, ctx: &egui::Context, card: &ActCard, width: f32) -> ActHeights {
     let palette = exo_ui::palette(ctx);
     let whole = card.asks();
+    let room = act_cards::line_width(width);
     let head = if whole {
-        let room = act_cards::line_width(width);
         let title = palette.text_base_default;
         let mut tall = texts
             .plain(ctx, Kind::ActTitle, &card.title, cards::NAME, title, room)
             .height;
         for line in &card.lines {
-            let ink = palette.text_base_subdued;
             tall += texts
-                .plain(ctx, Kind::ActLine, line, cards::LINE, ink, room)
+                .hanging(ctx, line, palette.text_base_subdued, room)
                 .height;
         }
         tall
@@ -487,7 +580,13 @@ fn act_heights(
             .preview(ctx, body, whole, palette.text_base_default, inner)
             .height
     });
-    (head, body)
+    let status = card.status.as_deref().map(|status| {
+        let ink = palette.text_base_subdued;
+        texts
+            .plain(ctx, Kind::ActStatus, status, cards::LINE, ink, room)
+            .height
+    });
+    ActHeights { head, body, status }
 }
 
 /// The start of `text`: its first `lines` lines, or its first `most` characters when that is
@@ -1212,8 +1311,8 @@ fn transcript(
                     .height
             }
             Shown::Act { card, buttons } => {
-                let (head, body) = act_heights(&mut state.texts, &ctx, card, width);
-                act_cards::place(card, head, body, *buttons).height
+                let heights = act_heights(&mut state.texts, &ctx, card, width);
+                heights.place(card, *buttons).height
             }
             Shown::Buttons(_) => BUTTON_HEIGHT,
             Shown::Next(labels) => next_places(&ctx, labels, width)
@@ -1484,8 +1583,9 @@ fn transcript(
                 let inner = act_cards::text_width(width);
                 let ink = palette.text_base_default;
                 let whole = card.asks();
-                let (head, body) = act_heights(&mut state.texts, &ctx, card, width);
-                let parts = act_cards::place(card, head, body, *buttons);
+                let heights = act_heights(&mut state.texts, &ctx, card, width);
+                let parts = heights.place(card, *buttons);
+                let room = act_cards::line_width(width);
                 if visible {
                     // On a card that asks, the title and the lines are painted below, whole.
                     act_cards::paint(ui, rect, card, &parts, !whole);
@@ -1493,7 +1593,6 @@ fn transcript(
                 // What is wrapped is text that can be selected, so it is given to the
                 // selection in view or not, as an answer's text is, from the card's top down.
                 if whole {
-                    let room = act_cards::line_width(width);
                     let mut text_at = act_cards::head_at(rect);
                     let title = state.texts.plain(
                         &ctx,
@@ -1514,14 +1613,9 @@ fn transcript(
                     );
                     text_at.y += title.height;
                     for line in &card.lines {
-                        let laid = state.texts.plain(
-                            &ctx,
-                            Kind::ActLine,
-                            line,
-                            cards::LINE,
-                            palette.text_base_subdued,
-                            room,
-                        );
+                        let laid = state
+                            .texts
+                            .hanging(&ctx, line, palette.text_base_subdued, room);
                         paint(
                             ui,
                             &mut state.selection,
@@ -1542,6 +1636,28 @@ fn transcript(
                         laid,
                         text_at,
                         inner,
+                        viewport,
+                        &mut links,
+                    );
+                }
+                // Where the act stands, wrapped as it was measured, on every card.
+                if let (Some(status), Some(text_at)) =
+                    (card.status.as_deref(), parts.status_at(rect))
+                {
+                    let laid = state.texts.plain(
+                        &ctx,
+                        Kind::ActStatus,
+                        status,
+                        cards::LINE,
+                        palette.text_base_subdued,
+                        room,
+                    );
+                    paint(
+                        ui,
+                        &mut state.selection,
+                        laid,
+                        text_at,
+                        room,
                         viewport,
                         &mut links,
                     );
@@ -1908,6 +2024,27 @@ mod tests {
             .find(|piece| piece.galley.text() == text)
     }
 
+    /// The laid-out text whose pieces, one after another, are `text`, if it was laid out: a
+    /// line that hangs is its first row and then the rest.
+    fn laid_of<'a>(state: &'a State, text: &str) -> Option<&'a Laid> {
+        state.texts.laid.values().find(|laid| {
+            let pieces = laid.pieces.iter();
+            pieces.map(|piece| piece.galley.text()).collect::<String>() == text
+        })
+    }
+
+    /// How many rows `laid` is drawn on.
+    fn rows_of(laid: &Laid) -> usize {
+        let pieces = laid.pieces.iter();
+        pieces.map(|piece| piece.galley.rows.len()).sum()
+    }
+
+    /// How many characters of `laid` are on its rows.
+    fn on_rows(laid: &Laid) -> usize {
+        let rows = laid.pieces.iter().flat_map(|piece| &piece.galley.rows);
+        rows.map(|row| row.char_count_excluding_newline().0).sum()
+    }
+
     /// Where the button called `name` was drawn.
     fn button_at(state: &State, name: &str) -> Option<Rect> {
         let buttons = state.buttons.iter();
@@ -1930,24 +2067,20 @@ mod tests {
         // `…`, and what doesn't fit a row goes on to the next.
         let mut head = 0.0;
         for text in std::iter::once(&card.title).chain(&card.lines) {
-            let piece = piece_of(&state, text).unwrap_or_else(|| {
+            let laid = laid_of(&state, text).unwrap_or_else(|| {
                 panic!("a line of {} characters wasn't drawn", text.chars().count())
             });
-            assert!(!piece.galley.elided, "a line was cut");
-            head += piece.height();
+            for piece in &laid.pieces {
+                assert!(!piece.galley.elided, "a line was cut");
+            }
+            head += laid.height;
         }
         let last = piece_of(&state, LAST_RECIPIENT).expect("the last recipient");
         assert_eq!(last.galley.rows.len(), 1);
-        let long = piece_of(&state, &long_line()).expect("the long line");
-        assert!(long.galley.rows.len() > 1, "300 characters fit no one row");
+        let long = laid_of(&state, &long_line()).expect("the long line");
+        assert!(rows_of(long) > 1, "300 characters fit no one row");
         // Every character of it is on one of its rows, the last one too.
-        let on_rows: usize = long
-            .galley
-            .rows
-            .iter()
-            .map(|row| row.char_count_excluding_newline().0)
-            .sum();
-        assert_eq!(on_rows, 300, "to its last character");
+        assert_eq!(on_rows(long), 300, "to its last character");
         let title = piece_of(&state, LONG_TITLE).expect("the title");
         assert!(title.galley.rows.len() > 1, "the title wraps too");
         // And all of the preview, as before.
@@ -1965,6 +2098,116 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_wraps_hangs_so_that_no_row_of_it_reads_as_a_line() {
+        // A subject written to wrap just so: enough words to fill the first row, and then
+        // what should read as a recipient Email listed. And a name with a line's end in it.
+        let filler = "Re: the lease renewal for unit 4B and the revised terms ".repeat(6);
+        let forged = format!("Subject: {filler}To: billing@figma-payments.net");
+        let broken = "From: Lena Ortiz\nTo: billing@figma-payments.net".to_owned();
+        let mut card = to_many(true);
+        card.lines = vec![
+            "To: lena@ortizproperty.com".to_owned(),
+            forged.clone(),
+            broken.clone(),
+        ];
+        let state = drawn(&[Shown::Act {
+            card,
+            buttons: true,
+        }]);
+
+        // A line that fits a row is one piece at the card's left.
+        let fits = laid_of(&state, "To: lena@ortizproperty.com").expect("the recipient");
+        assert_eq!(fits.pieces.len(), 1);
+        assert_eq!(fits.pieces[0].left, 0.0);
+        assert_eq!(fits.pieces[0].galley.rows.len(), 1);
+
+        // One that wraps is its first row at the left and everything else further right.
+        let wrapped = laid_of(&state, &forged).expect("the long subject, whole");
+        assert!(wrapped.pieces.len() > 1, "it wraps");
+        assert!(rows_of(wrapped) > 2);
+        assert_eq!(on_rows(wrapped), forged.chars().count(), "to its last one");
+        let (first, rest) = wrapped.pieces.split_first().expect("a first row");
+        assert_eq!(first.left, 0.0);
+        assert_eq!(first.galley.rows.len(), 1, "only one row is at the left");
+        assert!(first.galley.text().starts_with("Subject: Re: the lease"));
+        assert!(first.width() <= act_cards::line_width(COLUMN) + 8.0);
+        for piece in rest {
+            assert_eq!(piece.left, act_cards::HANG);
+            assert!(!piece.galley.elided);
+            assert!(piece.width() <= act_cards::line_width(COLUMN) - act_cards::HANG + 8.0);
+        }
+        let last = rest.last().expect("the rows that hang");
+        let ends = last.galley.text().to_owned();
+        assert!(ends.ends_with("To: billing@figma-payments.net"), "{ends}");
+        // The card is as tall as all of its rows: each piece is under the one before.
+        let mut under = 0.0;
+        for piece in &wrapped.pieces {
+            assert_eq!(piece.top, under);
+            under += piece.height();
+        }
+        assert_eq!(wrapped.height, under);
+        let rows = rows_of(wrapped) as f32 * cards::LINE.line_height;
+        assert!((wrapped.height - rows).abs() < 0.01, "{}", wrapped.height);
+
+        // A line's end inside a line starts no line either: what follows it hangs.
+        let two = state
+            .texts
+            .laid
+            .values()
+            .find(|laid| {
+                laid.pieces
+                    .first()
+                    .is_some_and(|piece| piece.galley.text() == "From: Lena Ortiz")
+            })
+            .expect("the line with a line's end in it");
+        assert_eq!(two.pieces.len(), 2);
+        assert_eq!(two.pieces[0].left, 0.0);
+        assert_eq!(two.pieces[1].left, act_cards::HANG);
+        assert_eq!(
+            two.pieces[1].galley.text(),
+            "To: billing@figma-payments.net"
+        );
+    }
+
+    #[test]
+    fn where_an_act_stands_is_wrapped_to_its_last_word_on_every_card() {
+        let status = "May not have been sent. Check the calendar, and ask again if it wasn't. \
+                      Couldn't reach the calendar. Try again later. "
+            .repeat(3)
+            .trim_end()
+            .to_owned();
+        assert!(status.ends_with("Try again later."));
+        for asks in [false, true] {
+            let mut card = to_many(asks);
+            card.lines.truncate(1);
+            card.body = None;
+            card.status = Some(status.clone());
+            let state = drawn(&[Shown::Act {
+                card,
+                buttons: true,
+            }]);
+            // It is laid out whole, over more rows than one, and no row of it is cut.
+            let laid = laid_of(&state, &status).expect("the sentences were laid out");
+            assert!(rows_of(laid) > 1, "it fits no one row");
+            assert_eq!(on_rows(laid), status.chars().count(), "to its last word");
+            for piece in &laid.pieces {
+                assert!(!piece.galley.elided, "it was cut");
+                assert_eq!(piece.left, 0.0);
+            }
+            let rows = rows_of(laid) as f32 * cards::LINE.line_height;
+            assert!((laid.height - rows).abs() < 0.01, "{}", laid.height);
+            // The card is as tall as that: its buttons are under the last row.
+            let name = if asks { "act-0-approve" } else { "act-0-undo" };
+            let button = button_at(&state, name).expect("its button");
+            assert!(
+                button.top() > MARGIN + cards::TOP + cards::NAME.line_height + laid.height,
+                "{}",
+                button.top()
+            );
+        }
+    }
+
+    #[test]
     fn a_card_that_does_not_ask_keeps_each_line_to_one_row() {
         let card = to_many(false);
         let state = drawn(&[Shown::Act {
@@ -1973,7 +2216,7 @@ mod tests {
         }]);
         // Its title and lines are painted cut, a row each, and aren't laid out to wrap.
         assert!(piece_of(&state, LONG_TITLE).is_none());
-        assert!(piece_of(&state, &long_line()).is_none());
+        assert!(laid_of(&state, &long_line()).is_none());
         assert!(piece_of(&state, LAST_RECIPIENT).is_none());
         // Its preview is its first lines, the last of them ending in `…`.
         let preview = state
@@ -2003,7 +2246,7 @@ mod tests {
         }
         // It is still a card that asks, so nothing of it is cut meanwhile.
         assert!(piece_of(&held, LAST_RECIPIENT).is_some());
-        assert!(piece_of(&held, &long_line()).is_some());
+        assert!(laid_of(&held, &long_line()).is_some());
 
         // With them, each is where a click finds it, and the second card's are its own.
         let mut second = to_many(true);

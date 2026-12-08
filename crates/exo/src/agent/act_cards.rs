@@ -12,11 +12,20 @@
 //! many rows as they need, and its preview is whole. On any other card the title and each
 //! line are cut to one row, and the preview to [`PREVIEW_LINES`] lines.
 //!
+//! A line that wraps hangs: its first row starts at the card's left as every line does, and
+//! each row it goes on to starts [`HANG`] further right. A line's words may be a mail's, a
+//! subject or a name, and one long enough to wrap could otherwise end in a row that reads as a
+//! line of its own, `To:` someone the user never agreed to. Indented, no row of it can pass for
+//! one of Email's lines, all of which start at the left.
+//!
+//! The line that says where the act stands is a sentence or two, and is wrapped on every card,
+//! so that it is read to its end.
+//!
 //! [`place`] says where each part is and how tall the card is, which the transcript needs
 //! before it draws anything. Text that wraps is laid out by `view`, which keeps every layout
 //! of the transcript, and `place` is told how tall it came out: the title and the lines
-//! together ([`head`] is their height where each is one row), and the preview, which is plain
-//! text, never markdown and never links.
+//! together ([`head`] is their height where each is one row), the preview, which is plain
+//! text, never markdown and never links, and the line that says where the act stands.
 //!
 //! A button is drawn by its [`Tone`]: plain as the view's other small buttons, primary filled
 //! with the accent the app's forms use, and a destructive one in the palette's critical
@@ -36,6 +45,10 @@ use super::{
 pub(super) const PREVIEW_LINES: usize = 12;
 /// A preview's text.
 pub(super) const PREVIEW: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 13.0, 19.0);
+
+/// How much further right than its first row each later row of a wrapped line starts, on a
+/// card that asks for a yes.
+pub(super) const HANG: f32 = 16.0;
 
 /// The gap above the preview's box and above the row of buttons.
 const PART_GAP: f32 = 8.0;
@@ -70,6 +83,12 @@ impl Parts {
             rect.top() + top + INSET,
         ))
     }
+
+    /// Where the line that says where the act stands starts, in a card drawn in `rect`.
+    pub(super) fn status_at(&self, rect: Rect) -> Option<Pos2> {
+        let top = self.status?;
+        Some(pos2(rect.left() + PADDING, rect.top() + top))
+    }
 }
 
 /// How wide a preview's text is in a card `width` wide.
@@ -77,7 +96,8 @@ pub(super) fn text_width(width: f32) -> f32 {
     (width - 2.0 * (PADDING + INSET)).max(1.0)
 }
 
-/// How wide the title and the lines are in a card `width` wide.
+/// How wide the title, the lines and the line that says where the act stands are in a card
+/// `width` wide.
 pub(super) fn line_width(width: f32) -> f32 {
     (width - 2.0 * PADDING).max(1.0)
 }
@@ -96,9 +116,16 @@ pub(super) fn head(card: &ActCard) -> f32 {
 /// Where the parts of `card` are. `head` is how tall its title and its lines are together:
 /// [`head`] where each is one row, and what they came to, laid out [`line_width`] wide, on a
 /// card that asks. `body` is how tall its preview's text is, laid out [`text_width`] wide,
-/// when it has one. `buttons` is whether its buttons are drawn: a card whose buttons are held
-/// back has no row for them.
-pub(super) fn place(card: &ActCard, head: f32, body: Option<f32>, buttons: bool) -> Parts {
+/// when it has one, and `status` how tall the line that says where the act stands is, wrapped
+/// [`line_width`] wide, when it has one. `buttons` is whether its buttons are drawn: a card
+/// whose buttons are held back has no row for them.
+pub(super) fn place(
+    card: &ActCard,
+    head: f32,
+    body: Option<f32>,
+    status: Option<f32>,
+    buttons: bool,
+) -> Parts {
     let mut y = TOP + head;
     let body = body.map(|text| {
         y += PART_GAP;
@@ -106,10 +133,10 @@ pub(super) fn place(card: &ActCard, head: f32, body: Option<f32>, buttons: bool)
         y += placed.1;
         placed
     });
-    let status = card.status.as_ref().map(|_| {
+    let status = status.map(|tall| {
         y += STATUS_GAP;
         let top = y;
-        y += LINE.line_height;
+        y += tall;
         top
     });
     let buttons = (buttons && !card.buttons.is_empty()).then(|| {
@@ -132,10 +159,11 @@ pub(super) fn name(n: usize, press: Press) -> String {
     format!("act-{n}-{}", press.name())
 }
 
-/// Paints `card` in `rect` but for its preview's text and its buttons: its fill and border,
-/// the box behind its preview and the line that says where it stands. And, with `head`, its
-/// title and its lines, each cut to one row. Without, they are the caller's to paint, wrapped:
-/// that is a card that asks, which cuts nothing.
+/// Paints `card` in `rect` but for its text that wraps and its buttons: its fill and border
+/// and the box behind its preview. And, with `head`, its title and its lines, each cut to one
+/// row. Without, they are the caller's to paint, wrapped: that is a card that asks, which cuts
+/// nothing. The preview's text and the line that says where the act stands are always the
+/// caller's.
 pub(super) fn paint(ui: &Ui, rect: Rect, card: &ActCard, parts: &Parts, head: bool) {
     let palette = exo_ui::palette(ui.ctx());
     let painter = ui.painter();
@@ -176,15 +204,6 @@ pub(super) fn paint(ui: &Ui, rect: Rect, card: &ActCard, parts: &Parts, head: bo
             vec2((rect.width() - 2.0 * PADDING).max(1.0), height),
         );
         painter.rect_filled(exo_ui::pixel_snap(inset), RADIUS, palette.fill_base_accent);
-    }
-    if let (Some(top), Some(status)) = (parts.status, &card.status) {
-        LINE.paint_line(
-            painter,
-            pos2(left, rect.top() + top),
-            status,
-            palette.text_base_subdued,
-            room,
-        );
     }
 }
 
@@ -298,20 +317,31 @@ mod tests {
     #[test]
     fn a_card_is_as_tall_as_its_parts() {
         let card = starred();
-        let with_button = place(&card, head(&card), None, true);
+        let with_button = place(&card, head(&card), None, None, true);
         assert_eq!(
             with_button.height,
             TOP + NAME.line_height + PART_GAP + view::BUTTON_HEIGHT + TOP
         );
         assert_eq!(with_button.text_at(Rect::ZERO), None);
+        assert_eq!(with_button.status_at(Rect::ZERO), None);
 
         // Undone: the button goes and a line says so.
         let mut undone = starred();
         undone.buttons.clear();
         undone.status = Some("Undone".to_owned());
+        let one_row = Some(LINE.line_height);
+        let placed = place(&undone, head(&undone), None, one_row, true);
         assert_eq!(
-            place(&undone, head(&undone), None, true).height,
+            placed.height,
             TOP + NAME.line_height + STATUS_GAP + LINE.line_height + TOP
+        );
+        let rect = Rect::from_min_size(pos2(40.0, 100.0), vec2(600.0, placed.height));
+        assert_eq!(
+            placed.status_at(rect),
+            Some(pos2(
+                40.0 + PADDING,
+                100.0 + TOP + NAME.line_height + STATUS_GAP
+            ))
         );
 
         // A proposal to send: two lines, a preview three lines tall, and its buttons.
@@ -323,7 +353,7 @@ mod tests {
         reply.body = Some("Friday works.".to_owned());
         let text = 3.0 * PREVIEW.line_height;
         assert_eq!(head(&reply), NAME.line_height + 2.0 * LINE.line_height);
-        let placed = place(&reply, head(&reply), Some(text), true);
+        let placed = place(&reply, head(&reply), Some(text), None, true);
         let above = TOP + NAME.line_height + 2.0 * LINE.line_height + PART_GAP;
         assert_eq!(
             placed.height,
@@ -357,8 +387,8 @@ mod tests {
         }];
         assert!(reply.asks());
         let wrapped = NAME.line_height + 9.0 * LINE.line_height;
-        let tall = place(&reply, wrapped, None, true);
-        let cut = place(&reply, head(&reply), None, true);
+        let tall = place(&reply, wrapped, None, None, true);
+        let cut = place(&reply, head(&reply), None, None, true);
         assert_eq!(tall.height - cut.height, 7.0 * LINE.line_height);
         assert_eq!(
             tall.height,
@@ -370,13 +400,44 @@ mod tests {
     fn a_card_whose_buttons_are_held_back_has_no_row_for_them() {
         let mut waiting = starred();
         waiting.status = Some("Waiting for the answer to finish".to_owned());
-        let held = place(&waiting, head(&waiting), None, false);
+        let one_row = Some(LINE.line_height);
+        let held = place(&waiting, head(&waiting), None, one_row, false);
         assert_eq!(
             held.height,
             TOP + NAME.line_height + STATUS_GAP + LINE.line_height + TOP
         );
-        let shown = place(&waiting, head(&waiting), None, true);
+        let shown = place(&waiting, head(&waiting), None, one_row, true);
         assert_eq!(shown.height - held.height, PART_GAP + view::BUTTON_HEIGHT);
+    }
+
+    #[test]
+    fn a_card_is_as_tall_as_its_wrapped_status() {
+        // A sentence that took three rows where the card is narrow: the card is two rows
+        // taller, and its button is under the last of them.
+        let mut unsure = starred();
+        unsure.status =
+            Some("May not have been sent. Check the calendar, and ask again if it wasn't.".into());
+        let one = place(&unsure, head(&unsure), None, Some(LINE.line_height), true);
+        let three = place(
+            &unsure,
+            head(&unsure),
+            None,
+            Some(3.0 * LINE.line_height),
+            true,
+        );
+        assert_eq!(three.height - one.height, 2.0 * LINE.line_height);
+        assert_eq!(
+            three.height,
+            TOP + NAME.line_height
+                + STATUS_GAP
+                + 3.0 * LINE.line_height
+                + PART_GAP
+                + view::BUTTON_HEIGHT
+                + TOP
+        );
+        // A card with nothing to say of where it stands has no room for it.
+        let none = place(&starred(), head(&unsure), None, None, true);
+        assert_eq!(one.height - none.height, STATUS_GAP + LINE.line_height);
     }
 
     #[test]
