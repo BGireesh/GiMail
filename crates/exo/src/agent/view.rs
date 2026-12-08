@@ -36,7 +36,7 @@ use exo_ui::{Family, Font, TextStyle};
 use jiff::Zoned;
 
 use super::{
-    Action, cards,
+    Action, act_cards, cards,
     chat::{MAX_QUESTION, SUGGESTIONS, Shown},
     chats_list,
     input::{self, Input},
@@ -69,9 +69,9 @@ const BUBBLE_Y: f32 = 9.0;
 const PIECE: usize = 4_000;
 /// A small button's height, its sides, and where its text starts under its top
 /// (the week view's small secondary button).
-const BUTTON_HEIGHT: f32 = 30.0;
-const BUTTON_PADDING: f32 = 10.0;
-const BUTTON_TEXT_TOP: f32 = 6.0;
+pub(super) const BUTTON_HEIGHT: f32 = 30.0;
+pub(super) const BUTTON_PADDING: f32 = 10.0;
+pub(super) const BUTTON_TEXT_TOP: f32 = 6.0;
 /// A small button's plus: its side, where it starts, and the gap after it.
 const PLUS: f32 = 16.0;
 const PLUS_LEFT: f32 = 8.0;
@@ -102,7 +102,7 @@ const QUESTION: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 14.0, 2
 /// A note under an answer, a question's chip, and `Open all`: 12px/18px.
 const NOTE: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 12.0, 18.0);
 /// A small button's text: 12px/18px.
-const BUTTON: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 12.0, 18.0);
+pub(super) const BUTTON: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 12.0, 18.0);
 /// A suggested prompt: 14px/20px.
 const PROMPT: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 14.0, 20.0);
 /// The empty chat's heading.
@@ -310,6 +310,8 @@ enum Kind {
     Question,
     /// A note.
     Note,
+    /// The preview on an act's card.
+    Preview,
 }
 
 /// The transcript's text, laid out for one width and one theme, and kept from frame to frame.
@@ -380,6 +382,48 @@ impl Texts {
         laid.used = true;
         laid
     }
+
+    /// The layout of the preview `text` on an act's card, in `color`, `width` wide: plain
+    /// text, with no marks read in it and no links, and at most
+    /// [`act_cards::PREVIEW_LINES`] lines, the last of which ends in `…` when there is more.
+    /// However long the text, no more of it is laid out than those lines can show.
+    fn preview(&mut self, ctx: &egui::Context, text: &str, color: Color32, width: f32) -> &Laid {
+        let key = (Kind::Preview, self.hasher.hash_one(text), text.len());
+        let laid = self.laid.entry(key).or_insert_with(|| {
+            let style = act_cards::PREVIEW;
+            let (start, more) = head(text, act_cards::PREVIEW_LINES, PIECE);
+            let mut job = LayoutJob::default();
+            job.append(start, 0.0, style.format(color));
+            if more {
+                // A line past the last one that fits, so that the last one ends in `…`.
+                job.append("\n…", 0.0, style.format(color));
+            }
+            job.wrap.max_width = width;
+            job.wrap.max_rows = act_cards::PREVIEW_LINES;
+            job.wrap.overflow_character = Some('…');
+            let mut laid = Laid::default();
+            laid.push(ctx, job, style, 0.0, None, Vec::new());
+            laid
+        });
+        laid.used = true;
+        laid
+    }
+}
+
+/// The start of `text`: its first `lines` lines, or its first `most` characters when that is
+/// less. Returns it and whether `text` has more, the white space at its end aside.
+fn head(text: &str, lines: usize, most: usize) -> (&str, bool) {
+    let text = text.trim_end();
+    let by_lines = text
+        .match_indices('\n')
+        .nth(lines.saturating_sub(1))
+        .map_or(text.len(), |(at, _)| at);
+    let by_characters = text
+        .char_indices()
+        .nth(most)
+        .map_or(text.len(), |(at, _)| at);
+    let end = by_lines.min(by_characters);
+    (&text[..end], end < text.len())
 }
 
 impl Laid {
@@ -615,7 +659,7 @@ fn answer(ctx: &egui::Context, blocks: &[Block], width: f32) -> Laid {
 }
 
 /// A small secondary button's width: its text between its sides, after its plus.
-fn button_width(ctx: &egui::Context, text: &str, plus: bool) -> f32 {
+pub(super) fn button_width(ctx: &egui::Context, text: &str, plus: bool) -> f32 {
     BUTTON.width(ctx, text)
         + 2.0 * BUTTON_PADDING
         + if plus {
@@ -627,7 +671,7 @@ fn button_width(ctx: &egui::Context, text: &str, plus: bool) -> f32 {
 
 /// A small secondary button at `at`, as the week view's are: its text at `.7` in a ring, filled
 /// when the pointer is on it. Returns where it is and whether it was clicked.
-fn button(ui: &Ui, id: Id, at: Pos2, text: &str, plus: bool) -> (Rect, bool) {
+pub(super) fn button(ui: &Ui, id: Id, at: Pos2, text: &str, plus: bool) -> (Rect, bool) {
     let ctx = ui.ctx();
     let palette = exo_ui::palette(ctx);
     let carbon = palette.theme == exo_ui::Theme::Carbon;
@@ -739,6 +783,8 @@ pub(super) fn show(
     let pressed = ui.input(|input| input.pointer.primary_pressed());
 
     // The header: `Chats` in a narrow window, the chat's title, and `New chat`.
+    // wave 1 D: the switch that lets the agent act, named `may-act`, goes in the header
+    // too and reports `Action::MayAct`.
     let header_top = pane.top() + (HEADER - BUTTON_HEIGHT) / 2.0;
     let mut title_left = pane.left() + MARGIN;
     let mut chats_button = None;
@@ -1040,7 +1086,19 @@ fn transcript(
                     )
                     .height
             }
+            Shown::Act(card) => {
+                let inner = act_cards::text_width(width);
+                let body = card.body.as_deref().map(|body| {
+                    state
+                        .texts
+                        .preview(&ctx, body, palette.text_base_default, inner)
+                        .height
+                });
+                act_cards::place(card, body).height
+            }
             Shown::Buttons(_) => BUTTON_HEIGHT,
+            // wave 1 D: the height of the row of follow-ups under the last answer.
+            Shown::Next(_) => 0.0,
             Shown::Suggestions => suggestions_height(),
         };
         placed.push(Placed {
@@ -1115,6 +1173,9 @@ fn transcript(
     // message, have been drawn so far. A card takes clicks by what it is of and which of those
     // it is, so it is the same card to the pointer when a block appears above it.
     let mut drawn: HashMap<&str, usize> = HashMap::new();
+    // How many act cards there are above the one being drawn, in view or not: a card's
+    // buttons are named and told apart by it.
+    let mut acts = 0;
     for at in &placed {
         let top = origin + at.top;
         let visible = in_view(at.top, at.height);
@@ -1296,6 +1357,47 @@ fn transcript(
                     &mut links,
                 );
             }
+            Shown::Act(card) => {
+                let n = acts;
+                acts += 1;
+                let rect = Rect::from_min_size(pos2(left, top), vec2(width, at.height));
+                let inner = act_cards::text_width(width);
+                let ink = palette.text_base_default;
+                let body = card
+                    .body
+                    .as_deref()
+                    .map(|body| state.texts.preview(&ctx, body, ink, inner).height);
+                let parts = act_cards::place(card, body);
+                if visible {
+                    act_cards::paint(ui, rect, card, &parts);
+                }
+                // Its preview is text that can be selected, so it is given to the selection
+                // in view or not, as an answer's text is.
+                if let (Some(body), Some(text_at)) = (card.body.as_deref(), parts.text_at(rect)) {
+                    let laid = state.texts.preview(&ctx, body, ink, inner);
+                    paint(
+                        ui,
+                        &mut state.selection,
+                        laid,
+                        text_at,
+                        inner,
+                        viewport,
+                        &mut links,
+                    );
+                }
+                if !visible {
+                    continue;
+                }
+                for (press, hit, clicked) in act_cards::buttons(ui, rect, n, card, &parts) {
+                    state.buttons.push((act_cards::name(n, press), hit));
+                    if clicked {
+                        did.push(Did::Run(Action::Act(card.id.clone(), press)));
+                    }
+                }
+            }
+            // wave 1 D: the follow-ups under the last answer, each a button named `next-{i}`
+            // that reports `Action::Next(i)`.
+            Shown::Next(_) => {}
             Shown::Buttons(buttons) => {
                 if !visible {
                     continue;

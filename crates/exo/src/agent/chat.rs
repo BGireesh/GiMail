@@ -5,6 +5,11 @@
 //! cites, `Open all`, and the notes and buttons under an answer that was stopped, limited or
 //! failed. An empty chat is the four suggested prompts ([`SUGGESTIONS`]).
 //!
+//! What the agent did or proposed while it wrote an answer is drawn under that answer's text
+//! and cards, a card to an act ([`shown_with`]). An act's card is made from its row in the
+//! store by `acts::card` and from nothing the model wrote: an answer can neither draw one nor
+//! leave one out.
+//!
 //! A citation becomes a card only if [`Cards`] has it, and the page fills `Cards` from the
 //! account's store and nowhere else ([`find`]): the model supplies an id, never a card's
 //! words. A citation the store doesn't know draws nothing, and the answer says how many there
@@ -39,13 +44,14 @@ use std::{
 
 use exo_ai::{AiError, Choice, agent};
 use exo_store::{
-    ChatMessage, ChatRole, ChatState, ChatStep, EventStatus, RsvpStatus, Store, StoredEvent,
-    ThreadDetail, ThreadId, labels,
+    Act, ActState, ChatMessage, ChatRole, ChatState, ChatStep, EventStatus, RsvpStatus, Store,
+    StoredEvent, ThreadDetail, ThreadId, labels,
 };
 use jiff::{Timestamp, Zoned, civil::Date, tz::TimeZone};
 
 use super::{
     Action,
+    acts::{self, ActCard},
     cite::{self, Cite, Piece},
     markdown::{self, Block},
     runs::Live,
@@ -410,10 +416,19 @@ pub(crate) enum Shown {
     /// `Open all N as a search`, after two or more thread cards in a row: their
     /// `Message-ID`s.
     OpenAll(Vec<String>),
+    /// Something the agent did or proposed while it wrote the answer, after the answer's text
+    /// and cards.
+    Act(ActCard),
     /// A line under an answer: a limit, a failure, missing cards.
     Note(String),
     /// Buttons under the chat's last answer: what each says, and what it does.
     Buttons(Vec<(&'static str, Action)>),
+    /// What the user might ask next, under the chat's last answer: each one sends itself.
+    #[expect(
+        dead_code,
+        reason = "wave 1 D of the mail agent stage 2 plan reads an answer's follow-ups, makes these and draws them; wave 0 only declares them"
+    )]
+    Next(Vec<String>),
     /// The empty chat's four prompts ([`SUGGESTIONS`]).
     Suggestions,
 }
@@ -442,20 +457,82 @@ impl std::fmt::Debug for Shown {
             Self::Thread(card) => f.debug_tuple("Thread").field(card).finish(),
             Self::Event(card) => f.debug_tuple("Event").field(card).finish(),
             Self::OpenAll(ids) => f.debug_tuple("OpenAll").field(&ids.len()).finish(),
+            Self::Act(card) => f.debug_tuple("Act").field(card).finish(),
             Self::Note(note) => f.debug_tuple("Note").field(&characters(note)).finish(),
             Self::Buttons(buttons) => {
                 let says: Vec<&str> = buttons.iter().map(|(says, _)| *says).collect();
                 f.debug_tuple("Buttons").field(&says).finish()
             }
+            Self::Next(asks) => f.debug_tuple("Next").field(&asks.len()).finish(),
             Self::Suggestions => f.write_str("Suggestions"),
         }
     }
 }
 
-/// The chat whose stored messages are `messages`, as blocks. `cards` is what the store said of
-/// the citations so far, and `running` the page's own run in this chat, if it has one, whose
-/// text and steps are newer than the stored ones.
+/// What an answer's blocks are made from besides its own message.
+#[derive(Clone, Copy)]
+struct Beside<'a> {
+    /// What the store said of the citations so far.
+    cards: &'a Cards,
+    /// The chat's acts, in the order they were made.
+    acts: &'a [Act],
+}
+
+impl Beside<'_> {
+    /// Adds a card for each act made while the answer in the message with the id `message`
+    /// was written, in the order they were made. An act of a kind this Email doesn't know
+    /// draws nothing.
+    ///
+    /// While the answer is still `running`, an act whose change is being made this moment
+    /// isn't drawn yet: its card comes with the change done, so there is never an `Undo` for
+    /// what hasn't happened. Once the answer has ended, an act still like that is one that may
+    /// not have finished, and its card says so.
+    fn acts_of(&self, message: &str, running: bool, out: &mut Vec<Shown>) {
+        let made = self.acts.iter().filter(|act| act.message == message);
+        for act in made {
+            if running && act.state == ActState::Doing {
+                continue;
+            }
+            out.extend(acts::card(act).map(|card| Shown::Act(seen(card))));
+        }
+    }
+}
+
+/// `card` with nothing unseen in it ([`markdown::clean`]): its lines and its body come from
+/// mail and from what the agent wrote.
+fn seen(mut card: ActCard) -> ActCard {
+    /// Takes what is never seen out of `text`.
+    fn clean(text: &mut String) {
+        let cleaned = markdown::clean(text).into_owned();
+        *text = cleaned;
+    }
+    clean(&mut card.title);
+    card.lines.iter_mut().for_each(clean);
+    card.body.iter_mut().for_each(clean);
+    card.status.iter_mut().for_each(clean);
+    for button in &mut card.buttons {
+        clean(&mut button.label);
+    }
+    card
+}
+
+/// The chat whose stored messages are `messages`, as blocks, when it has no acts.
+/// [`shown_with`] is the whole of it.
 pub(crate) fn shown(messages: &[ChatMessage], cards: &Cards, running: Option<&Live>) -> Vec<Shown> {
+    shown_with(messages, cards, &[], running)
+}
+
+/// The chat whose stored messages are `messages`, as blocks. `cards` is what the store said of
+/// the citations so far, `acts` the chat's acts in the order they were made, each drawn under
+/// the answer it was made for, and `running` the page's own run in this chat, if it has one,
+/// whose text and steps are newer than the stored ones.
+pub(crate) fn shown_with(
+    messages: &[ChatMessage],
+    cards: &Cards,
+    acts: &[Act],
+    running: Option<&Live>,
+) -> Vec<Shown> {
+    let beside = Beside { cards, acts };
     let mut out = Vec::new();
     for (at, message) in messages.iter().enumerate() {
         match message.role {
@@ -473,7 +550,7 @@ pub(crate) fn shown(messages: &[ChatMessage], cards: &Cards, running: Option<&Li
                         &live.steps,
                         live.waiting_for_place,
                         true,
-                        cards,
+                        beside,
                         &mut out,
                     ),
                     // A run of this account's other tab, which this page can only watch.
@@ -484,11 +561,11 @@ pub(crate) fn shown(messages: &[ChatMessage], cards: &Cards, running: Option<&Li
                             &message.steps,
                             false,
                             false,
-                            cards,
+                            beside,
                             &mut out,
                         );
                     }
-                    None => answered(message, at + 1 == messages.len(), cards, &mut out),
+                    None => answered(message, at + 1 == messages.len(), beside, &mut out),
                 }
             }
         }
@@ -799,8 +876,9 @@ fn when(start: &Zoned, end: &Zoned, all_day: bool) -> String {
     }
 }
 
-/// A run under way: what it has said so far and the cards for it, then its steps line, which
-/// is the last thing in the chat while it works. `here` is whether the run is this page's own.
+/// A run under way: what it has said so far and the cards for it, what it has done so far,
+/// then its steps line, which is the last thing in the chat while it works. `here` is whether
+/// the run is this page's own.
 /// One that isn't is another tab's, and a line under its steps says so: nothing on this page
 /// stops it.
 fn working(
@@ -809,11 +887,12 @@ fn working(
     steps: &[ChatStep],
     waiting: bool,
     here: bool,
-    cards: &Cards,
+    beside: Beside<'_>,
     out: &mut Vec<Shown>,
 ) {
     // What its citations leave unsaid is said when it has ended.
-    answer(message, text, cards, out);
+    answer(message, text, beside.cards, out);
+    beside.acts_of(message, true, out);
     let lines: Vec<String> = steps.iter().map(line_of).collect();
     let folded = if waiting {
         WAITING.to_owned()
@@ -831,9 +910,10 @@ fn working(
     }
 }
 
-/// An answer that has ended: its steps, its text and cards, and what is said under it. `last`
-/// is whether it is the chat's last message, which is the one that gets buttons.
-fn answered(message: &ChatMessage, last: bool, cards: &Cards, out: &mut Vec<Shown>) {
+/// An answer that has ended: its steps, its text and cards, what the agent did or proposed
+/// while it wrote it, and what is said under it. `last` is whether it is the chat's last
+/// message, which is the one that gets buttons.
+fn answered(message: &ChatMessage, last: bool, beside: Beside<'_>, out: &mut Vec<Shown>) {
     if !message.steps.is_empty() {
         let lines: Vec<String> = message.steps.iter().map(line_of).collect();
         out.push(Shown::Steps {
@@ -843,7 +923,8 @@ fn answered(message: &ChatMessage, last: bool, cards: &Cards, out: &mut Vec<Show
             elsewhere: false,
         });
     }
-    let left = answer(&message.id, &message.text, cards, out);
+    let left = answer(&message.id, &message.text, beside.cards, out);
+    beside.acts_of(&message.id, false, out);
     if left.missing > 0 {
         out.push(Shown::Note(if left.missing == 1 {
             "1 item it named isn't in this mailbox.".to_owned()
@@ -897,6 +978,8 @@ fn answered(message: &ChatMessage, last: bool, cards: &Cards, out: &mut Vec<Show
         // Drawn as a run under way, not here.
         ChatState::Running => {}
     }
+    // wave 1 D: an ended answer's follow-ups go here as `Shown::Next`, under its buttons, when
+    // it is the chat's last message.
     if last && !buttons.is_empty() {
         out.push(Shown::Buttons(buttons));
     }
@@ -1035,8 +1118,8 @@ fn characters(text: &str) -> String {
 mod tests {
     use exo_ai::Tool;
     use exo_store::{
-        Body, CalendarEvent, Contact, EventAttendee, EventPerson, EventTime, MessageDetail,
-        StepOutcome,
+        ActId, Body, CalendarEvent, ChatId, Contact, EventAttendee, EventPerson, EventTime,
+        MessageDetail, StepOutcome,
     };
     use serde_json::json;
 
@@ -1183,7 +1266,8 @@ mod tests {
             Shown::Text(blocks) => markdown::plain(blocks).contains(needle),
             Shown::Thread(card) => card.subject.contains(needle) || card.snippet.contains(needle),
             Shown::Event(card) => card.title.contains(needle),
-            Shown::OpenAll(_) | Shown::Buttons(_) | Shown::Suggestions => false,
+            Shown::Act(card) => card.title.contains(needle),
+            Shown::OpenAll(_) | Shown::Buttons(_) | Shown::Next(_) | Shown::Suggestions => false,
         })
     }
 
@@ -2638,5 +2722,161 @@ mod tests {
             assert!(!shown.contains(word), "{word} in {shown}");
         }
         assert!(shown.contains("Open AI settings"), "{shown}");
+    }
+
+    /// The act numbered `number` of the chat, which starred the two renewals while the answer
+    /// in message `message` was written, and stands as `state`.
+    fn starred(number: u32, message: u32, state: ActState) -> Act {
+        Act {
+            id: ActId(format!("{number:016x}")),
+            chat: ChatId("5d0c1e7a9b3f2468".to_owned()),
+            message: format!("{message:016x}"),
+            number,
+            kind: "star".to_owned(),
+            state,
+            payload: json!({
+                "threads": [{ "id": FIGMA, "was": false }, { "id": LENA, "was": false }],
+                "to": true,
+            }),
+            note: None,
+            created: at(),
+            decided: None,
+        }
+    }
+
+    /// The titles, statuses and buttons of the act cards among `shown`, with where each is.
+    fn act_cards(shown: &[Shown]) -> Vec<(usize, String, Option<String>, Vec<String>)> {
+        shown
+            .iter()
+            .enumerate()
+            .filter_map(|(at, block)| match block {
+                Shown::Act(card) => Some((
+                    at,
+                    card.title.clone(),
+                    card.status.clone(),
+                    card.buttons
+                        .iter()
+                        .map(|button| button.label.clone())
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_act_is_drawn_under_the_answer_it_was_made_for() {
+        let answer = format!("Starred both renewals.\n[[thread:{FIGMA}]]\n[[thread:{LENA}]]");
+        let messages = [
+            asked(1, "star the renewals"),
+            said(2, &answer, ChatState::Stopped, vec![]),
+            asked(3, "and now?"),
+            said(4, "Nothing else to do.", ChatState::Done, vec![]),
+        ];
+        let mut undone = starred(2, 2, ActState::Undone);
+        undone.note = Some("Took back 1 of 2".to_owned());
+        // An act of a kind this Email doesn't know, and one for an answer that isn't here.
+        let mut unknown = starred(3, 2, ActState::Done);
+        unknown.kind = "archive_everything".to_owned();
+        let elsewhere = starred(4, 9, ActState::Done);
+        let acts = [
+            starred(1, 2, ActState::Done),
+            undone,
+            unknown,
+            elsewhere,
+            starred(5, 4, ActState::Doing),
+        ];
+        let shown = shown_with(&messages, &cards(), &acts, None);
+        let undo = vec!["Undo".to_owned()];
+        // After the first answer's text, its cards and their `Open all`, in the order they
+        // were made, and before what is said under it.
+        let cited = shown
+            .iter()
+            .rposition(|block| matches!(block, Shown::Thread(_) | Shown::OpenAll(_)))
+            .expect("the answer's cards");
+        assert_eq!(shown[1], text("Starred both renewals."));
+        assert_eq!(
+            act_cards(&shown),
+            vec![
+                (
+                    cited + 1,
+                    "Starred 2 threads".to_owned(),
+                    None,
+                    undo.clone()
+                ),
+                (
+                    cited + 2,
+                    "Starred 2 threads".to_owned(),
+                    Some("Took back 1 of 2".to_owned()),
+                    Vec::new()
+                ),
+                // An answer that ended with its change still being made.
+                (
+                    shown.len() - 1,
+                    "Starred 2 threads".to_owned(),
+                    Some("May not have finished".to_owned()),
+                    undo.clone()
+                ),
+            ]
+        );
+        assert_eq!(shown[cited + 3], note(STOPPED));
+        assert_eq!(shown[shown.len() - 2], text("Nothing else to do."));
+        // Without acts the chat is as it always was.
+        let without: Vec<Shown> = shown
+            .iter()
+            .filter(|block| !matches!(block, Shown::Act(_)))
+            .cloned()
+            .collect();
+        assert_eq!(without, super::shown(&messages, &cards(), None));
+    }
+
+    #[test]
+    fn a_run_under_way_draws_what_it_has_done_and_not_what_it_is_doing() {
+        let running = said(2, "", ChatState::Running, vec![]);
+        let live = Live {
+            message: Some(running.id.clone()),
+            question: "star the renewals".to_owned(),
+            chip: None,
+            text: "Starring them.".to_owned(),
+            steps: Vec::new(),
+            waiting_for_place: false,
+        };
+        let messages = [asked(1, "star the renewals"), running];
+        let acts = [
+            starred(1, 2, ActState::Done),
+            starred(2, 2, ActState::Doing),
+        ];
+        for running in [Some(&live), None] {
+            // This page's own run, and another tab's, which this page reads from the store.
+            let shown = shown_with(&messages, &cards(), &acts, running);
+            let drawn = act_cards(&shown);
+            assert_eq!(drawn.len(), 1, "the one that is done");
+            assert_eq!(drawn[0].2, None);
+            // The steps line stays the last thing of a run of this page's.
+            let steps = shown
+                .iter()
+                .position(|block| matches!(block, Shown::Steps { live: true, .. }))
+                .expect("a live steps line");
+            assert!(drawn[0].0 < steps);
+        }
+    }
+
+    #[test]
+    fn an_act_s_card_shows_nothing_unseen() {
+        let card = ActCard {
+            id: ActId("00000000000000a1".to_owned()),
+            title: "Send this reply?".to_owned(),
+            lines: vec!["To: lena@ortizproperty.com\u{202e}moc.live".to_owned()],
+            body: Some("Friday works.\n\u{200b}See you then.".to_owned()),
+            status: Some("Not\u{feff} sent".to_owned()),
+            buttons: Vec::new(),
+        };
+        let cleaned = seen(card);
+        assert_eq!(cleaned.lines, ["To: lena@ortizproperty.commoc.live"]);
+        assert_eq!(
+            cleaned.body.as_deref(),
+            Some("Friday works.\nSee you then.")
+        );
+        assert_eq!(cleaned.status.as_deref(), Some("Not sent"));
     }
 }

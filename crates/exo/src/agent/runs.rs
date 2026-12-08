@@ -40,6 +40,7 @@ use tokio::{
 };
 
 use super::{
+    acts::RunRef,
     chat, gate, prompt,
     tools::{Sources, Stored, Toolbox},
 };
@@ -418,6 +419,9 @@ async fn pump(
         mut ending,
     } = begun;
     let message = assistant.id.clone();
+    // From here the run's acts have a chat and an answer to belong to, both already in the
+    // store. This is before the run starts, so before any tool can be called.
+    tools.run_ref().set(chat.clone(), message.clone());
     post(Posted::Began {
         chat: chat.clone(),
         user: user.map(Box::new),
@@ -452,6 +456,8 @@ async fn pump(
         Some(Stored::All | Stored::Nothing) | None => None,
     };
     let mut steps = ai.run(Run {
+        // wave 1 D: the instructions differ by whether the toolbox may act, and the turns
+        // before this one are told what the agent did in them (`acts::told`).
         instructions: prompt::INSTRUCTIONS.to_owned(),
         context: prompt::context(&me, &now, covers_since, &threads),
         messages,
@@ -825,8 +831,13 @@ impl Mail {
     }
 
     /// What this account's tools read from: its store, its address, the page's zone and clock,
-    /// the calendars the user has shown, and whether the mail server can be reached.
+    /// the calendars the user has shown, and whether the mail server can be reached. And what
+    /// its tools that act need: the run's chat and answer, which the run's task fills in;
+    /// whether the user has let the agent act on this device, read once here, so that turning
+    /// the setting off stops the next run and not one under way; whether the account is a
+    /// Gmail one; and a wake for the loop that sends the store's changes to the mail server.
     fn agent_sources(&self, store: Store) -> Sources {
+        let flush = self.account.flush_wake();
         let clock = self.clock.clone();
         let calendars = self
             .account
@@ -840,6 +851,10 @@ impl Mail {
             now: Arc::new(move || clock.now().timestamp()),
             calendars: Arc::new(move || calendars.clone()),
             online: Arc::new(move || connection.borrow().is_online()),
+            run: RunRef::default(),
+            may_act: self.account.device_settings().agent_may_act,
+            gmail: !self.account.is_outlook(),
+            wake: Arc::new(move || flush.wake()),
         }
     }
 
@@ -945,6 +960,8 @@ impl Mail {
     /// shows what the store has, whatever it was made to show when the run was let go.
     fn agent_posted(&mut self, number: u64, posted: Posted) {
         self.agent.stamp += 1;
+        // Whatever the run did may have made an act or moved one on.
+        self.agent.acts.changed();
         match posted {
             Posted::Began {
                 chat,

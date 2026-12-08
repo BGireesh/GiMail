@@ -1,0 +1,299 @@
+//! The page's side of acts: reading the acts of the chat that shows, and carrying out a press
+//! of a button on an act's card.
+//!
+//! An act's card is drawn from its row in the account's store ([`Acts`] holds the rows of the
+//! chat that shows, read off the frame as the chat's messages are). A button on it is a
+//! [`Press`], which [`Mail::agent_press`] carries out in two steps:
+//!
+//! 1. The store moves the act's state, and only from a state the press applies to: `Undo` from
+//!    done to undone, `Approve` from proposed to approved, `Decline` from proposed to declined.
+//!    The check and the move are one write. So a button pressed twice, or in two tabs at once,
+//!    or after the act has moved on, is carried out once or not at all, and what a press does
+//!    never depends on what the page happened to show.
+//! 2. Only when the act moved, the press is carried out by the act's domain: `mail`, `draft` or
+//!    `calendar` here, each an `impl Mail` with one entry,
+//!    `agent_press_<domain>(act, press, now)`. That function does the work (with the account's
+//!    own mutations, the composer, the calendar) and must end, on every path, by calling
+//!    [`Mail::agent_act_ended`] with how it went: `Ok(None)` when there is nothing to add,
+//!    `Ok(Some(note))` for a line on the card, `Err(sentence)` when it couldn't be done. That
+//!    call is what lets the card's buttons show again, so a path that forgets it leaves the
+//!    card without buttons until the chat is shown again.
+//!
+//! While a press is in flight the card has no buttons ([`Acts::pressing`]). Nothing of an act
+//! is logged from here.
+
+mod calendar;
+mod draft;
+mod mail;
+
+use std::{collections::HashMap, time::Instant};
+
+use exo_store::{Act, ActId, ActState, ChatId, Store};
+use jiff::Timestamp;
+
+use super::{
+    POLL,
+    acts::{Domain, Kind, Press},
+};
+use crate::Mail;
+
+/// What a card says of a press that this Email can't carry out yet.
+pub(super) const NOT_YET: &str = "Not available yet.";
+
+/// The note of an act that was taken back.
+const UNDONE: &str = "Undone";
+/// The note of a proposal the user said no to.
+const DECLINED: &str = "Not done";
+
+/// The states of a change that stands, which `Undo` takes back. One that may not have finished
+/// is taken back as far as it got.
+const STANDING: &[ActState] = &[ActState::Done, ActState::Doing];
+/// The state of a proposal the user hasn't decided, which `Approve` and `Decline` decide.
+const PROPOSED: &[ActState] = &[ActState::Proposed];
+
+/// What the page knows of the acts of the chat that shows.
+#[derive(Default)]
+pub(super) struct Acts {
+    /// The acts of the chat `of` names, in the order they were made.
+    held: Vec<Act>,
+    /// The chat `held` is of. Not the chat that shows while that one's acts are being read.
+    of: Option<ChatId>,
+    /// Raised whenever the acts of the chat that shows may have changed.
+    version: u64,
+    /// The chat and the version the store was last asked for.
+    asked: Option<(ChatId, u64)>,
+    /// The chat and the version the store last answered for, with the acts or with an error.
+    read: Option<(ChatId, u64)>,
+    /// When the store may be asked again, after it couldn't be read.
+    retry: Option<Instant>,
+    /// The acts with a press in flight, and which press it is. Their cards have no buttons
+    /// until the press has ended.
+    pressing: HashMap<ActId, Press>,
+}
+
+impl Acts {
+    /// Says that the acts of the chat that shows may have changed, so that they are read
+    /// again: a run did something, the chat was read again, another chat shows, or a press
+    /// ended.
+    pub(super) fn changed(&mut self) {
+        self.version += 1;
+    }
+
+    /// The acts of `chat` as far as they have been read: none for a new chat, and none while
+    /// another chat's are still the ones held.
+    pub(super) fn of(&self, chat: Option<&ChatId>) -> &[Act] {
+        if chat.is_some() && self.of.as_ref() == chat {
+            &self.held
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether a press of a button of act `id` is in flight.
+    pub(super) fn pressing(&self, id: &ActId) -> bool {
+        self.pressing.contains_key(id)
+    }
+
+    /// Whether a press is in flight for any act.
+    pub(super) fn pressed(&self) -> bool {
+        !self.pressing.is_empty()
+    }
+
+    /// Whether a read of the acts of `chat`, the chat that shows, is due or not yet answered.
+    pub(super) fn unread(&self, chat: Option<&ChatId>) -> bool {
+        match (chat, &self.read) {
+            (Some(chat), Some((read, version))) => read != chat || *version != self.version,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+}
+
+/// The states `press` moves an act from, the state it moves it to and the note that goes with
+/// that. `None` for a press that leaves the act's state as it is.
+fn moves(press: Press) -> Option<(&'static [ActState], ActState, Option<&'static str>)> {
+    match press {
+        Press::Undo => Some((STANDING, ActState::Undone, Some(UNDONE))),
+        Press::Approve => Some((PROPOSED, ActState::Approved, None)),
+        Press::Decline => Some((PROPOSED, ActState::Declined, Some(DECLINED))),
+        Press::Edit | Press::Open | Press::Discard => None,
+    }
+}
+
+/// Writes how the press `press` of act `id` ended.
+///
+/// With a note and no error, the note is put on the act as it stands. With an error, an act
+/// that was approved has failed, and one whose change couldn't be taken back is done again,
+/// so that its `Undo` is there to try once more. Either way the sentence is its note.
+async fn end(
+    store: &Store,
+    id: &ActId,
+    press: Option<Press>,
+    result: Result<Option<String>, String>,
+    now: Timestamp,
+) -> exo_store::Result<()> {
+    let note = match result {
+        Ok(None) => return Ok(()),
+        Ok(Some(note)) => note,
+        Err(why) => {
+            let back = match press {
+                Some(Press::Approve) => Some((ActState::Approved, ActState::Failed)),
+                Some(Press::Undo) => Some((ActState::Undone, ActState::Done)),
+                _ => None,
+            };
+            if let Some((from, to)) = back
+                && store
+                    .move_act(id, &[from], to, Some(why.as_str()), now)
+                    .await?
+            {
+                return Ok(());
+            }
+            why
+        }
+    };
+    // A move to the state it is in changes its note and nothing else.
+    if let Some(act) = store.act(id).await? {
+        store
+            .move_act(id, &[act.state], act.state, Some(note.as_str()), now)
+            .await?;
+    }
+    Ok(())
+}
+
+impl Mail {
+    /// Asks the store for the acts of the chat that shows when they haven't been read, or may
+    /// have changed since they were. After the store couldn't be read, it is asked again a
+    /// [`POLL`] later.
+    pub(super) fn agent_read_acts(&mut self) {
+        let Some(chat) = self.agent.chat.clone() else {
+            return;
+        };
+        if self.agent.acts.retry.is_some_and(|at| Instant::now() < at) {
+            self.ctx.request_repaint_after(POLL);
+            return;
+        }
+        let wanted = (chat, self.agent.acts.version);
+        if self.agent.acts.asked.as_ref() == Some(&wanted) {
+            return;
+        }
+        self.agent.acts.asked = Some(wanted.clone());
+        let (chat, version) = wanted;
+        let (store, ui) = (self.account.loader().store, self.ui_sender());
+        self.account.runtime().spawn(async move {
+            let found = store.chat_acts(&chat).await.ok();
+            if found.is_none() {
+                log::warn!("agent: a chat's acts couldn't be read from the store");
+            }
+            ui.send(move |mail| mail.agent_acts_read(chat, version, found));
+        });
+    }
+
+    /// Takes in the acts the store has for `chat`, or that it couldn't be read (`None`),
+    /// unless that read is no longer the one wanted.
+    fn agent_acts_read(&mut self, chat: ChatId, version: u64, found: Option<Vec<Act>>) {
+        let acts = &mut self.agent.acts;
+        let wanted = acts
+            .asked
+            .as_ref()
+            .is_some_and(|(asked, at)| *asked == chat && *at == version);
+        if !wanted {
+            return;
+        }
+        match found {
+            Some(found) => {
+                acts.held = found;
+                acts.of = Some(chat.clone());
+                acts.retry = None;
+            }
+            None => {
+                acts.asked = None;
+                acts.retry = Some(Instant::now() + POLL);
+            }
+        }
+        // The read is over, whether or not it has anything to show.
+        acts.read = Some((chat, version));
+        self.agent.stamp += 1;
+    }
+
+    /// Carries out a press of the button `press` on the card of act `id`: moves the act's
+    /// state in the store, if the press applies to the state it is in, and then has the act's
+    /// domain do the work. A press that doesn't apply any more (the act was undone in another
+    /// tab, or decided, or its chat deleted) does nothing but read the chat's acts again. One
+    /// while another press of the same act is in flight is dropped.
+    pub(in crate::agent) fn agent_press(&mut self, id: ActId, press: Press, now: Timestamp) {
+        if self.agent.acts.pressing(&id) {
+            return;
+        }
+        self.agent.acts.pressing.insert(id.clone(), press);
+        self.agent.stamp += 1;
+        let (store, ui) = (self.account.loader().store, self.ui_sender());
+        self.account.runtime().spawn(async move {
+            let moved = match moves(press) {
+                Some((from, to, note)) => match store.move_act(&id, from, to, note, now).await {
+                    Ok(moved) => moved,
+                    Err(_) => {
+                        log::warn!("agent: an act couldn't be moved in the store");
+                        false
+                    }
+                },
+                None => true,
+            };
+            // Read after the move, so the domain is given the act as it now stands.
+            let act = if moved {
+                store.act(&id).await.ok().flatten()
+            } else {
+                None
+            };
+            ui.send(move |mail| mail.agent_pressed(&id, press, now, act));
+        });
+    }
+
+    /// Takes in that the press `press` of act `id` moved the act, which is now `act`, or that
+    /// it didn't (`None`). An act that moved goes to its domain, which ends the press
+    /// ([`Mail::agent_act_ended`]). For one that didn't, the press is over and the acts are
+    /// read again, which shows what the act had become.
+    fn agent_pressed(&mut self, id: &ActId, press: Press, now: Timestamp, act: Option<Act>) {
+        let Some(act) = act else {
+            self.agent.acts.pressing.remove(id);
+            self.agent.acts.changed();
+            self.agent.stamp += 1;
+            return;
+        };
+        match Kind::parse(&act.kind).map(Kind::domain) {
+            Some(Domain::Mail) => self.agent_press_mail(act, press, now),
+            Some(Domain::Draft) => self.agent_press_draft(act, press, now),
+            Some(Domain::Calendar) => self.agent_press_calendar(act, press, now),
+            // An act of a kind this Email doesn't know has no card to press.
+            None => self.agent_act_ended(&act.id, Err(NOT_YET.to_owned())),
+        }
+    }
+
+    /// Ends the press in flight for act `id`, with how it went: `Ok(None)` when it was carried
+    /// out and there is nothing to add, `Ok(Some(note))` when the card should say something of
+    /// it (`Took back 2 of 3`), and `Err(sentence)` when it couldn't be carried out. An error
+    /// moves an approved act to failed, and one that was being undone back to done, and the
+    /// sentence becomes its note. Then the chat's acts are read again and the card has its
+    /// buttons back.
+    ///
+    /// Every `agent_press_<domain>` ends by calling this, on every path.
+    pub(in crate::agent) fn agent_act_ended(
+        &mut self,
+        id: &ActId,
+        result: Result<Option<String>, String>,
+    ) {
+        let press = self.agent.acts.pressing.get(id).copied();
+        let now = self.clock.now().timestamp();
+        let (store, ui) = (self.account.loader().store, self.ui_sender());
+        let id = id.clone();
+        self.account.runtime().spawn(async move {
+            if end(&store, &id, press, result, now).await.is_err() {
+                log::warn!("agent: how an act ended couldn't be written to the store");
+            }
+            ui.send(move |mail| {
+                mail.agent.acts.pressing.remove(&id);
+                mail.agent.acts.changed();
+                mail.agent.stamp += 1;
+            });
+        });
+    }
+}

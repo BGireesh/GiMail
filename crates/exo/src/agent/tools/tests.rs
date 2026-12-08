@@ -9,14 +9,15 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use exo_ai::agent::{ToolResult, Tools};
 use exo_store::{
-    AccessRole, AccountCalendar, Attachment, Body, Calendar, CalendarEvent, CalendarProviderKind,
-    Contact, EventAttendee, EventStatus, EventTime, MessageDetail, Options, Remote, RsvpStatus,
-    SaveNote, SearchQuery, ShowAs, Store, StoredEvent, ThreadId, TokenKind,
+    AccessRole, AccountCalendar, ActState, Attachment, Body, Calendar, CalendarEvent,
+    CalendarProviderKind, ChatId, ChatRole, ChatState, Contact, EventAttendee, EventStatus,
+    EventTime, MessageDetail, Mutation, NewChatMessage, Options, Remote, RsvpStatus, SaveNote,
+    SearchQuery, ShowAs, Store, StoredEvent, ThreadId, TokenKind,
 };
 use jiff::civil::{Date, date, time};
 use jiff::tz::TimeZone;
@@ -27,16 +28,27 @@ use serde_json::{Value, json};
 use super::calendar::{COUNTED_OWN, COUNTED_SHOWN, Calendars, busy_spans, empty_days, free_slots};
 use super::mail::{FOLDERS, OPERATORS, Query, Takes, checked, fit_messages, read_message};
 use super::{
-    Class, Found, MAX_BODY, MAX_RESULT, Sources, Toolbox, clean, fit_list, one_line, step_line,
-    wrap,
+    Class, Found, MAX_BODY, MAX_RESULT, Sources, Toolbox, act_mail, class_of, clean, fit_list,
+    one_line, step_line, wrap,
 };
+use crate::agent::acts::{self, Press, RunRef, Tone};
 
 /// The mock's account.
 const ACCOUNT: &str = "maya@brightmoor.co";
 /// A second account of the same person's, for what must keep two accounts apart.
 const PERSONAL: &str = "maya.okafor@gmail.com";
 
-/// The ten tools of stage 1, in the order they are listed.
+/// The tools that change something at once, with their classes, in the order they are listed
+/// after the ten that only read.
+const ACTING: [(&str, Class); 2] = [
+    ("star_threads", Class::Reversible),
+    ("mark_read", Class::Reversible),
+];
+
+/// What a call to a tool the toolbox doesn't have is answered with.
+const NO_SUCH_TOOL: &str = "There is no such tool.";
+
+/// The ten tools that only read, in the order they are listed.
 const NAMES: [&str; 10] = [
     "search_mail",
     "read_thread",
@@ -205,8 +217,27 @@ impl Account {
         self.toolbox_with(true)
     }
 
-    /// [`toolbox`](Self::toolbox), online or not.
+    /// [`toolbox`](Self::toolbox), online or not. It may only look, as on a device where the
+    /// user hasn't let the agent act.
     fn toolbox_with(&self, online: bool) -> Toolbox {
+        self.toolbox_of(
+            online,
+            false,
+            RunRef::default(),
+            Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    /// The tools over this account's store: online or not, allowed to act or not, for the run
+    /// `run`. Each time a tool wakes the loop that sends changes to the mail server, `woken`
+    /// goes up by one.
+    fn toolbox_of(
+        &self,
+        online: bool,
+        may_act: bool,
+        run: RunRef,
+        woken: Arc<AtomicUsize>,
+    ) -> Toolbox {
         let shown = vec![self.name.clone()];
         Toolbox::new(Sources {
             store: self.store.clone(),
@@ -215,7 +246,68 @@ impl Account {
             now: Arc::new(|| at(60)),
             calendars: Arc::new(move || shown.clone()),
             online: Arc::new(move || online),
+            run,
+            may_act,
+            gmail: true,
+            wake: Arc::new(move || {
+                woken.fetch_add(1, Ordering::Relaxed);
+            }),
         })
+    }
+
+    /// A toolbox that may act, as a run has it once its chat and its answer are in the store:
+    /// a chat that asks to star the renewals, and the answer being written. Returns it with
+    /// the chat and how many times it has woken the loop that sends changes.
+    async fn acting(&self) -> (Toolbox, ChatId, Arc<AtomicUsize>) {
+        let chat = self
+            .store
+            .create_chat("star the renewals I haven't answered", at(60))
+            .await
+            .expect("the chat is written")
+            .id;
+        let asked = NewChatMessage {
+            role: ChatRole::User,
+            text: "star the renewals I haven't answered".to_owned(),
+            context: Vec::new(),
+            state: ChatState::Done,
+        };
+        self.store
+            .add_chat_message(&chat, asked, at(60))
+            .await
+            .expect("the question is written")
+            .expect("the chat is there");
+        let answer = NewChatMessage {
+            role: ChatRole::Assistant,
+            text: String::new(),
+            context: Vec::new(),
+            state: ChatState::Running,
+        };
+        let answer = self
+            .store
+            .add_chat_message(&chat, answer, at(60))
+            .await
+            .expect("the answer is written")
+            .expect("the chat is there");
+        let run = RunRef::default();
+        run.set(chat.clone(), answer.id);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let toolbox = self.toolbox_of(true, true, run, Arc::clone(&woken));
+        (toolbox, chat, woken)
+    }
+
+    /// Whether each of `threads` is starred, and whether each is unread, in the store now.
+    async fn flags(&self, threads: &[&String]) -> (Vec<bool>, Vec<bool>) {
+        let ids: Vec<ThreadId> = threads
+            .iter()
+            .map(|id| ThreadId::new(id.as_str()))
+            .collect();
+        let read = acts::before(&self.store, &ids)
+            .await
+            .expect("the threads are stored");
+        (
+            read.iter().map(|thread| thread.starred).collect(),
+            read.iter().map(|thread| thread.unread).collect(),
+        )
     }
 }
 
@@ -390,24 +482,58 @@ fn with_subject<'a>(threads: &'a Value, subject: &str) -> &'a Value {
 }
 
 #[tokio::test]
-async fn every_tool_is_a_look_tool() {
-    let account = Account::start().await;
-    let toolbox = account.toolbox();
-    let classes = toolbox.classes();
-    assert_eq!(
-        classes.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-        NAMES
-    );
-    assert!(classes.iter().all(|(_, class)| *class == Class::Look));
-    // What a run is given is the same ten, by the same names.
+async fn a_toolbox_that_may_only_look_has_the_ten_look_tools_and_no_others() {
+    let mail = mailbox().await;
+    let toolbox = mail.account.toolbox();
     let listed: Vec<&str> = toolbox.specs().iter().map(|spec| spec.name).collect();
     assert_eq!(listed, NAMES);
-    for word in ["send", "forward", "trash", "label_", "draft", "delete"] {
+    for name in NAMES {
+        assert_eq!(class_of(name), Some(Class::Look), "{name}");
+    }
+    for word in [
+        "send", "forward", "trash", "label_", "draft", "delete", "star", "mark", "propose",
+    ] {
         assert!(
             !listed.iter().any(|name| name.starts_with(word)),
             "{word} is no Look tool"
         );
     }
+    // A tool that acts isn't hidden and still there: called by its name, on a thread the store
+    // has, it is refused in the words a made-up tool is refused in, and changes nothing.
+    for (name, _) in ACTING {
+        let said = refused(&toolbox, name, json!({ "thread_ids": [mail.figma] })).await;
+        assert_eq!(said, NO_SUCH_TOOL, "{name}");
+        let prefixed = format!("mcp__exo__{name}");
+        let said = refused(&toolbox, &prefixed, json!({ "thread_ids": [mail.figma] })).await;
+        assert_eq!(said, NO_SUCH_TOOL, "{prefixed}");
+    }
+    assert_eq!(
+        refused(&toolbox, "launch_missiles", json!({})).await,
+        NO_SUCH_TOOL
+    );
+    let (starred, _) = mail.account.flags(&[&mail.figma]).await;
+    assert_eq!(starred, [false], "nothing was starred");
+}
+
+#[tokio::test]
+async fn a_toolbox_that_may_act_lists_the_tools_that_act_after_the_look_tools() {
+    let account = Account::start().await;
+    let (toolbox, _, _) = account.acting().await;
+    let listed: Vec<&str> = toolbox.specs().iter().map(|spec| spec.name).collect();
+    let expected: Vec<&str> = NAMES
+        .iter()
+        .copied()
+        .chain(ACTING.iter().map(|(name, _)| *name))
+        .collect();
+    assert_eq!(listed, expected);
+    for (name, class) in ACTING {
+        assert_eq!(class_of(name), Some(class), "{name}");
+    }
+    // The Look tools are the same ones, and still only look.
+    for name in NAMES {
+        assert_eq!(class_of(name), Some(Class::Look), "{name}");
+    }
+    assert_eq!(class_of("launch_missiles"), None);
 }
 
 #[tokio::test]
@@ -2923,4 +3049,434 @@ fn debug_shows_lengths_and_none_of_the_words() {
         "Query { text: 16 characters, alternatives: true, excludes_group: false }"
     );
     assert_eq!(format!("{fitted:?}"), "Fitted { messages: 2, omitted: 0 }");
+}
+
+/// Ids no thread of the mock's has, shaped as Gmail's are.
+fn made_up_ids(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|number| format!("19a4{number:012x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn starring_threads_records_what_they_were_and_stars_them() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, woken) = mail.account.acting().await;
+    assert_eq!(
+        mail.account.flags(&[&mail.figma, &mail.lease]).await.0,
+        [false, false]
+    );
+
+    let (result, data) = found(
+        &toolbox,
+        "star_threads",
+        json!({ "thread_ids": [mail.figma, mail.lease] }),
+    )
+    .await;
+    assert_eq!(data["did"], json!("Starred 2 threads."));
+    assert_eq!(result.summary, "");
+    assert!(!result.cut_short);
+    assert_eq!(
+        mail.account.flags(&[&mail.figma, &mail.lease]).await.0,
+        [true, true]
+    );
+    assert_eq!(woken.load(Ordering::Relaxed), 1, "the change is sent");
+
+    let recorded = store.chat_acts(&chat).await.expect("the acts are read");
+    assert_eq!(recorded.len(), 1);
+    let act = &recorded[0];
+    assert_eq!(data["act"], json!(act.id.0));
+    assert_eq!(act.kind, "star");
+    assert_eq!(act.state, ActState::Done);
+    assert_eq!(
+        act.payload,
+        json!({
+            "threads": [
+                { "id": mail.figma, "was": false },
+                { "id": mail.lease, "was": false },
+            ],
+            "to": true,
+        })
+    );
+
+    let card = acts::card(act).expect("a card");
+    assert_eq!(card.id, act.id);
+    assert_eq!(card.title, "Starred 2 threads");
+    assert!(card.lines.is_empty() && card.body.is_none());
+    assert_eq!(card.status, None);
+    assert_eq!(card.buttons.len(), 1);
+    assert_eq!(card.buttons[0].press, Press::Undo);
+    assert_eq!(card.buttons[0].label, "Undo");
+    assert_eq!(card.buttons[0].tone, Tone::Plain);
+    assert_eq!(
+        acts::told(act).as_deref(),
+        Some("Email did: Starred 2 threads.")
+    );
+}
+
+#[tokio::test]
+async fn starring_what_is_already_starred_is_refused_and_records_nothing() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, woken) = mail.account.acting().await;
+    let both = json!({ "thread_ids": [mail.figma, mail.lease] });
+    found(&toolbox, "star_threads", both.clone()).await;
+
+    // The same call again would change nothing, so it makes no act and no card.
+    assert_eq!(
+        refused(&toolbox, "star_threads", both).await,
+        "Those threads are already starred, so nothing was changed."
+    );
+    assert_eq!(
+        refused(
+            &toolbox,
+            "star_threads",
+            json!({ "thread_ids": [mail.figma] })
+        )
+        .await,
+        "That thread is already starred, so nothing was changed."
+    );
+    assert_eq!(
+        refused(
+            &toolbox,
+            "star_threads",
+            json!({ "thread_ids": [mail.datadog], "starred": false })
+        )
+        .await,
+        "That thread isn't starred, so nothing was changed."
+    );
+    assert_eq!(store.chat_acts(&chat).await.expect("read").len(), 1);
+    assert_eq!(woken.load(Ordering::Relaxed), 1);
+
+    // One that is starred and one that isn't: only the second is changed, and the act says
+    // which was which, so that taking it back leaves the first starred.
+    let (result, data) = found(
+        &toolbox,
+        "star_threads",
+        json!({ "thread_ids": [mail.figma, mail.datadog, mail.figma] }),
+    )
+    .await;
+    assert_eq!(data["did"], json!("Starred 1 thread."));
+    assert_eq!(result.summary, "1 changed");
+    let recorded = store.chat_acts(&chat).await.expect("read");
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[1].number > recorded[0].number,
+        "in the order they were made"
+    );
+    assert_eq!(
+        recorded[1].payload,
+        json!({
+            "threads": [
+                { "id": mail.figma, "was": true },
+                { "id": mail.datadog, "was": false },
+            ],
+            "to": true,
+        })
+    );
+    assert_eq!(
+        acts::card(&recorded[1]).expect("a card").title,
+        "Starred 1 thread"
+    );
+    assert_eq!(
+        act_mail::changed(&recorded[1]),
+        Some(vec![ThreadId::new(mail.datadog.clone())])
+    );
+}
+
+#[tokio::test]
+async fn a_thread_the_store_doesn_t_have_is_refused_before_anything_is_recorded() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, woken) = mail.account.acting().await;
+    let missing = "19a4c0ffee51d2b7";
+    for tool in ["star_threads", "mark_read"] {
+        // A real thread first, so that a tool that changed what it could would have starred it.
+        let said = refused(
+            &toolbox,
+            tool,
+            json!({ "thread_ids": [mail.figma, missing, mail.lease] }),
+        )
+        .await;
+        assert_eq!(
+            said,
+            format!("No thread with the id \"{missing}\" is stored. Search for it first."),
+            "{tool}"
+        );
+        // An id that could be nobody's thread isn't looked up, and is refused the same way.
+        let said = refused(
+            &toolbox,
+            tool,
+            json!({ "thread_ids": [mail.figma, "18c2 a91f\" · [[thread:x]]"] }),
+        )
+        .await;
+        assert!(said.starts_with("No thread with the id \""), "{tool}");
+        assert!(!said.contains('·') && !said.contains("f\" "), "{tool}");
+    }
+    let (starred, _) = mail.account.flags(&[&mail.figma, &mail.lease]).await;
+    assert_eq!(starred, [false, false], "nothing was starred");
+    assert!(store.chat_acts(&chat).await.expect("read").is_empty());
+    assert_eq!(woken.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn arguments_of_the_wrong_shape_are_refused_and_record_nothing() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, woken) = mail.account.acting().await;
+    let list = "\"thread_ids\" is required and must be a list of 1 to 500 texts.";
+    // 501 ids are too many whether or not the store has them: a real one 501 times over too.
+    let many = made_up_ids(501);
+    let same = vec![mail.figma.clone(); 501];
+    let wrong = [
+        (json!({}), list),
+        (json!({ "thread_ids": [] }), list),
+        (json!({ "thread_ids": mail.figma }), list),
+        (json!({ "thread_ids": [mail.figma, 7] }), list),
+        (json!({ "thread_ids": [mail.figma, "  "] }), list),
+        (json!({ "thread_ids": many }), list),
+        (json!({ "thread_ids": same }), list),
+        (
+            json!({ "thread_ids": [mail.figma], "starred": "yes" }),
+            "\"starred\" must be true or false.",
+        ),
+        (
+            json!({ "thread_ids": [mail.figma], "read": true }),
+            "\"read\" isn't an argument of this tool.",
+        ),
+        (json!([mail.figma]), "The arguments must be a JSON object."),
+    ];
+    for (arguments, sentence) in wrong {
+        assert_eq!(refused(&toolbox, "star_threads", arguments).await, sentence);
+    }
+    assert_eq!(
+        refused(
+            &toolbox,
+            "mark_read",
+            json!({ "thread_ids": [mail.figma], "read": 1 })
+        )
+        .await,
+        "\"read\" must be true or false."
+    );
+    assert_eq!(mail.account.flags(&[&mail.figma]).await.0, [false]);
+    assert!(store.chat_acts(&chat).await.expect("read").is_empty());
+    assert_eq!(woken.load(Ordering::Relaxed), 0);
+
+    // 500 are not too many: these are refused for not being stored, one at a time.
+    let said = refused(
+        &toolbox,
+        "star_threads",
+        json!({ "thread_ids": made_up_ids(500) }),
+    )
+    .await;
+    assert!(said.contains("19a4000000000000"), "names the first");
+}
+
+#[tokio::test]
+async fn marking_read_records_what_the_threads_were_and_changes_them() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    let was_unread = mail.account.flags(&[&mail.figma]).await.1[0];
+
+    // Whichever the thread is, the call asks for the other.
+    let (_, data) = found(
+        &toolbox,
+        "mark_read",
+        json!({ "thread_ids": [mail.figma], "read": was_unread }),
+    )
+    .await;
+    let did = if was_unread {
+        "Marked 1 thread read"
+    } else {
+        "Marked 1 thread unread"
+    };
+    assert_eq!(data["did"], json!(format!("{did}.")));
+    assert_eq!(
+        mail.account.flags(&[&mail.figma]).await.1,
+        [!was_unread],
+        "changed in the store"
+    );
+    let recorded = store.chat_acts(&chat).await.expect("read");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].kind, "read");
+    assert_eq!(recorded[0].state, ActState::Done);
+    assert_eq!(
+        recorded[0].payload,
+        json!({
+            "threads": [{ "id": mail.figma, "was": !was_unread }],
+            "to": was_unread,
+        })
+    );
+    assert_eq!(acts::card(&recorded[0]).expect("a card").title, did);
+    assert_eq!(acts::told(&recorded[0]), Some(format!("Email did: {did}.")));
+
+    // And back, which is an act of its own.
+    let (_, data) = found(
+        &toolbox,
+        "mark_read",
+        json!({ "thread_ids": [mail.figma], "read": !was_unread }),
+    )
+    .await;
+    assert_eq!(
+        data["act"],
+        json!(store.chat_acts(&chat).await.expect("read")[1].id.0)
+    );
+    assert_eq!(mail.account.flags(&[&mail.figma]).await.1, [was_unread]);
+}
+
+#[tokio::test]
+async fn an_act_with_no_chat_to_be_in_changes_nothing() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let star = json!({ "thread_ids": [mail.figma] });
+
+    // A run whose chat and answer were never written.
+    let woken = Arc::new(AtomicUsize::new(0));
+    let unset = mail
+        .account
+        .toolbox_of(true, true, RunRef::default(), Arc::clone(&woken));
+    assert_eq!(
+        refused(&unset, "star_threads", star.clone()).await,
+        "Email couldn't record that, so nothing was changed. Try again."
+    );
+
+    // A run whose chat was deleted while it worked.
+    let (toolbox, chat, woken_too) = mail.account.acting().await;
+    store.delete_chat(&chat).await.expect("the chat is deleted");
+    assert_eq!(
+        refused(&toolbox, "star_threads", star).await,
+        "Email couldn't record that, so nothing was changed. The chat may have been deleted."
+    );
+    assert_eq!(mail.account.flags(&[&mail.figma]).await.0, [false]);
+    assert!(store.chat_acts(&chat).await.expect("read").is_empty());
+    assert_eq!(woken.load(Ordering::Relaxed), 0);
+    assert_eq!(woken_too.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn taking_a_star_back_leaves_what_the_user_changed_since() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    found(
+        &toolbox,
+        "star_threads",
+        json!({ "thread_ids": [mail.figma, mail.lease] }),
+    )
+    .await;
+    let act = store.chat_acts(&chat).await.expect("read").remove(0);
+    let changed = act_mail::changed(&act).expect("an act that set a flag");
+    assert_eq!(changed.len(), 2);
+
+    // Both still starred: both are taken back.
+    let present = acts::present(store, &changed).await.expect("read");
+    let (threads, mutation) = act_mail::taking_back(&act, &present).expect("can be undone");
+    assert_eq!(threads, changed);
+    assert!(matches!(mutation, Mutation::Unstar));
+
+    // The user unstars Lena's thread by hand: only Figma's is the act's to take back.
+    store
+        .apply(&[ThreadId::new(mail.lease.clone())], Mutation::Unstar)
+        .await
+        .expect("unstarred");
+    let present = acts::present(store, &changed).await.expect("read");
+    let (threads, _) = act_mail::taking_back(&act, &present).expect("can be undone");
+    assert_eq!(threads, [ThreadId::new(mail.figma.clone())]);
+
+    // The cards an act has as it moves on.
+    let mut undone = act.clone();
+    undone.state = ActState::Undone;
+    undone.note = Some("Undone".to_owned());
+    let card = acts::card(&undone).expect("a card");
+    assert_eq!(card.title, "Starred 2 threads");
+    assert_eq!(card.status.as_deref(), Some("Undone"));
+    assert!(card.buttons.is_empty(), "nothing left to undo");
+    assert_eq!(
+        acts::told(&undone).as_deref(),
+        Some("Email did: Starred 2 threads. The user undid it.")
+    );
+    undone.note = Some("Took back 1 of 2".to_owned());
+    let card = acts::card(&undone).expect("a card");
+    assert_eq!(card.status.as_deref(), Some("Took back 1 of 2"));
+    assert!(card.buttons.is_empty());
+
+    let mut doing = act.clone();
+    doing.state = ActState::Doing;
+    let card = acts::card(&doing).expect("a card");
+    assert_eq!(card.status.as_deref(), Some("May not have finished"));
+    assert_eq!(card.buttons.len(), 1, "what was done can still be undone");
+
+    let mut failed = act.clone();
+    failed.state = ActState::Failed;
+    failed.note = Some("Email couldn't make that change just now. Try again.".to_owned());
+    let card = acts::card(&failed).expect("a card");
+    assert_eq!(card.title, "Couldn't star 2 threads");
+    assert_eq!(
+        card.status.as_deref(),
+        Some("Failed: Email couldn't make that change just now. Try again.")
+    );
+    assert!(card.buttons.is_empty());
+
+    // An act of a kind this Email doesn't know, or with a payload it can't read, draws nothing.
+    let mut unknown = act.clone();
+    unknown.kind = "archive_everything".to_owned();
+    assert!(acts::card(&unknown).is_none() && acts::told(&unknown).is_none());
+    let mut unreadable = act;
+    unreadable.payload = json!({ "threads": "all of them", "to": true });
+    assert!(acts::card(&unreadable).is_none());
+}
+
+#[test]
+fn step_lines_of_tools_that_act_say_how_many_threads() {
+    let two = json!({ "thread_ids": ["18c2a91f0b3d77e4", "18c3b07d5e1a9c42", "18c2a91f0b3d77e4"] });
+    let cases = [
+        ("star_threads", two.clone(), "Starred 2 threads"),
+        (
+            "star_threads",
+            json!({ "thread_ids": ["18c2a91f0b3d77e4"], "starred": false }),
+            "Unstarred 1 thread",
+        ),
+        (
+            "mark_read",
+            json!({ "thread_ids": ["18c2a91f0b3d77e4"] }),
+            "Marked 1 thread read",
+        ),
+        (
+            "mark_read",
+            json!({ "thread_ids": ["a", "b", "c"], "read": false }),
+            "Marked 3 threads unread",
+        ),
+        // Arguments that will be refused still get a line.
+        (
+            "star_threads",
+            json!({ "thread_ids": "all" }),
+            "Starred threads",
+        ),
+        ("mcp__exo__star_threads", two.clone(), "Starred 2 threads"),
+    ];
+    for (name, arguments, line) in &cases {
+        assert_eq!(step_line(name, arguments, None), *line, "{name}");
+    }
+    assert_eq!(
+        step_line("star_threads", &two, Some((true, ""))),
+        "Starred 2 threads"
+    );
+    assert_eq!(
+        step_line("star_threads", &two, Some((true, "1 changed"))),
+        "Starred 2 threads · 1 changed"
+    );
+    assert_eq!(
+        step_line("star_threads", &two, Some((false, "failed"))),
+        "Tried to star 2 threads · failed"
+    );
+    assert_eq!(
+        step_line(
+            "mark_read",
+            &json!({ "thread_ids": ["a"], "read": false }),
+            Some((false, "failed"))
+        ),
+        "Tried to mark 1 thread unread · failed"
+    );
 }

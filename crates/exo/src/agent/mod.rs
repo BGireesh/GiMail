@@ -16,12 +16,19 @@
 //! [`Mail::agent_show`] carries it out. Opening a link on the web and deleting a chat are asked
 //! about first ([`Prompt`]), in the app's alert, over the view.
 //!
+//! What the agent did or proposed is an act (`acts`): a row in the store, drawn as a card
+//! under the answer it was made for (`act_cards`), whose buttons are carried out in `press`.
+//! The tools that act are listed and run only when the user has let the agent act on this
+//! device.
+//!
 //! What the view shows is read from the account's store, off the frame: [`Mail::agent_tick`]
 //! asks for the list of chats, the messages of the chat that shows and a card for each thread
 //! and event its answers cite, and each answer is taken in when it arrives. Only this tab's
 //! account is ever read. The text of a store's error is never logged from here: it may repeat
 //! what was being read or written.
 
+mod act_cards;
+mod acts;
 mod cards;
 mod chat;
 mod chats_list;
@@ -30,6 +37,7 @@ mod gate;
 mod input;
 mod keys;
 mod markdown;
+mod press;
 mod prompt;
 mod runs;
 mod steps;
@@ -50,11 +58,12 @@ use exo_ai::{
     agent::{IDLE_LIMIT, TOOL_LIMIT},
 };
 use exo_commands::Region;
-use exo_store::{Chat, ChatId, ChatMessage, ChatRole, ChatState, ThreadId};
+use exo_store::{ActId, ActState, Chat, ChatId, ChatMessage, ChatRole, ChatState, ThreadId};
 use jiff::civil::Date;
 
 pub(crate) use self::keys::Keys;
 use self::{
+    acts::Press,
     chat::{Cards, Found, Shown},
     cite::Cite,
     runs::Running,
@@ -189,6 +198,20 @@ pub(crate) enum Action {
     DropChip,
     /// A gate's or a failure's `Open AI settings`.
     OpenSettings,
+    /// A button on an act's card: `Undo`, or a proposal's `Approve` and the like.
+    Act(ActId, Press),
+    /// One of the follow-ups under the chat's last answer, by its place: send it.
+    #[expect(
+        dead_code,
+        reason = "wave 1 D of the mail agent stage 2 plan draws an answer's follow-ups, whose clicks are this"
+    )]
+    Next(usize),
+    /// The header's switch: let the agent act on this device, or only look.
+    #[expect(
+        dead_code,
+        reason = "wave 1 D of the mail agent stage 2 plan draws the header's switch, whose click is this"
+    )]
+    MayAct(bool),
 }
 
 /// Shows which action it is, and nothing it carries: a chat's id, a thread's, an event's key
@@ -219,6 +242,9 @@ impl std::fmt::Debug for Action {
             Self::OpenAll(_) => "OpenAll",
             Self::DropChip => "DropChip",
             Self::OpenSettings => "OpenSettings",
+            Self::Act(..) => "Act",
+            Self::Next(_) => "Next",
+            Self::MayAct(_) => "MayAct",
         })
     }
 }
@@ -375,6 +401,8 @@ pub(crate) struct Agent {
     notice: Option<Option<String>>,
     /// Whether the store has been asked for `notice`.
     notice_asked: bool,
+    /// The acts of the chat that shows, and the presses of their cards' buttons in flight.
+    acts: press::Acts,
     /// How the view looks: its scroll, its unfolded steps, the title being edited.
     view: view::State,
 }
@@ -530,6 +558,15 @@ impl Mail {
                     self.agent_search(query);
                 }
             }
+            // The keyboard stays where it was: a card's button is pressed with the pointer.
+            Action::Act(id, press) => {
+                let at = self.clock.now().timestamp();
+                self.agent_press(id, press, at);
+            }
+            // wave 1 D: send the follow-up at this place under the last answer.
+            Action::Next(_) => {}
+            // wave 1 D: write the device's setting, so the next question's run may act or not.
+            Action::MayAct(_) => {}
         }
     }
 
@@ -639,6 +676,8 @@ impl Mail {
         self.agent.cards.clear();
         self.agent.cards_version += 1;
         self.agent.looking.clear();
+        // The acts held are another chat's until this one's are read, and draw nothing.
+        self.agent.acts.changed();
     }
 
     /// The messages of the chat that shows, as far as they have been read: none for a new chat,
@@ -675,20 +714,32 @@ impl Mail {
             return Vec::new();
         }
         let (messages, cards) = (self.agent_messages(), &self.agent.cards);
+        let acts = self.agent.acts.of(self.agent.chat.as_ref());
         let mut shown = match self.agent_starting_again() {
             // The question being answered again is in the chat already. Until its new answer
             // is in the store, only the line that says a run is starting is added.
             Some(live) => {
-                let mut shown = chat::shown(messages, cards, None);
+                let mut shown = chat::shown_with(messages, cards, acts, None);
                 shown.extend(chat::shown(&[], cards, Some(live)).pop());
                 shown
             }
-            None => chat::shown(messages, cards, self.agent_live()),
+            None => chat::shown_with(messages, cards, acts, self.agent_live()),
         };
         // An answer's buttons send, and nothing can be sent here while a run of this page's is
         // under way: the answer before a question on its way into the store has none.
+        // wave 1 D: the follow-ups under the last answer (`Shown::Next`) send too, and go with
+        // the buttons here.
         if self.agent_live().is_some() {
             shown.retain(|block| !matches!(block, Shown::Buttons(_)));
+        }
+        // A card whose button was pressed has none until the press has ended, so that it
+        // can't be pressed again while what it does is under way.
+        for block in &mut shown {
+            if let Shown::Act(card) = block
+                && self.agent.acts.pressing(&card.id)
+            {
+                card.buttons.clear();
+            }
         }
         shown
     }
@@ -703,6 +754,7 @@ impl Mail {
         }
         self.agent_read_chats();
         self.agent_read_messages();
+        self.agent_read_acts();
         self.agent_read_cards();
         self.agent_read_notice();
     }
@@ -876,6 +928,12 @@ impl Mail {
                         message.state = ChatState::Stopped;
                     }
                 }
+                // Whoever wrote what is new here may have acted too. A chat read again and
+                // found as it was, as one another tab's run is writing is every second, has
+                // nothing new.
+                if self.agent.held.as_ref() != Some(chat) || self.agent.messages != messages {
+                    self.agent.acts.changed();
+                }
                 self.agent.messages = messages;
                 self.agent.held = Some(chat.clone());
             }
@@ -1013,12 +1071,13 @@ impl Mail {
 
     /// Whether the agent has something under way, for [`Mail::is_idle`]: a run of this page's,
     /// in any chat, or something [`Mail::agent_tick`] reads that is due or not yet answered
-    /// (the list of chats, the messages of the chat that shows, a citation's card, what the
-    /// user was last told). Nothing is read while the view is closed or the agent can't run, so
+    /// (the list of chats, the messages and the acts of the chat that shows, a citation's
+    /// card, what the user was last told), or a press of a button on an act's card. Nothing is read while the view is closed or the agent can't run, so
     /// nothing is waited for then. A chat another tab's run is writing is read again and again,
     /// and isn't waited for either.
     pub(crate) fn agent_busy(&self) -> bool {
-        if !self.agent.runs.is_empty() {
+        // A press goes on whether or not the view is up.
+        if !self.agent.runs.is_empty() || self.agent.acts.pressed() {
             return true;
         }
         if !self.agent.open || gate::gate(self.ai.as_ref()).is_some() {
@@ -1026,6 +1085,7 @@ impl Mail {
         }
         self.agent.chats_read != Some(self.agent.chats_version)
             || (self.agent_unread() && !self.agent_unreadable())
+            || self.agent.acts.unread(self.agent.chat.as_ref())
             || !self.agent.looking.is_empty()
             || self.agent.notice.is_none()
     }
@@ -1065,7 +1125,8 @@ impl Mail {
     /// ` [chip]` after it when it went with one; `steps: …` and, for a run under way,
     /// `working: …`; `text: …`; `card: {sender} <{address}> · {subject}`, with ` [Spam]` or
     /// ` [Trash]` after it; `event: {title} · {when}`;
-    /// `open all: {n}`; `note: …`; `buttons: …`; and `suggestions` for an empty chat.
+    /// `open all: {n}`; `act: {title} | {status or "-"} | {its buttons, joined by ", "}`;
+    /// `note: …`; `buttons: …`; `next: a | b | c`; and `suggestions` for an empty chat.
     pub fn agent_transcript(&self) -> Vec<String> {
         self.agent_shown()
             .iter()
@@ -1095,12 +1156,48 @@ impl Mail {
                 ),
                 Shown::Event(card) => format!("event: {} · {}", card.title, card.when),
                 Shown::OpenAll(ids) => format!("open all: {}", ids.len()),
+                Shown::Act(card) => {
+                    let labels: Vec<&str> = card
+                        .buttons
+                        .iter()
+                        .map(|button| button.label.as_str())
+                        .collect();
+                    format!(
+                        "act: {} | {} | {}",
+                        card.title,
+                        card.status.as_deref().unwrap_or("-"),
+                        labels.join(", ")
+                    )
+                }
                 Shown::Note(note) => format!("note: {note}"),
                 Shown::Buttons(buttons) => {
                     let says: Vec<&str> = buttons.iter().map(|(says, _)| *says).collect();
                     format!("buttons: {}", says.join(", "))
                 }
+                Shown::Next(asks) => format!("next: {}", asks.join(" | ")),
                 Shown::Suggestions => "suggestions".to_owned(),
+            })
+            .collect()
+    }
+
+    /// The acts of the chat that shows, in the order they were made, each as its kind and
+    /// where it stands: `("star", "done")` (for tests).
+    pub fn agent_acts(&self) -> Vec<(String, String)> {
+        self.agent
+            .acts
+            .of(self.agent.chat.as_ref())
+            .iter()
+            .map(|act| {
+                let state = match act.state {
+                    ActState::Doing => "doing",
+                    ActState::Done => "done",
+                    ActState::Undone => "undone",
+                    ActState::Proposed => "proposed",
+                    ActState::Approved => "approved",
+                    ActState::Declined => "declined",
+                    ActState::Failed => "failed",
+                };
+                (act.kind.clone(), state.to_owned())
             })
             .collect()
     }
@@ -1185,7 +1282,8 @@ impl Mail {
     /// `send` or `stop`, `input`, `new-chat`, `chats` in a narrow window, `chip-x`,
     /// `notice-settings`, `suggest-N`, `steps-N` and `steps-stop`, `open-all`, `continue`,
     /// `try-again`, `retry`, `open-ai-settings`, `chat-N` and `chat-menu-N` for the Nth chat of
-    /// the list, and the open menu's `chat-rename` and `chat-delete`.
+    /// the list, the open menu's `chat-rename` and `chat-delete`, and `act-N-undo` and the like
+    /// for a button of the Nth act card from the top of the chat, counted from 0.
     pub fn agent_button(&self, name: &str) -> Option<Rect> {
         let buttons = &self.agent.view.buttons;
         buttons

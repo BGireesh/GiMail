@@ -21,20 +21,20 @@ pub(super) const THREAD_HEIGHT: f32 = 68.0;
 /// An event card's height: two 16px lines between 10px edges.
 pub(super) const EVENT_HEIGHT: f32 = 52.0;
 /// Between a card's edge and its text, on each side.
-const PADDING: f32 = 12.0;
+pub(super) const PADDING: f32 = 12.0;
 /// Between a card's top and its first line.
-const TOP: f32 = 10.0;
+pub(super) const TOP: f32 = 10.0;
 /// A card's corners.
-const RADIUS: f32 = 8.0;
+pub(super) const RADIUS: f32 = 8.0;
 /// Between two things on a card's first line.
 const GAP: f32 = 6.0;
 /// The most messages `Open all` searches for. A search for more is longer than a query may be.
 const MAX_SEARCHED: usize = 25;
 
 /// Who a card is from, and an event's title: 12px/16px bold, as an unread row's sender is.
-const NAME: TextStyle = TextStyle::new(Font::new(Family::Sans, 700), 12.0, 16.0);
+pub(super) const NAME: TextStyle = TextStyle::new(Font::new(Family::Sans, 700), 12.0, 16.0);
 /// The rest of a card: 12px/16px, as a row of the mail list is.
-const LINE: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 12.0, 16.0);
+pub(super) const LINE: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 12.0, 16.0);
 /// `Spam` or `Trash` on a card: 11px/16px.
 const FLAG: TextStyle = TextStyle::new(Font::new(Family::Sans, 600), 11.0, 16.0);
 

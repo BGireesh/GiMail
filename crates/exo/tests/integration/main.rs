@@ -4,6 +4,7 @@ mod support;
 
 mod achievements;
 mod agent;
+mod agent_acts;
 mod attachments;
 mod autocorrect;
 mod bulk;
