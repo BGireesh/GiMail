@@ -532,7 +532,7 @@ async fn pump(
     };
     let mark = Arc::new(chat::Mark::new());
     let mut messages = match store.chat_messages(&chat).await {
-        Ok(Some(messages)) => history(&messages, &made, asked_at, &mark),
+        Ok(Some(messages)) => history(&messages, &made, asked_at, &mark, clock.now().timestamp()),
         // Deleted since. The answer's message went with it, so there is nothing to end.
         Ok(None) => {
             ending.ended = true;
@@ -769,8 +769,14 @@ impl<T: Tools> Tools for Unmarked<T> {
 /// given them ([`chat::turns`]), without what the answers that failed said: what a failed answer
 /// had said by then is no part of what the chat came to. What it did before it failed is: an
 /// act of the chat's (`made`) was made whatever became of the answer, so a failed answer that
-/// made one is kept for the line about it, and says nothing else.
-fn history(messages: &[ChatMessage], made: &[Act], before: u32, mark: &chat::Mark) -> Vec<Message> {
+/// made one is kept for the line about it, as it stands at `now`, and says nothing else.
+fn history(
+    messages: &[ChatMessage],
+    made: &[Act],
+    before: u32,
+    mark: &chat::Mark,
+    now: Timestamp,
+) -> Vec<Message> {
     let kept: Vec<ChatMessage> = messages
         .iter()
         .cloned()
@@ -781,7 +787,7 @@ fn history(messages: &[ChatMessage], made: &[Act], before: u32, mark: &chat::Mar
             message
         })
         .collect();
-    chat::turns(&kept, made, before, mark)
+    chat::turns(&kept, made, before, mark, now)
 }
 
 /// Puts a running, empty answer in the store, after its question when that is new, in a new

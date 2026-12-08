@@ -790,15 +790,18 @@ impl Mail {
         }
         let (messages, cards) = (self.agent_messages(), &self.agent.cards);
         let acts = self.agent.acts.of(self.agent.chat.as_ref());
+        // The acts' cards are drawn as of now, and drawn again when one of them is due to
+        // say something else.
+        let now = self.agent_acts_now(acts);
         let mut shown = match self.agent_starting_again() {
             // The question being answered again is in the chat already. Until its new answer
             // is in the store, only the line that says a run is starting is added.
             Some(live) => {
-                let mut shown = chat::shown_with(messages, cards, acts, None);
+                let mut shown = chat::shown_with(messages, cards, acts, None, now);
                 shown.extend(chat::shown(&[], cards, Some(live)).pop());
                 shown
             }
-            None => chat::shown_with(messages, cards, acts, self.agent_live()),
+            None => chat::shown_with(messages, cards, acts, self.agent_live(), now),
         };
         // An answer's buttons send, and nothing can be sent here while a run of this page's is
         // under way: the answer before a question on its way into the store has none.

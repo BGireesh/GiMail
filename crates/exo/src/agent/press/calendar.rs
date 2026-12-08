@@ -56,12 +56,22 @@
 //! the act stays approved with that note and nothing carries it out later: a change made
 //! twice would be worse than one not made.
 //!
+//! Nothing ever ends such an act, so its note is believed only for
+//! `act_calendar::YES_SHOWS` after the yes, which is longer than a press may take to make
+//! its change. After that its card says that the change may not have been sent and to check
+//! the calendar, and a later turn is told that it may not have finished, in place of that it
+//! is being carried out. Nothing is written on the act for that: the card and the line are
+//! read as of a time, the page's own for the card ([`Mail::agent_acts_now`]), which also
+//! has the page drawn again when the time has come.
+//!
 //! The change is queued with the account's calendar by the same code as a change the user
 //! makes in the calendar (`calendar/proposed.rs`), to go at once, and its guests are told as
 //! they are then. The calendar's server may still refuse it. The queue reports a refusal as
 //! it does for a change made in the calendar, in a notice, and has nothing by which a refusal
 //! could be tied back to the act, so the act's note says only what is known: that the change
 //! was sent, and where a refusal would show. Nothing of an event is logged from here.
+
+use std::time::Duration;
 
 use exo_store::{AccountCalendar, Act, ActId, ActState, Store};
 use jiff::{Timestamp, tz::TimeZone};
@@ -77,6 +87,10 @@ use crate::{
         },
     },
 };
+
+/// How long after a card stops saying that its press is under way the page is drawn again: a
+/// frame drawn at that very moment would find it still saying so.
+const REDRAW_AFTER: Duration = Duration::from_millis(50);
 
 /// What an approved proposal is checked against, read off the frame.
 enum Read {
@@ -172,6 +186,27 @@ fn due(checked: Checked, yes: Timestamp, now: Timestamp) -> Option<Result<Read, 
 }
 
 impl Mail {
+    /// The time the cards of `acts`, the acts of the chat that shows, are drawn as of: now,
+    /// by the page's clock, which is the clock a press is timed by.
+    ///
+    /// The card of a proposal whose press is under way says so only for a while after the
+    /// yes (`act_calendar::shows_for`), and nothing else may happen at that moment to have
+    /// the page drawn. So when one of `acts` reads as under way, the page is asked to be
+    /// drawn again when the first of them stops, and its card then says what is so.
+    pub(in crate::agent) fn agent_acts_now(&self, acts: &[Act]) -> Timestamp {
+        let now = self.clock.now().timestamp();
+        let soonest = acts
+            .iter()
+            .filter_map(|act| act_calendar::shows_for(act, now))
+            .min();
+        if let Some(left) = soonest {
+            // Never negative, and a time that can't be told is drawn again at once.
+            let left = Duration::try_from(left).unwrap_or_default();
+            self.ctx.request_repaint_after(left + REDRAW_AFTER);
+        }
+        now
+    }
+
     /// Carries out `press` on `act`, a proposal to change the calendar, whose state the press
     /// has already moved.
     pub(in crate::agent) fn agent_press_calendar(

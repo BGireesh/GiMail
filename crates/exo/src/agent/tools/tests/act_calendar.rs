@@ -2940,3 +2940,192 @@ fn a_yes_is_too_old_to_carry_out_ninety_seconds_on() {
     assert_eq!(act_calendar::TOO_LATE, TOO_LATE);
     assert!(!act_calendar::unchecked(TOO_LATE));
 }
+
+/// The proposal to answer Thursday's call with yes, whose yes was given at `at(61)`, as the
+/// store has it at each of the two steps of a press under way: while the calendar is being
+/// checked, and with the change about to be made. With them, the call's key.
+async fn left_under_way() -> (String, Act, Act) {
+    let (account, toolbox, chat) = week().await;
+    let store = &account.store;
+    let call = key_on(&toolbox, THURSDAY, CALL).await;
+    let act = proposed(
+        &account,
+        &toolbox,
+        &chat,
+        "propose_rsvp",
+        json!({ "event_key": call, "day": THURSDAY, "response": "yes" }),
+        "Proposed answering Yes to the invitation.",
+    )
+    .await;
+    let approved = yes_pressed(store, &chat, &act, at(61)).await;
+    assert!(
+        act_calendar::checking(store, &act.id, at(61))
+            .await
+            .expect("the note is written")
+    );
+    let checking = newest(store, &chat).await;
+    assert!(
+        act_calendar::sending(store, &approved)
+            .await
+            .expect("the note is written")
+    );
+    let sending = newest(store, &chat).await;
+    assert_eq!(checking.note.as_deref(), Some(CHECKING));
+    assert_eq!(sending.note.as_deref(), Some(SENDING));
+    assert_eq!(checking.decided, Some(at(61)));
+    assert_eq!(sending.decided, Some(at(61)));
+    (call, checking, sending)
+}
+
+/// The line a later turn is given of the answer to the call with the key `call`, which
+/// `became` so.
+fn told_of_the_call(call: &str, became: &str) -> Option<String> {
+    Some(format!(
+        "Proposed: answer Yes to the event with key {call} on 2026-11-19 ({became})"
+    ))
+}
+
+#[tokio::test]
+async fn a_press_reads_as_under_way_for_two_minutes_after_the_yes_and_no_longer() {
+    let (call, checking, sending) = left_under_way().await;
+    let under_way = told_of_the_call(&call, "being carried out, its outcome isn't known yet");
+    let unfinished = told_of_the_call(&call, "may not have finished");
+    assert_eq!(act_calendar::YES_SHOWS, SignedDuration::from_secs(120));
+    assert!(
+        act_calendar::YES_SHOWS > act_calendar::YES_STARTS,
+        "a press that can still make its change never reads as one that may not have"
+    );
+
+    for (act, says) in [(&checking, CHECKING), (&sending, SENDING)] {
+        // Half a minute after the yes, at the last moment the change may be made, at the
+        // two minutes to the second, and by a clock that was set back since the yes.
+        for seconds in [0, 30, 89, 119, 120, -30] {
+            let now = after_yes(seconds);
+            let card = acts::card_at(act, now).expect("a card");
+            assert_eq!(card.status.as_deref(), Some(says), "{says} {seconds}");
+            assert!(card.buttons.is_empty(), "{says} {seconds}");
+            assert_eq!(acts::told_at(act, now), under_way, "{says} {seconds}");
+        }
+        // A second later nothing will carry it out any more: Email quit, its window was
+        // closed, or the tab that was pressed is gone. The card stops saying it is on its
+        // way and says where to look, with no button, and a later turn is no longer told
+        // that it is being carried out.
+        for seconds in [121, 122, 600, 86_400, 3 * 86_400] {
+            let now = after_yes(seconds);
+            let card = acts::card_at(act, now).expect("a card");
+            assert_eq!(card.status.as_deref(), Some(UNFINISHED), "{says} {seconds}");
+            assert!(
+                card.status
+                    .as_deref()
+                    .is_some_and(|status| status.contains("Check the calendar")),
+                "{says} {seconds}"
+            );
+            assert!(card.buttons.is_empty(), "{says} {seconds}");
+            assert_eq!(acts::told_at(act, now), unfinished, "{says} {seconds}");
+        }
+        // Past the two minutes by less than a second is past them.
+        let just_past = after_yes(120)
+            .checked_add(SignedDuration::from_millis(1))
+            .expect("a time");
+        assert_eq!(
+            acts::card_at(act, just_past)
+                .expect("a card")
+                .status
+                .as_deref(),
+            Some(UNFINISHED),
+            "{says}"
+        );
+        assert_eq!(acts::told_at(act, just_past), unfinished, "{says}");
+    }
+}
+
+#[tokio::test]
+async fn a_press_under_way_with_no_time_of_its_yes_may_not_have_finished() {
+    let (call, checking, sending) = left_under_way().await;
+    let unfinished = told_of_the_call(&call, "may not have finished");
+    for (act, says) in [(&checking, CHECKING), (&sending, SENDING)] {
+        // No record of when the yes was given: nothing says the press is young.
+        let mut undated = act.clone();
+        undated.decided = None;
+        for now in [at(61), after_yes(30), after_yes(600)] {
+            let card = acts::card_at(&undated, now).expect("a card");
+            assert_eq!(card.status.as_deref(), Some(UNFINISHED), "{says}");
+            assert!(card.buttons.is_empty(), "{says}");
+            assert_eq!(acts::told_at(&undated, now), unfinished, "{says}");
+            assert_eq!(act_calendar::shows_for(&undated, now), None, "{says}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_time_changes_what_the_card_of_a_press_under_way_says() {
+    let (call, checking, sending) = left_under_way().await;
+    // What stands otherwise reads the same whenever it is read.
+    let mut sent = sending.clone();
+    sent.note = Some(SENT.to_owned());
+    let mut failed = sending.clone();
+    failed.state = ActState::Failed;
+    failed.note = Some(TOO_LATE.to_owned());
+    let mut waits = checking.clone();
+    waits.state = ActState::Proposed;
+    waits.note = Some(UNCHECKED.to_owned());
+    for (act, status, became, buttons) in [
+        (&sent, SENT.to_owned(), "sent to the calendar", 0),
+        (
+            &failed,
+            format!("Failed: {TOO_LATE}"),
+            "failed, nothing was changed",
+            0,
+        ),
+        (&waits, UNCHECKED.to_owned(), "waiting", 2),
+    ] {
+        for seconds in [30, 121, 86_400] {
+            let now = after_yes(seconds);
+            let card = acts::card_at(act, now).expect("a card");
+            assert_eq!(card.status.as_deref(), Some(status.as_str()), "{seconds}");
+            assert_eq!(card.buttons.len(), buttons, "{status} {seconds}");
+            assert_eq!(
+                acts::told_at(act, now),
+                told_of_the_call(&call, became),
+                "{seconds}"
+            );
+            assert_eq!(act_calendar::shows_for(act, now), None, "{status}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_card_under_way_is_drawn_again_when_it_stops_saying_so() {
+    let (_, checking, sending) = left_under_way().await;
+    for act in [&checking, &sending] {
+        // How long the card goes on saying that the press is under way.
+        for (seconds, left) in [(0, 120), (30, 90), (119, 1), (120, 0)] {
+            assert_eq!(
+                act_calendar::shows_for(act, after_yes(seconds)),
+                Some(SignedDuration::from_secs(left)),
+                "{seconds}"
+            );
+        }
+        // Once it says so no more, nothing is left to wait for.
+        for seconds in [121, 600, 86_400] {
+            assert_eq!(
+                act_calendar::shows_for(act, after_yes(seconds)),
+                None,
+                "{seconds}"
+            );
+        }
+        // A clock set back since the yes waits the two minutes from now, and no longer.
+        assert_eq!(
+            act_calendar::shows_for(act, after_yes(-30)),
+            Some(act_calendar::YES_SHOWS)
+        );
+        // An act of another domain with the same words as its note is none of the calendar's.
+        let mut mail = act.clone();
+        mail.kind = "send".to_owned();
+        assert_eq!(act_calendar::shows_for(&mail, after_yes(30)), None);
+        // Nor is one the user hasn't said yes to.
+        let mut waits = act.clone();
+        waits.state = ActState::Proposed;
+        assert_eq!(act_calendar::shows_for(&waits, after_yes(30)), None);
+    }
+}

@@ -33,6 +33,7 @@ use exo_store::{
     Act, ActId, ActState, ChatId, MessageDetail, Mutation, NewAct, ReminderStatus, Store,
     ThreadDetail, ThreadId, labels,
 };
+use jiff::Timestamp;
 use serde_json::Value;
 
 use super::tools::{self, Toolbox, act_calendar, act_draft, act_mail};
@@ -489,25 +490,51 @@ pub(crate) async fn settle(toolbox: &Toolbox, act: &ActId, applied: &Result<(), 
     }
 }
 
-/// The card for `act`, from its domain module. `None` for an act of a kind this Email doesn't
-/// know, or whose payload its domain can't read: such an act draws nothing.
-pub(crate) fn card(act: &Act) -> Option<ActCard> {
+/// The card for `act` as it reads at `now`, from its domain module. `None` for an act of a
+/// kind this Email doesn't know, or whose payload its domain can't read: such an act draws
+/// nothing.
+///
+/// Only a proposal to change the calendar reads the time: its card says that its press is
+/// under way for a while after the yes and no longer (`act_calendar::YES_SHOWS`).
+pub(crate) fn card_at(act: &Act, now: Timestamp) -> Option<ActCard> {
     match Kind::parse(&act.kind)?.domain() {
         Domain::Mail => act_mail::card(act),
         Domain::Draft => act_draft::card(act),
-        Domain::Calendar => act_calendar::card(act),
+        Domain::Calendar => act_calendar::card(act, now),
     }
 }
 
-/// The line a later turn is given about `act`, from its domain module: `Email did: Starred 3
-/// threads.`, or what was proposed and what the user decided. `None` for an act there is
-/// nothing to tell of.
-pub(crate) fn told(act: &Act) -> Option<String> {
+/// The line a turn that starts at `now` is given about `act`, from its domain module: `Email
+/// did: Starred 3 threads.`, or what was proposed and what the user decided. `None` for an act
+/// there is nothing to tell of. Only a proposal to change the calendar reads the time, as for
+/// its card ([`card_at`]).
+pub(crate) fn told_at(act: &Act, now: Timestamp) -> Option<String> {
     match Kind::parse(&act.kind)?.domain() {
         Domain::Mail => act_mail::told(act),
         Domain::Draft => act_draft::told(act),
-        Domain::Calendar => act_calendar::told(act),
+        Domain::Calendar => act_calendar::told(act, now),
     }
+}
+
+/// The moment the tests that give no time read `act` at: when it was last decided, or when it
+/// was made if it never was. A press that is under way is then as young as it can be.
+#[cfg(test)]
+fn as_decided(act: &Act) -> Timestamp {
+    act.decided.unwrap_or(act.created)
+}
+
+/// The card for `act` as it read the moment it was last decided ([`card_at`]), for the tests
+/// of what doesn't change with time.
+#[cfg(test)]
+pub(crate) fn card(act: &Act) -> Option<ActCard> {
+    card_at(act, as_decided(act))
+}
+
+/// The line a later turn is given about `act`, as it read the moment it was last decided
+/// ([`told_at`]), for the tests of what doesn't change with time.
+#[cfg(test)]
+pub(crate) fn told(act: &Act) -> Option<String> {
+    told_at(act, as_decided(act))
 }
 
 #[cfg(test)]

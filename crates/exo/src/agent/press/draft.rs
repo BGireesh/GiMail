@@ -24,8 +24,12 @@
 //!   the mail for it, which the act records as its send starts ([`started`]). A draft keeps
 //!   the `Message-ID` it was made with, so a mail that the user sent from the composer, with
 //!   whatever they changed in it, is found the same way: the act of a send that Email never
-//!   held says that instead, and not that what its card shows was sent. Of two such acts for
-//!   one draft only the newest is looked at so, and the older is `Not sent`.
+//!   held says that instead, and not that what its card shows was sent. So does one whose
+//!   hold came off again with the draft still there: the user took the send back, the mail
+//!   server refused it, or the hold was never seen. The draft is the user's again from then
+//!   on, so the act's record that Email held it is taken back as its watch ends ([`unhold`]).
+//!   Of two such acts for one draft only the newest is looked at so, and the older is
+//!   `Not sent`.
 //! - `Open draft` and `Edit` close the Agent view and open the draft in the composer, a reply
 //!   in its thread and a new mail in the pane. `3` comes back to the chat.
 //! - `Discard draft` discards only a draft that is still as the agent wrote it and that no
@@ -58,6 +62,7 @@ use std::time::{Duration, Instant};
 
 use exo_store::{Act, ActId, ActState, SendFailure, Store, StoredDraft, ThreadId};
 use jiff::{SignedDuration, Timestamp};
+use serde_json::Value;
 
 use super::NOT_YET;
 use crate::{
@@ -318,7 +323,8 @@ async fn settle_left(
 
 /// Records that the send of the proposal `act` has started, now that its mail is held: first
 /// that Email itself held it ([`act_draft::held`]), which is what lets the act say `Sent` if
-/// the mail is only found later ([`settle`]), and then `Sending…` as its note.
+/// the mail is only found later ([`settle`]), and then `Sending…` as its note. The record is
+/// taken back if the hold comes off with the draft still there ([`unhold`]).
 async fn started(store: &Store, act: &Act, now: Timestamp) {
     let held = act_draft::held(act);
     if store.set_act_payload(&act.id, &held).await.is_err() {
@@ -615,12 +621,81 @@ fn outcome(became: Became, outlook: bool) -> (ActState, String) {
     }
 }
 
+/// Takes back the record that Email itself holds the mail of the proposal `id`
+/// ([`Written::held`], which [`started`] wrote): the hold is off and the draft is in the store
+/// again, where the user may change who it goes to or what it says and send it themself. A
+/// mail of this draft that is found sent later ([`settle`]) is then not said to be the one the
+/// card shows. Every other field of the act's payload is written back as it was read.
+///
+/// `Ok(true)` when the act, as the store has it afterwards, doesn't say that Email holds its
+/// mail, or needs no such word: one that is gone, or that something else has ended, whose
+/// payload is left alone. `Ok(false)` when the store kept the record all the same.
+async fn unhold(store: &Store, id: &ActId) -> exo_store::Result<bool> {
+    let Some(act) = store.act(id).await? else {
+        return Ok(true);
+    };
+    if act.state != ActState::Approved {
+        return Ok(true);
+    }
+    let mut payload = act.payload;
+    let Some(fields) = payload.as_object_mut() else {
+        return Ok(true);
+    };
+    if fields.get("held").and_then(Value::as_bool) != Some(true) {
+        return Ok(true);
+    }
+    fields.insert("held".to_owned(), Value::Bool(false));
+    store.set_act_payload(id, &payload).await?;
+    // Read back: the store keeps the payload it had when the new one is too long for it.
+    let held = store
+        .act(id)
+        .await?
+        .and_then(|act| act_draft::written(&act))
+        .is_some_and(|(_, written)| written.held);
+    Ok(!held)
+}
+
+/// Ends the proposal `id` whose send became `became`, which the look `look` showed: writes
+/// its state and its note ([`outcome`]), only on an act that still has the user's yes and no
+/// end. `Ok(true)` when the act was written.
+///
+/// A send that ends with its draft still in the store has lost its hold, so the act's record
+/// that Email held the mail is taken back first ([`unhold`]). For a send of which nothing can
+/// be told that must be written before the act is ended, since such an act is looked at again
+/// and would say `Sent` of a mail the user changed ([`settle_left`]): when it can't be, the
+/// act is left saying `Sending…`, to be watched again when the chat's acts are next read. The
+/// other ends are never looked at again, so they are written whether or not the record could
+/// be taken back.
+async fn end(
+    store: &Store,
+    id: &ActId,
+    look: Look,
+    became: Became,
+    outlook: bool,
+    now: Timestamp,
+) -> exo_store::Result<bool> {
+    if matches!(look, Look::Draft { .. }) {
+        match (unhold(store, id).await, became) {
+            (Ok(true), _) => {}
+            (Err(why), Became::Unknown) => return Err(why),
+            (Ok(false), Became::Unknown) => return Ok(false),
+            _ => log::warn!("agent: that a send's hold is off couldn't be written to the store"),
+        }
+    }
+    let (state, note) = outcome(became, outlook);
+    store
+        .move_act(id, &[ActState::Approved], state, Some(note.as_str()), now)
+        .await
+}
+
 /// Watches the send of the draft `draft` that the proposal `id` made, until the store shows
-/// what became of it, and writes that on the act: its state and its note. `thread` is the
+/// what became of it, and writes that on the act ([`end`]): its state and its note, and that
+/// Email holds its mail no longer when the draft is still there. `thread` is the
 /// thread the draft replies in and `rfc822` the `Message-ID` it goes out with, when the act
 /// knows them: they are how its sent mail is found. `Ok(true)` when the act was
 /// written, `Ok(false)` when there was nothing to write: the send is still held after every
-/// look, or the act has moved on or is gone.
+/// look, the act has moved on or is gone, or nothing can be told of the send and that its
+/// hold is off couldn't be recorded.
 ///
 /// Only an act that still has the user's yes and no end is written, so this never writes over
 /// what something else made of the act.
@@ -648,10 +723,7 @@ async fn watch(
             continue;
         };
         if let Some(became) = became(look, &mut seen, looked) {
-            let (state, note) = outcome(became, outlook);
-            return store
-                .move_act(id, &[ActState::Approved], state, Some(note.as_str()), now)
-                .await;
+            return end(store, id, look, became, outlook, now).await;
         }
     }
     Ok(false)
@@ -1840,14 +1912,15 @@ mod tests {
     }
 
     /// Has the mock file the reply to Lena under Sent as it went out, with the `Message-ID`
-    /// its draft was made with and with `text`, which is what the user may have changed.
-    async fn file_sent(server: &mock_servers::MockServer, text: &str) {
+    /// its draft was made with, to `to` and with `text`, which are what the user may have
+    /// changed.
+    async fn file_sent(server: &mock_servers::MockServer, to: &str, text: &str) {
         let mail = gmail::mime::Email {
             from: Some(gmail::mime::Mailbox::new(
                 "Maya Okafor",
                 "maya@brightmoor.co",
             )),
-            to: vec![gmail::mime::Mailbox::address("lena@ortizproperty.com")],
+            to: vec![gmail::mime::Mailbox::address(to)],
             subject: "Re: lease renewal".to_owned(),
             text: Some(text.to_owned()),
             message_id: Some(RFC822.to_owned()),
@@ -1928,7 +2001,8 @@ mod tests {
 
         // The mail server files the mail as sent, and the store fetches it. What went has
         // the draft's `Message-ID` whoever sent it, and here not the text that was proposed.
-        file_sent(&server, "Friday is out. Can we do Monday instead?").await;
+        let lena = "lena@ortizproperty.com";
+        file_sent(&server, lena, "Friday is out. Can we do Monday instead?").await;
         sync(&store).await;
         let went = store.draft_went(DRAFT, RFC822, None).await;
         assert_eq!(went.expect("the store is read"), Some(true));
@@ -1966,6 +2040,270 @@ mod tests {
             assert!(!told.contains("(sent)"), "{told}");
             assert!(!told.contains("Monday"), "nothing of the mail: {told}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the cards and the told lines say of a draft that went from the composer.
+    const BY_HAND: &str = "The draft was sent from Email, perhaps after changes";
+
+    /// A proposal to send the reply to Lena in a chat of its own, whose `Send` was pressed
+    /// and whose mail Email then held ([`started`]), as the store has it.
+    async fn held_send(store: &Store) -> Act {
+        let at = chat(store).await;
+        let wrote = act(store, &at, "draft", None, ActState::Done, None).await;
+        let pressed = act(
+            store,
+            &at,
+            "send",
+            Some(&wrote.id),
+            ActState::Approved,
+            None,
+        )
+        .await;
+        started(store, &pressed, noon()).await;
+        let sending = store.act(&pressed.id).await.expect("read").expect("there");
+        assert_eq!(sending.note.as_deref(), Some(SENDING));
+        assert!(says_held(&sending), "the act says that Email held its mail");
+        sending
+    }
+
+    /// Whether the proposal `act` says that Email itself held its mail.
+    fn says_held(act: &Act) -> bool {
+        act_draft::written(act).expect("a proposal").1.held
+    }
+
+    /// Saves the reply again as the user changed it in the composer: to the property's
+    /// office and not to Lena, saying something else, with the `Message-ID` it was made with.
+    async fn change(store: &Store) {
+        let mut changed = record();
+        changed.to = vec![exo_store::Address {
+            name: None,
+            email: "office@ortizproperty.com".to_owned(),
+        }];
+        changed.body = "<div>Friday is out. Can we do Monday instead?</div>".to_owned();
+        store
+            .save_draft(Draft {
+                id: DRAFT.to_owned(),
+                thread: None,
+                adopted: None,
+                record: changed,
+                raw: format!(
+                    "Message-ID: <{RFC822}>\r\nSubject: Re: lease renewal\r\n\r\nFriday is out."
+                ),
+                complete: true,
+                sending: false,
+            })
+            .await
+            .expect("the draft is saved");
+    }
+
+    /// Checks that the proposal `id` says its draft went from the composer, and nowhere that
+    /// the mail its card shows was sent.
+    async fn says_by_hand(store: &Store, id: &ActId) {
+        assert_eq!(
+            stands(store, id).await,
+            (ActState::Done, Some(BY_HAND.to_owned()))
+        );
+        let ended = store.act(id).await.expect("read").expect("there");
+        let card = act_draft::card(&ended).expect("a card");
+        assert_eq!(card.status.as_deref(), Some(BY_HAND));
+        assert_ne!(card.status.as_deref(), Some("Sent"));
+        let told = act_draft::told(&ended).expect("a line");
+        assert!(
+            told.ends_with("(the draft was sent by the user, possibly changed)"),
+            "{told}"
+        );
+        assert!(!told.contains("(sent)"), "{told}");
+        assert!(!told.contains("office@"), "nothing of the mail: {told}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_whose_hold_came_off_unseen_no_longer_says_that_email_held_it() {
+        let (store, dir) = store("hold-off-unseen").await;
+        save(&store).await;
+        let send = held_send(&store).await;
+        // The hold comes off before the watch has looked once: the draft is in Drafts again.
+        let hold = Timestamp::now() + jiff::SignedDuration::from_secs(600);
+        store.send_draft(DRAFT, hold).await.expect("held");
+        assert!(store.undo_send(DRAFT).await.expect("taken back"));
+
+        let rfc822 = Some(RFC822.to_owned());
+        let written = watch(&store, &send.id, DRAFT, None, rfc822, false, noon())
+            .await
+            .expect("it writes");
+        assert!(written);
+        // Nothing can be told of the send, as before.
+        assert_eq!(
+            stands(&store, &send.id).await,
+            (ActState::Failed, Some(UNFINISHED.to_owned()))
+        );
+        let failed = store.act(&send.id).await.expect("read").expect("there");
+        let told = act_draft::told(&failed).expect("a line");
+        assert!(told.contains("may not have finished"), "{told}");
+        // But the draft is the user's again, so the act no longer says that Email holds it,
+        // and everything else it recorded is as it was.
+        assert!(!says_held(&failed), "the hold is off");
+        let mut before = send.payload.clone();
+        before["held"] = json!(false);
+        assert_eq!(failed.payload, before);
+
+        // The user changes who the draft goes to and what it says, and sends it from the
+        // composer. Its mail has the `Message-ID` the act recorded, so the act is found to
+        // have gone, and says that the draft went and not that what its card shows did.
+        change(&store).await;
+        let late = after(600);
+        assert!(left(&failed, late));
+        let (_, asked) = act_draft::written(&failed).expect("a proposal");
+        let settled = settle(&store, &failed, Some(true), asked.held, late).await;
+        assert!(settled.expect("the act is written"));
+        says_by_hand(&store, &send.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_send_taken_back_then_changed_and_sent_by_hand_is_not_said_to_be_sent_as_shown() {
+        let (store, dir) = store("taken-back-changed").await;
+        save(&store).await;
+        let send = held_send(&store).await;
+        let hold = Timestamp::now() + jiff::SignedDuration::from_secs(600);
+        store.send_draft(DRAFT, hold).await.expect("held");
+        let watching = {
+            let (store, id) = (store.clone(), send.id.clone());
+            tokio::spawn(async move {
+                let rfc822 = Some(RFC822.to_owned());
+                watch(&store, &id, DRAFT, None, rfc822, false, noon()).await
+            })
+        };
+        tokio::time::sleep(LOOK * 2).await;
+        // The toast's `Undo`, which the watch sees after it saw the hold.
+        assert!(store.undo_send(DRAFT).await.expect("taken back"));
+        let written = watching.await.expect("the watch ends").expect("it writes");
+        assert!(written);
+        assert_eq!(
+            stands(&store, &send.id).await,
+            (ActState::Undone, Some(TOOK_BACK.to_owned()))
+        );
+        let back = store.act(&send.id).await.expect("read").expect("there");
+        assert!(!says_held(&back), "the hold is off");
+        let told = act_draft::told(&back).expect("a line");
+        assert!(
+            told.ends_with("(not sent: the user took it back)"),
+            "{told}"
+        );
+
+        // The user changes the draft and sends it themself. Whatever looks at the act again
+        // and finds its mail gone doesn't say that the mail the card shows was sent.
+        change(&store).await;
+        let (_, asked) = act_draft::written(&back).expect("a proposal");
+        let settled = settle(&store, &back, Some(true), asked.held, after(600)).await;
+        assert!(settled.expect("the act is written"));
+        says_by_hand(&store, &send.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn every_end_that_leaves_the_draft_there_takes_back_that_email_held_it() {
+        let (store, dir) = store("ends").await;
+        let there = draft(false, true);
+        let refused = Look::of(&stored(None, Some(SendFailure::TooLarge)));
+        for (look, became, held) in [
+            (there, Became::Unknown, false),
+            (there, Became::TakenBack, false),
+            (draft(false, false), Became::NotSent, false),
+            (refused, Became::Failed(SendFailure::TooLarge), false),
+            // The draft is gone: Email held it, and nobody can have changed it since.
+            (Look::Gone, Became::Unknown, true),
+            (Look::Discarded, Became::Discarded, true),
+            (Look::Sent, Became::Sent, true),
+        ] {
+            let send = held_send(&store).await;
+            let ended = end(&store, &send.id, look, became, false, noon()).await;
+            assert!(ended.expect("the act is written"), "{became:?}");
+            let read = store.act(&send.id).await.expect("read").expect("there");
+            assert_eq!(read.state, outcome(became, false).0, "{became:?}");
+            assert_eq!(says_held(&read), held, "{look:?} {became:?}");
+        }
+
+        // An act that something else has ended is left as it is, payload and all.
+        let send = held_send(&store).await;
+        let sent = store
+            .move_act(
+                &send.id,
+                &[ActState::Approved],
+                ActState::Done,
+                Some(SENT),
+                noon(),
+            )
+            .await
+            .expect("the act is moved");
+        assert!(sent);
+        let ended = end(&store, &send.id, there, Became::Unknown, false, noon()).await;
+        assert!(!ended.expect("nothing is written"));
+        let read = store.act(&send.id).await.expect("read").expect("there");
+        assert!(says_held(&read));
+        assert_eq!(
+            stands(&store, &send.id).await,
+            (ActState::Done, Some("Sent".to_owned()))
+        );
+        // One that is gone has nothing to take back.
+        let gone = ActId("0c1d2e3f4a5b6c7d".to_owned());
+        assert!(unhold(&store, &gone).await.expect("the store is read"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_left_send_whose_hold_came_off_says_only_that_its_draft_went() {
+        let (store, server, dir) = synced("hold-off-sent").await;
+        let late = after(600);
+        // Email held the mail, the hold came off with the draft still there, and the watch
+        // could tell nothing of the send.
+        let send = held_send(&store).await;
+        let unseen = draft(false, true);
+        let ended = end(&store, &send.id, unseen, Became::Unknown, false, noon()).await;
+        assert!(ended.expect("the act is written"));
+        let failed = store.act(&send.id).await.expect("read").expect("there");
+        assert_eq!(
+            (failed.state, failed.note.as_deref()),
+            (ActState::Failed, Some(UNFINISHED))
+        );
+        assert!(left(&failed, late));
+        let (_, asked) = act_draft::written(&failed).expect("a proposal");
+        assert!(!asked.held, "the hold is off");
+
+        // The user then sent the draft from the composer, to the office and not to Lena. The
+        // mail server files it as sent with the draft's `Message-ID`, and the store fetches it.
+        let office = "office@ortizproperty.com";
+        file_sent(&server, office, "Friday is out. Can we do Monday instead?").await;
+        sync(&store).await;
+        let settled = settle_left(&store, &failed, &asked, false, late).await;
+        assert!(settled.expect("the act is written"));
+        says_by_hand(&store, &send.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_send_email_held_and_watched_until_its_mail_is_stored_says_sent() {
+        let (store, server, dir) = synced("held-sent").await;
+        let send = held_send(&store).await;
+        // The hold ran out and the mail went as it was proposed: the draft's row is gone and
+        // its sent copy is in the store.
+        file_sent(&server, "lena@ortizproperty.com", "Friday works for me.").await;
+        sync(&store).await;
+        let rfc822 = Some(RFC822.to_owned());
+        let written = watch(&store, &send.id, DRAFT, None, rfc822, false, noon())
+            .await
+            .expect("it writes");
+        assert!(written);
+        assert_eq!(
+            stands(&store, &send.id).await,
+            (ActState::Done, Some("Sent".to_owned()))
+        );
+        let sent = store.act(&send.id).await.expect("read").expect("there");
+        assert!(says_held(&sent), "Email held it to the end");
+        let card = act_draft::card(&sent).expect("a card");
+        assert_eq!(card.status.as_deref(), Some("Sent"));
+        let told = act_draft::told(&sent).expect("a line");
+        assert!(told.ends_with("(sent)"), "{told}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

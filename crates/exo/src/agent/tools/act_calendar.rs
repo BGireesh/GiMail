@@ -51,7 +51,7 @@ use super::{
     Args, Class, Found, Outcome, STORE_FAILED, Toolbox, clean, one_line, parse_date, parse_time,
     rfc3339, schema, with_outcome,
 };
-use crate::agent::acts::{self, ActButton, ActCard, Kind, Press, Tone};
+use crate::agent::acts::{self, ActButton, ActCard, Domain, Kind, Press, Tone};
 use crate::calendar::proposed::{self, Changes, MAX_GUESTS, NewEvent};
 use crate::compose::recipients;
 
@@ -134,6 +134,13 @@ pub(crate) const TOO_LATE: &str = "Not done: Email took too long to start. Ask a
 /// page that isn't drawn takes no step, so a press may come to be carried out long after it
 /// was made, when the user has seen nothing happen and asked again.
 pub(crate) const YES_STARTS: SignedDuration = SignedDuration::from_secs(90);
+/// How long after the user's yes a proposal still reads as one whose press is under way
+/// ([`under_way`]), on its card and in what a later turn is told. It mirrors `YES_HOLDS` of
+/// `agent/press/draft.rs`, and is longer than [`YES_STARTS`], within which a press makes its
+/// change or fails, by the time the note of how it ended takes to be written. A proposal
+/// still noted as under way after that is one nothing will carry out any more: Email quit or
+/// its window was closed in the middle of the press, or the tab that was pressed is gone.
+pub(crate) const YES_SHOWS: SignedDuration = SignedDuration::from_secs(120);
 
 /// What a tool says when how a series repeats can't be read from the calendar's server.
 const SERIES_UNREAD: &str = "The calendar couldn't be reached to read how that series repeats, so a change to all of it can't be proposed now. Try again later, or leave `all` out for this one event.";
@@ -144,7 +151,8 @@ const SERIES_UNCOMPARED: &str = "That series repeats in a way that can't be chec
 /// change was sent nor that its press is under way ([`under_way`]). Nothing sends it again,
 /// since a change sent twice would be made twice, so the card says what the user can do. A
 /// press that is under way is never shown so: its change may still be made, and a user sent
-/// to ask again would get it twice.
+/// to ask again would get it twice. One noted as under way for longer than [`YES_SHOWS`] is
+/// under way no more, and is shown so.
 const UNFINISHED: &str = "May not have been sent. Check the calendar, and ask again if it wasn't.";
 /// What a card says of a proposal the user said no to, when its note says no more.
 const DECLINED: &str = "Not done";
@@ -1747,14 +1755,44 @@ fn handed_over(act: &Act) -> bool {
     act.note.as_deref() == Some(SENT)
 }
 
-/// The note of `act`, a proposal the user approved, when it says the press is under way: its
-/// event is being checked ([`checking`]) or its change is about to be made ([`sending`]). The
-/// press then ends within [`YES_STARTS`] of the yes or makes no change at all
-/// (`agent/press/calendar.rs`), unless Email quit in the middle of it.
-fn under_way(act: &Act) -> Option<&'static str> {
+/// The note of `act`, a proposal the user approved, when its press is under way at `now`: the
+/// note says its event is being checked ([`checking`]) or its change is about to be made
+/// ([`sending`]), and the yes is no older than [`YES_SHOWS`].
+///
+/// A press ends within [`YES_STARTS`] of the yes or makes no change at all
+/// (`agent/press/calendar.rs`), and then writes how it ended. So a note that still says under
+/// way once [`YES_SHOWS`] has passed is of a press that will never end: Email quit or its
+/// window was closed in the middle of it, or the tab that was pressed is gone. That one is
+/// not under way, and neither is one with no time of its yes, of which nothing says it is
+/// young. Both notes keep the time of the yes ([`sending`] writes it again as it was), so the
+/// time is counted from the yes and not from the last step. A clock set back since the yes
+/// makes the yes no older.
+fn under_way(act: &Act, now: Timestamp) -> Option<&'static str> {
+    let yes = act.decided?;
+    if now.duration_since(yes) > YES_SHOWS {
+        return None;
+    }
     [CHECKING, SENDING]
         .into_iter()
         .find(|note| act.note.as_deref() == Some(*note))
+}
+
+/// How long from `now` the card of `act` goes on saying that its press is under way, when it
+/// says so at `now`: what is left of [`YES_SHOWS`] since the yes. `None` for an act that
+/// isn't a proposal to change the calendar, that isn't approved, or whose press isn't under
+/// way ([`under_way`]).
+///
+/// The page that shows the card draws it again once this has passed
+/// (`agent/press/calendar.rs`): nothing else may happen then to have it drawn, and the card
+/// would go on saying what is no longer so.
+pub(crate) fn shows_for(act: &Act, now: Timestamp) -> Option<SignedDuration> {
+    let calendar = Kind::parse(&act.kind).map(Kind::domain) == Some(Domain::Calendar);
+    if !calendar || act.state != ActState::Approved {
+        return None;
+    }
+    under_way(act, now)?;
+    let since = now.duration_since(act.decided?);
+    Some((YES_SHOWS - since).min(YES_SHOWS))
 }
 
 /// Where a proposal stands, as its card says it, and whether it still has its buttons: only
@@ -1763,17 +1801,21 @@ fn under_way(act: &Act) -> Option<&'static str> {
 /// before pressing again, over its buttons. No other note is shown on a card that asks.
 ///
 /// One that was approved says that its change was sent only when its record says so. While
-/// its press is under way ([`under_way`]) it says just that, in the note's own words, and
-/// never to ask again: the change may still be made, and asked for again it would be made
-/// twice. Otherwise it says that it may not have been sent. A card is made from the act alone
-/// and is given no time, so one whose press Email quit in the middle of keeps saying that it
-/// is under way.
-fn standing(act: &Act) -> (Option<String>, bool) {
+/// its press is under way at `now` ([`under_way`]) it says just that, in the note's own
+/// words, and never to ask again: the change may still be made, and asked for again it would
+/// be made twice. Otherwise it says that it may not have been sent and to check the calendar
+/// ([`UNFINISHED`]). That is what one whose press Email quit in the middle of says too, once
+/// [`YES_SHOWS`] has passed since the yes: nothing will carry it out any more. Nothing is
+/// written on the act for that. Only what its card says changes.
+fn standing(act: &Act, now: Timestamp) -> (Option<String>, bool) {
     let note = act.note.clone().filter(|note| !note.trim().is_empty());
     match act.state {
         ActState::Proposed => (note.filter(|note| unchecked(note)), true),
         ActState::Approved if handed_over(act) => (Some(SENT.to_owned()), false),
-        ActState::Approved => (Some(under_way(act).unwrap_or(UNFINISHED).to_owned()), false),
+        ActState::Approved => (
+            Some(under_way(act, now).unwrap_or(UNFINISHED).to_owned()),
+            false,
+        ),
         ActState::Declined => (Some(note.unwrap_or_else(|| DECLINED.to_owned())), false),
         ActState::Failed => (
             Some(note.map_or_else(|| "Failed".to_owned(), |why| format!("Failed: {why}"))),
@@ -1801,10 +1843,12 @@ fn buttons(approve: &str, tone: Tone) -> Vec<ActButton> {
     ]
 }
 
-/// The card of `act`, when it is one of this module's and its payload can be read: what is
-/// proposed as a question, the event and what would change, and the two buttons for as long as
-/// the user hasn't decided. After that it says where the proposal stands and has no button.
-pub(crate) fn card(act: &Act) -> Option<ActCard> {
+/// The card of `act` as it reads at `now`, when it is one of this module's and its payload can
+/// be read: what is proposed as a question, the event and what would change, and the two
+/// buttons for as long as the user hasn't decided. After that it says where the proposal
+/// stands and has no button. The time is read only for how long a press reads as under way
+/// ([`standing`]).
+pub(crate) fn card(act: &Act, now: Timestamp) -> Option<ActCard> {
     let (title, lines, body, approve, tone) = match proposal(act)? {
         Proposal::Answer(answer) => {
             let word = answer_word(answer.status);
@@ -1945,7 +1989,7 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
             )
         }
     };
-    let (status, undecided) = standing(act);
+    let (status, undecided) = standing(act, now);
     Some(ActCard {
         id: act.id.clone(),
         title,
@@ -1980,19 +2024,20 @@ fn and_series(all: bool) -> &'static str {
     }
 }
 
-/// The line a later turn is given about `act`, when it is one of this module's: what kind of
-/// proposal it was, the key and day of its event, and where it stands, like `Proposed: delete
-/// the event with key … on 2026-11-19 (waiting)`.
+/// The line a turn that starts at `now` is given about `act`, when it is one of this
+/// module's: what kind of proposal it was, the key and day of its event, and where it stands,
+/// like `Proposed: delete the event with key … on 2026-11-19 (waiting)`.
 ///
 /// It is fed to the model as Email's own record, so it holds nothing anyone else wrote: no
 /// title, no place, no description, no name, no address of a guest, and not the note of an
 /// act that failed. The event is named by its key and its day, which the read tools take. It
 /// says `sent to the calendar` only of an act whose record says it was handed over
-/// ([`handed_over`]). Of one whose press is under way ([`under_way`]) it says that it is
-/// being carried out and that how it ends isn't known yet, so that a later turn neither
+/// ([`handed_over`]). Of one whose press is under way at `now` ([`under_way`]) it says that
+/// it is being carried out and that how it ends isn't known yet, so that a later turn neither
 /// reports it done nor proposes it again. Of any other that was approved and never said how
-/// it ended, it says that it may not have finished.
-pub(crate) fn told(act: &Act) -> Option<String> {
+/// it ended, it says that it may not have finished: so of one still noted as under way when
+/// [`YES_SHOWS`] has passed since its yes, which nothing will carry out any more.
+pub(crate) fn told(act: &Act, now: Timestamp) -> Option<String> {
     let event = |at: &At, all: bool| {
         format!(
             "the event with key {} on {}{}",
@@ -2018,7 +2063,7 @@ pub(crate) fn told(act: &Act) -> Option<String> {
     let became = match act.state {
         ActState::Proposed => "waiting",
         ActState::Approved if handed_over(act) => "sent to the calendar",
-        ActState::Approved if under_way(act).is_some() => {
+        ActState::Approved if under_way(act, now).is_some() => {
             "being carried out, its outcome isn't known yet"
         }
         ActState::Approved | ActState::Doing => "may not have finished",

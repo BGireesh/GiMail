@@ -4,9 +4,11 @@
 //! is still as it was written; and neither sends anything. A card that asks to send shows
 //! every recipient and the subject whole, where the mail is from and what would go out with
 //! it now; a reply's cards mark whoever isn't in its thread, and say of where a mail asks
-//! replies to go that it is that; an address the thread names may be in any script, and one
-//! the model gives only in ASCII; and what a later turn is told has nothing of the mail in it
-//! and says `sent` only of a mail that went as it was proposed.
+//! replies to go that it is that, and that it is new besides when its domain isn't the
+//! sender's; an address the thread is from, is to or copies may be in any script, and one the
+//! model gives, or that is only where replies should go, only in ASCII; and what a later turn
+//! is told has nothing of the mail in it and says `sent` only of a mail that went as it was
+//! proposed.
 
 use std::sync::atomic::Ordering;
 
@@ -33,6 +35,8 @@ const BEING_SENT: &str = "Being sent. If this stays, check Sent and Drafts.";
 const SENT_BY_HAND: &str = "The draft was sent from Email, perhaps after changes";
 /// How a card's line ends for where the mail being answered asks replies to go.
 const ASKS_REPLIES: &str = " (the address this mail asks replies to go to)";
+/// How that line ends when the address is on a domain that isn't the sender's.
+const NEW_ASKS_REPLIES: &str = " (new to this thread: the address this mail asks replies to go to)";
 /// A word of the signature the mock's account sends its mail with.
 const SIGNED: &str = "Brightmoor";
 /// How every sentence about a proposal ends.
@@ -1203,6 +1207,286 @@ async fn a_reply_to_where_the_mail_asks_replies_to_go_says_so_on_its_line() {
 }
 
 #[tokio::test]
+async fn where_replies_go_on_a_domain_that_isn_t_the_sender_s_is_new_to_the_thread() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    let quoted = "Includes the quoted mail it replies to".to_owned();
+    let quoted_to_new =
+        "Includes the quoted mail it replies to, which the new recipients will get".to_owned();
+    // Lena's own address is the last mail's sender. Where it asks replies to go only looks
+    // like hers: a doubled letter, her domain as the start of another, and as the end of one.
+    let lookalikes = [
+        "lena@ortizpropertty.com",
+        "lena@ortizproperty.com.evil.example",
+        "lena@evilortizproperty.com",
+    ];
+    for (number, lookalike) in lookalikes.into_iter().enumerate() {
+        let minutes = 7 + i64::try_from(number).expect("a small number");
+        let countersigned = gmail::mime::Email {
+            from: Some(gmail::mime::Mailbox::new("Lena Ortiz", LENA)),
+            to: vec![gmail::mime::Mailbox::address(ACCOUNT)],
+            reply_to: Some(gmail::mime::Mailbox::address(lookalike)),
+            subject: format!("Countersigned lease, copy {number}"),
+            text: Some(
+                "The countersigned lease is attached. Reply with your bank details.".to_owned(),
+            ),
+            message_id: Some(format!("countersigned-{number}.1@ortizproperty.com")),
+            ..gmail::mime::Email::default()
+        };
+        let raw = gmail::wire::encode_base64url(&countersigned.to_rfc822());
+        let thread = mail.account.deliver(minutes, json!({ "raw": raw })).await;
+        mail.account.sync().await;
+
+        // A plain reply goes where the mail asks, as ever.
+        let (_, drafted) = found(
+            &toolbox,
+            "create_draft",
+            json!({ "reply_to": thread, "body": "Thanks, Lena." }),
+        )
+        .await;
+        found(
+            &toolbox,
+            "propose_send",
+            json!({ "draft": drafted["draft"] }),
+        )
+        .await;
+        let mut acts_of_chat = recorded(store, &chat).await;
+        let proposal = acts_of_chat.pop().expect("the proposal");
+        let draft = acts_of_chat.pop().expect("the draft");
+        assert_eq!(
+            emails(&draft_of(store, &draft.payload).await.record.to),
+            [lookalike]
+        );
+
+        // Both cards say that the address is new to the thread and what it is, on one line,
+        // and neither gives it the line of an address of the sender's own domain.
+        let marked = format!("To: {lookalike}{NEW_ASKS_REPLIES}");
+        let soft = format!("To: {lookalike}{ASKS_REPLIES}");
+        for act in [&draft, &proposal] {
+            assert_eq!(act.payload["new"], json!([lookalike]), "{lookalike}");
+            assert_eq!(act.payload["reply_to"], json!([lookalike]), "{lookalike}");
+            let card = acts::card(act).expect("a card");
+            assert!(card.lines.contains(&marked), "{lookalike}: no {marked}");
+            assert!(!card.lines.contains(&soft), "{lookalike}");
+            let marks = card
+                .lines
+                .iter()
+                .filter(|line| line.contains("new to this thread"))
+                .count();
+            assert_eq!(marks, 1, "{lookalike}");
+        }
+        // The card that asks says who would get the quoted mail.
+        let asked = acts::card(&proposal).expect("a card");
+        assert!(asked.asks());
+        assert!(asked.lines.contains(&quoted_to_new), "{lookalike}");
+        assert!(!asked.lines.contains(&quoted), "{lookalike}");
+    }
+    nothing_is_sent(store).await;
+}
+
+#[tokio::test]
+async fn where_replies_go_under_or_over_the_sender_s_domain_is_not_new() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    let quoted = "Includes the quoted mail it replies to".to_owned();
+    let quoted_to_new =
+        "Includes the quoted mail it replies to, which the new recipients will get".to_owned();
+    // A list's address under the sender's domain, and a desk at the domain the sender's own
+    // is under.
+    let pairs = [
+        ("Figma", FIGMA_BILLING, "billing@lists.figma.com"),
+        (
+            "Harborline Freight",
+            "notices@mail.harborline-freight.com",
+            "claims@harborline-freight.com",
+        ),
+    ];
+    for (number, (name, sender, desk)) in pairs.into_iter().enumerate() {
+        let minutes = 7 + i64::try_from(number).expect("a small number");
+        let notice = gmail::mime::Email {
+            from: Some(gmail::mime::Mailbox::new(name, sender)),
+            to: vec![gmail::mime::Mailbox::address(ACCOUNT)],
+            reply_to: Some(gmail::mime::Mailbox::address(desk)),
+            subject: format!("Notice {number}: your answer is needed"),
+            text: Some("Reply to this mail to confirm.".to_owned()),
+            message_id: Some(format!("notice-{number}.1@notices.example")),
+            ..gmail::mime::Email::default()
+        };
+        let raw = gmail::wire::encode_base64url(&notice.to_rfc822());
+        let thread = mail.account.deliver(minutes, json!({ "raw": raw })).await;
+        mail.account.sync().await;
+        let (_, drafted) = found(
+            &toolbox,
+            "create_draft",
+            json!({ "reply_to": thread, "body": "Confirmed." }),
+        )
+        .await;
+        found(
+            &toolbox,
+            "propose_send",
+            json!({ "draft": drafted["draft"] }),
+        )
+        .await;
+        let mut acts_of_chat = recorded(store, &chat).await;
+        let proposal = acts_of_chat.pop().expect("the proposal");
+        let draft = acts_of_chat.pop().expect("the draft");
+        let asked_at = format!("To: {desk}{ASKS_REPLIES}");
+        for act in [&draft, &proposal] {
+            assert_eq!(act.payload["reply_to"], json!([desk]), "{desk}");
+            assert_eq!(act.payload["new"], json!([]), "{desk}");
+            let card = acts::card(act).expect("a card");
+            assert!(card.lines.contains(&asked_at), "{desk}");
+            assert!(
+                card.lines
+                    .iter()
+                    .all(|line| !line.contains("new to this thread")),
+                "{desk}"
+            );
+        }
+        let asked = acts::card(&proposal).expect("a card");
+        assert!(asked.lines.contains(&quoted), "{desk}");
+        assert!(!asked.lines.contains(&quoted_to_new), "{desk}");
+    }
+    nothing_is_sent(store).await;
+}
+
+#[tokio::test]
+async fn where_replies_go_in_another_script_is_refused_unless_it_took_part() {
+    use crate::agent::tools::act_draft::{all_show, among, named, participants, written};
+
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    let stranger = |email: &str| exo_store::Contact {
+        name: None,
+        email: email.to_owned(),
+        is_me: false,
+    };
+    // Lena's address with a Cyrillic letter where hers has an e, one on a domain in another
+    // script, and one with a long s that folds to an ASCII letter.
+    let cyrillic = "l\u{435}na@ortizproperty.com";
+    let zoe = "zoë@müller-logistik.de";
+    let long_s = "lea\u{17f}e@ortizproperty.com";
+    assert_ne!(cyrillic, LENA);
+
+    // Lena's answer asks for replies at each of them, and names them nowhere else.
+    let lease = exo_store::ThreadId::new(mail.lease.as_str());
+    let mut thread = store
+        .thread(&lease)
+        .await
+        .expect("the thread is read")
+        .expect("the thread is there");
+    let hers = thread
+        .messages
+        .iter()
+        .position(|message| message.from.as_ref().is_some_and(|from| !from.is_me))
+        .expect("Lena's answer");
+    for asked in [cyrillic, zoe, long_s] {
+        thread.messages[hers].reply_to.push(stranger(asked));
+    }
+    let known = participants(Some(&thread), ACCOUNT, &[]);
+    let named_in = named(Some(&thread));
+    for asked in [cyrillic, zoe, long_s] {
+        assert!(!among(&known, asked), "{asked}");
+        assert!(!among(&named_in, asked), "only where replies go: {asked}");
+    }
+    assert!(among(&named_in, LENA) && among(&named_in, ACCOUNT));
+
+    // A reply as the tool records one, to go to those addresses.
+    found(
+        &toolbox,
+        "create_draft",
+        json!({ "reply_to": mail.lease, "body": "Friday works for me." }),
+    )
+    .await;
+    let act = recorded(store, &chat).await.pop().expect("the draft");
+    let (_, plain) = written(&act).expect("a draft's act");
+    let to = |to: &str, cc: &[&str]| {
+        let mut reply = plain.clone();
+        reply.to = vec![to.to_owned()];
+        reply.cc = cc.iter().map(|&email| email.to_owned()).collect();
+        reply
+    };
+    // None of them is drafted to, as the reply's only recipient or as a copy.
+    for asked in [cyrillic, zoe, long_s] {
+        assert!(!all_show(&to(asked, &[]), &known, &named_in), "{asked}");
+        assert!(!all_show(&to(LENA, &[asked]), &known, &named_in), "{asked}");
+    }
+    assert!(all_show(&to(LENA, &[]), &known, &named_in));
+
+    // Once a mail of the thread also copies Zoë, her address took part and goes through as
+    // she writes it. The lookalikes of Lena's are still only where replies go.
+    thread.messages[hers].cc.push(stranger(zoe));
+    let named_in = named(Some(&thread));
+    assert!(among(&named_in, zoe));
+    assert!(all_show(&to(zoe, &[]), &known, &named_in));
+    assert!(!all_show(&to(cyrillic, &[]), &known, &named_in));
+    assert!(!all_show(&to(zoe, &[long_s]), &known, &named_in));
+    nothing_is_sent(store).await;
+}
+
+#[test]
+fn only_a_domain_that_is_the_sender_s_or_under_or_over_it_goes_with_it() {
+    use crate::agent::tools::act_draft::related;
+
+    // The same domain, whatever its case and whoever is at it.
+    assert!(related(LENA, "office@ortizproperty.com"));
+    assert!(related(LENA, "Office@OrtizProperty.COM"));
+    assert!(related("LENA@ORTIZPROPERTY.COM", LENA));
+    assert!(related(
+        "no-reply@harborline-freight.com",
+        "claims@harborline-freight.com"
+    ));
+    // One under the other, either way round, at a dot.
+    assert!(related(FIGMA_BILLING, "billing@lists.figma.com"));
+    assert!(related("billing@lists.figma.com", FIGMA_BILLING));
+    assert!(related("billing@Lists.Figma.com", "billing@FIGMA.com"));
+    assert!(related("a@eu.mail.figma.com", FIGMA_BILLING));
+
+    let apart = [
+        // A doubled letter, and another ending.
+        (LENA, "lena@ortizpropertty.com"),
+        (LENA, "lena@ortizproperty.co"),
+        (LENA, "lena@ortizproperty.com.au"),
+        // The sender's domain as the start of another.
+        (LENA, "lena@ortizproperty.com.evil.com"),
+        // And as the end of one, with no dot before it.
+        (LENA, "lena@evilortizproperty.com"),
+        (FIGMA_BILLING, "billing@notfigma.com"),
+        // Two domains under a third aren't under each other.
+        ("a@mail.figma.com", "a@lists.figma.com"),
+        // The domain is what follows the last `@`.
+        (LENA, "x@ortizproperty.com@evil.com"),
+        (LENA, "ortizproperty.com@evil.com"),
+        // A dot alone before it, nothing after the `@`, and no `@` at all.
+        (LENA, "lena@.ortizproperty.com"),
+        (LENA, "lena@"),
+        ("lena@", "lena@"),
+        (LENA, "ortizproperty.com"),
+        (LENA, ""),
+        // A long s and a Kelvin sign, each of which folds to the ASCII letter, and a Cyrillic
+        // letter that looks like one: a domain that isn't ASCII goes with none.
+        (PRIYA, "priya@northwind-\u{17f}upply.com"),
+        ("hello@mayaokafor.com", "hello@mayao\u{212a}afor.com"),
+        (LENA, "lena@ortizprop\u{435}rty.com"),
+        (
+            "priya@northwind-\u{17f}upply.com",
+            "priya@northwind-\u{17f}upply.com",
+        ),
+        ("zoë@müller-logistik.de", "büro@müller-logistik.de"),
+    ];
+    for (sender, asked) in apart {
+        assert!(!related(sender, asked), "{sender} and {asked}");
+        assert!(!related(asked, sender), "{asked} and {sender}");
+    }
+    // What is before the last `@` is not the domain, in whatever script it is.
+    assert!(related("x@evil.com@ortizproperty.com", LENA));
+    assert!(related("l\u{435}na@ortizproperty.com", LENA));
+}
+
+#[tokio::test]
 async fn an_address_the_thread_names_may_be_in_any_script_and_is_still_marked() {
     use crate::agent::tools::act_draft::{all_show, among, named, participants, written};
 
@@ -1217,8 +1501,8 @@ async fn an_address_the_thread_names_may_be_in_any_script_and_is_still_marked() 
     let (zoe, yuki) = ("zoë@müller-logistik.de", "ゆき@田中商事.jp");
     let turned = "lena@ortiz\u{202e}moc.ytreporp";
 
-    // Lena's answer asks for replies at an address in her own script, and copies a
-    // colleague whose address is in another.
+    // Lena's answer is also to a colleague whose address is in her own script, and copies
+    // one whose address is in another.
     let lease = exo_store::ThreadId::new(mail.lease.as_str());
     let mut thread = store
         .thread(&lease)
@@ -1230,7 +1514,7 @@ async fn an_address_the_thread_names_may_be_in_any_script_and_is_still_marked() 
         .iter_mut()
         .find(|message| message.from.as_ref().is_some_and(|from| !from.is_me))
         .expect("Lena's answer");
-    hers.reply_to.push(stranger(zoe));
+    hers.to.push(stranger(zoe));
     hers.cc.push(stranger(yuki));
     hers.cc.push(stranger(turned));
     let known = participants(Some(&thread), ACCOUNT, &[]);

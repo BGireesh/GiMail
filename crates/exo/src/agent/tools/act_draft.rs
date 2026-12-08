@@ -20,11 +20,15 @@
 //! address it likes there. A plain reply goes to where the mail it answers asks replies to go,
 //! so that address, when the thread doesn't know it otherwise, is marked with what it is
 //! (`To: billing@lists.figma.com (the address this mail asks replies to go to)`) and not as
-//! new.
+//! new, but only when its domain is the domain of who the mail is from, or one of the two is
+//! under the other ([`related`]). On any other domain it is new as well, and its line ends
+//! with both ([`NEW_ASKS_REPLIES`]): where replies go is the one thing the sender of the last
+//! mail alone decides, so an address there that only looks like theirs gets no quieter a line
+//! than any stranger.
 //!
-//! An address that a mail of the thread names anywhere ([`named`]) may be in any script, as
-//! its owner writes it. One that the thread names nowhere, which only the model gave, must be
-//! ASCII ([`shows`]).
+//! An address that a mail of the thread is from, is to or copies ([`named`]) may be in any
+//! script, as its owner writes it. Any other must be ASCII ([`shows`]): one that only the
+//! model gave, and one that the thread names only as where replies should go.
 //!
 //! Neither tool sends anything. A mail goes out only when the user presses `Send` on the
 //! card, which `agent/press/draft.rs` carries out, and only if the draft is still the one the
@@ -81,8 +85,12 @@ const NO_TEXT: &str =
 /// How a card's line of a reply's recipient who isn't in its thread ends.
 const NEW: &str = " (new to this thread)";
 /// How a card's line of a reply's recipient ends when the thread doesn't know them and they
-/// are where the mail being answered asks replies to go.
+/// are where the mail being answered asks replies to go, on a domain that goes with its
+/// sender's ([`related`]).
 const ASKS_REPLIES: &str = " (the address this mail asks replies to go to)";
+/// How that line ends when the address is on a domain that doesn't go with the sender's: it
+/// is new to the thread like any stranger, and the card says what it is besides.
+const NEW_ASKS_REPLIES: &str = " (new to this thread: the address this mail asks replies to go to)";
 /// What a card that asks to send a reply says of the quote it carries.
 const QUOTED: &str = "Includes the quoted mail it replies to";
 /// What it says of the quote instead when someone the reply goes to isn't in its thread.
@@ -244,11 +252,12 @@ pub(crate) struct Written {
     pub bcc: Vec<String>,
     /// Those of a reply's recipients its thread doesn't know ([`participants`]): neither the
     /// user, nor anyone who wrote in the thread, nor anyone the user wrote to in it. They get
-    /// the thread's quoted mail. Where the mail being answered asks replies to go is not
-    /// among them ([`Written::reply_to`]).
+    /// the thread's quoted mail. Where the mail being answered asks replies to go is among
+    /// them unless its domain goes with the domain of who that mail is from ([`related`]).
     pub new: Vec<String>,
-    /// Those of a reply's recipients its thread doesn't know either, and that the mail being
-    /// answered asks replies to go to.
+    /// Those of a reply's recipients its thread doesn't know that the mail being answered
+    /// asks replies to go to. One of them on a domain that doesn't go with the sender's is in
+    /// [`Written::new`] too. In an act an earlier Email recorded, none of them is.
     pub reply_to: Vec<String>,
     /// Whether Email itself held the mail to be sent for this proposal: set once its `Send`
     /// has handed the draft to the composer's send ([`held`]). A mail that is found sent
@@ -385,18 +394,19 @@ impl Written {
     /// However many there are, every one has a line and none is cut. The line of someone a
     /// reply goes to who isn't in its thread ends with [`NEW`], and that of where the mail
     /// being answered asks replies to go, when the thread doesn't know it otherwise, with
-    /// [`ASKS_REPLIES`].
+    /// [`ASKS_REPLIES`], or with [`NEW_ASKS_REPLIES`] when it is new as well.
     fn lines(&self) -> Vec<String> {
         [("To", &self.to), ("Cc", &self.cc), ("Bcc", &self.bcc)]
             .into_iter()
             .flat_map(|(label, list)| {
                 list.iter().map(move |address| {
-                    let mark = if self.new.contains(address) {
-                        NEW
-                    } else if self.reply_to.contains(address) {
-                        ASKS_REPLIES
-                    } else {
-                        ""
+                    let new = self.new.contains(address);
+                    let asked = self.reply_to.contains(address);
+                    let mark = match (new, asked) {
+                        (true, true) => NEW_ASKS_REPLIES,
+                        (true, false) => NEW,
+                        (false, true) => ASKS_REPLIES,
+                        (false, false) => "",
                     };
                     format!("{label}: {address}{mark}")
                 })
@@ -407,7 +417,8 @@ impl Written {
     /// The lines of a card that asks to send it: the address it is from, every recipient
     /// ([`Written::lines`]), the whole subject, and what it carries besides its text. A reply
     /// that goes to someone new to its thread says that they get the quoted mail. Where the
-    /// mail being answered asks replies to go is not new for that.
+    /// mail being answered asks replies to go is new for that unless its domain goes with
+    /// the sender's ([`Written::new`]).
     fn asked_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.from.is_empty() {
@@ -479,10 +490,11 @@ fn unseen(character: char) -> bool {
 }
 
 /// Whether the address `email` shows on a card as it is written. One that is `in_thread`,
-/// the user's own or one that a mail of the thread a reply is in names anywhere ([`named`]),
-/// may be in any script, as long as it has no blank, no control character and nothing that
-/// doesn't show ([`unseen`]). Any other, which only the model gave, must be ASCII with no
-/// blank and no control character.
+/// the user's own or one that a mail of the thread a reply is in is from, is to or copies
+/// ([`named`]), may be in any script, as long as it has no blank, no control character and
+/// nothing that doesn't show ([`unseen`]). Any other, which only the model gave or which the
+/// thread names only as where replies should go, must be ASCII with no blank and no control
+/// character.
 ///
 /// Being in the thread says nothing of whether the thread knows the address
 /// ([`participants`]): one that only someone else's mail names is still marked on the cards.
@@ -533,13 +545,18 @@ pub(super) fn participants(
     known
 }
 
-/// Every address that a mail of `thread` names: who each mail is from, is to, copies and asks
-/// replies to go to. These are the addresses a reply in the thread may go to in whatever
-/// script they are written ([`shows`]). It is not who the thread knows ([`participants`]).
+/// Every address that a mail of `thread` names as taking part: who each mail is from, is to
+/// and copies. These are the addresses a reply in the thread may go to in whatever script
+/// they are written ([`shows`]). It is not who the thread knows ([`participants`]).
+///
+/// Where a mail asks replies to go is not among them. A sender writes that as they like and
+/// nobody else of the thread ever sees it, so an address the thread names there and nowhere
+/// else must be ASCII like one the model gave: a letter of another script that looks like
+/// one of the sender's own address can't then pass as theirs.
 pub(super) fn named(thread: Option<&ThreadDetail>) -> Vec<String> {
     let mut named = Vec::new();
     for message in thread.into_iter().flat_map(|thread| &thread.messages) {
-        let lists = [&message.to, &message.cc, &message.reply_to];
+        let lists = [&message.to, &message.cc];
         let everyone = message.from.iter().chain(lists.into_iter().flatten());
         named.extend(everyone.map(|contact| contact.email.clone()));
     }
@@ -548,7 +565,8 @@ pub(super) fn named(thread: Option<&ThreadDetail>) -> Vec<String> {
 
 /// Whether every address of `recorded`, who it is from and everyone it goes to, shows on a
 /// card as it is written ([`shows`]). `known` are the user's own addresses and the thread's
-/// ([`participants`]), and `named` every address a mail of the thread names ([`named`]).
+/// ([`participants`]), and `named` every address a mail of the thread is from, is to or copies
+/// ([`named`]).
 pub(super) fn all_show(recorded: &Written, known: &[String], named: &[String]) -> bool {
     let shown = |email: &String| shows(email, among(known, email) || among(named, email));
     let mut everyone = recorded.to.iter().chain(&recorded.cc).chain(&recorded.bcc);
@@ -559,6 +577,39 @@ pub(super) fn all_show(recorded: &Written, known: &[String], named: &[String]) -
 /// as one of them does is not.
 pub(super) fn among(known: &[String], email: &str) -> bool {
     known.iter().any(|one| recipients::same_address(one, email))
+}
+
+/// The domain of the address `email`, which is what follows its last `@`, when it has one
+/// that is all ASCII. A domain with any other letter is never compared: one may look like an
+/// ASCII letter, and some fold to one.
+fn domain(email: &str) -> Option<&str> {
+    let (_, domain) = email.rsplit_once('@')?;
+    (!domain.is_empty() && domain.is_ascii()).then_some(domain)
+}
+
+/// Whether the domains of the addresses `one` and `other` go together: they are the same,
+/// whatever their case, or one is under the other (`lists.figma.com` and `figma.com`). A
+/// domain that only starts as the other does (`figma.com.evil.example`) or only ends as it
+/// does (`notfigma.com`) doesn't go with it, and neither does one that isn't ASCII
+/// ([`domain`]).
+///
+/// This is what lets where a mail asks replies to go be shown as that alone, and not as new
+/// to the thread: only an address of the sender's own domain is.
+pub(super) fn related(one: &str, other: &str) -> bool {
+    let (Some(one), Some(other)) = (domain(one), domain(other)) else {
+        return false;
+    };
+    // `inner` is `outer` with at least one more label in front of it.
+    let under = |inner: &str, outer: &str| {
+        let Some(cut) = inner.len().checked_sub(outer.len()) else {
+            return false;
+        };
+        let Some((front, back)) = inner.split_at_checked(cut) else {
+            return false;
+        };
+        front.len() > 1 && front.ends_with('.') && back.eq_ignore_ascii_case(outer)
+    };
+    one.eq_ignore_ascii_case(other) || under(one, other) || under(other, one)
 }
 
 /// What `act` recorded, when it is an act of this module's whose payload can be read: its
@@ -751,14 +802,29 @@ async fn create_draft(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     let thread = replied.as_ref().map(|(thread, _)| thread);
     let known = participants(thread, toolbox.me(), &aliases);
     let named = named(thread);
-    // Where the mail being answered asks replies to go, which is where a plain reply goes.
-    let asks: Vec<String> = replied
-        .as_ref()
-        .map(|(thread, at)| {
-            let asked = &thread.messages[*at].reply_to;
-            asked.iter().map(|contact| contact.email.clone()).collect()
-        })
-        .unwrap_or_default();
+    // Where the mail being answered asks replies to go, which is where a plain reply goes,
+    // and those of them on a domain that goes with the domain of who that mail is from. Its
+    // sender alone writes where replies go, so only the latter are taken as theirs.
+    let (asks, vouched): (Vec<String>, Vec<String>) = match &replied {
+        Some((thread, at)) => {
+            let answered = &thread.messages[*at];
+            let asks: Vec<String> = answered
+                .reply_to
+                .iter()
+                .map(|contact| contact.email.clone())
+                .collect();
+            let vouched = match &answered.from {
+                Some(from) => asks
+                    .iter()
+                    .filter(|email| related(&from.email, email.as_str()))
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            (asks, vouched)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
     // The draft is built in one go, with no wait while the composer's editor holds its body.
     let drafted = {
         let writer = Writer {
@@ -783,14 +849,25 @@ async fn create_draft(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     };
     let (draft, signature) = (drafted.draft, drafted.signature);
     // Who a reply goes to that its thread doesn't know: they get its quoted mail, so both
-    // cards say who they are. Where the mail asks replies to go is said as that.
+    // cards say who they are. Where the mail asks replies to go is said as that, and is new
+    // besides unless its domain goes with the sender's.
     let (reply_to, new): (Vec<String>, Vec<String>) = if draft.thread.is_some() {
         let record = &draft.record;
         let everyone = record.to.iter().chain(&record.cc).chain(&record.bcc);
-        everyone
+        let strangers: Vec<String> = everyone
             .filter(|address| !among(&known, &address.email))
             .map(|address| address.email.clone())
-            .partition(|email| among(&asks, email))
+            .collect();
+        let reply_to: Vec<String> = strangers
+            .iter()
+            .filter(|email| among(&asks, email.as_str()))
+            .cloned()
+            .collect();
+        let new: Vec<String> = strangers
+            .into_iter()
+            .filter(|email| !among(&vouched, email))
+            .collect();
+        (reply_to, new)
     } else {
         (Vec::new(), Vec::new())
     };
@@ -828,7 +905,8 @@ async fn create_draft(toolbox: &Toolbox, arguments: &Value) -> Outcome {
         return Err(TOO_MANY.to_owned());
     }
     // A reply's recipients are the thread's, which a mail's sender wrote, in whatever script
-    // they write. One that wouldn't show on the card as it is written is not drafted to.
+    // they write. One that wouldn't show on the card as it is written is not drafted to, and
+    // neither is one in another script that the thread names only as where replies should go.
     if !all_show(&recorded, &known, &named) {
         return Err(ODD_ADDRESS.to_owned());
     }
