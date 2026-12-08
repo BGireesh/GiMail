@@ -42,8 +42,10 @@ const HIDDEN: &str =
 const ZONE_CHANGED: &str = "Your time zone changed since this was proposed. Ask again.";
 /// The note of a proposal that was just approved, while its event is read again.
 const CHECKING: &str = "Checking the calendar…";
-/// What a card says of a proposal whose press is being carried out.
-const IN_FLIGHT: &str = "Checking the calendar… If this stays, it may not have been sent: check the calendar, and ask again if it wasn't.";
+/// The note of a proposal whose event was checked and whose change is about to be made.
+const SENDING: &str = "Sending to the calendar…";
+/// What a card says of a proposal whose press came to be carried out too late.
+const TOO_LATE: &str = "Not done: Email took too long to start. Ask again.";
 /// What a card says of a proposal that was approved and never said how it ended.
 const UNFINISHED: &str = "May not have been sent. Check the calendar, and ask again if it wasn't.";
 /// The note of a proposal whose change was handed to the calendar.
@@ -1769,11 +1771,15 @@ async fn a_proposal_whose_check_could_not_be_made_can_be_pressed_again() {
     assert_eq!(checked.state, ActState::Approved);
     assert_eq!(checked.note.as_deref(), Some(CHECKING));
     let card = acts::card(&checked).expect("a card");
-    assert_eq!(card.status.as_deref(), Some(IN_FLIGHT));
+    assert_eq!(card.status.as_deref(), Some(CHECKING));
     assert_ne!(card.status.as_deref(), Some(UNFINISHED));
     assert!(card.buttons.is_empty(), "a press under way has no button");
-    // Nothing says yet that it was sent, so a later turn isn't told so.
-    assert_eq!(acts::told(&checked), unfinished);
+    // Nothing says yet that it was sent, so a later turn isn't told so, nor that it may
+    // not have finished: it is under way.
+    let under_way = Some(format!(
+        "Proposed: answer Yes to the event with key {call} on 2026-11-19 (being carried out, its outcome isn't known yet)"
+    ));
+    assert_eq!(acts::told(&checked), under_way);
     // The check can't be made this time either: put back, the card has its reason and its
     // buttons again, and nothing of the note between.
     let moved = store
@@ -2663,4 +2669,274 @@ async fn an_all_day_event_of_several_days_shows_its_whole_range_and_its_year() {
         acts::card(&made).expect("a card").lines[1],
         "Thu, Dec 31, 2026, 9:00 PM – Fri, Jan 1, 2027, 1:30 AM"
     );
+}
+
+/// `seconds` after the yes of the tests of a press under way, which is given at `at(61)`.
+fn after_yes(seconds: i64) -> Timestamp {
+    at(61)
+        .checked_add(SignedDuration::from_secs(seconds))
+        .expect("a time")
+}
+
+/// Presses `Yes` on the proposal `act` at `now`, as the page does: the one write that only a
+/// proposal the user hasn't decided takes, which writes no note. The act as the press is
+/// handed it.
+async fn yes_pressed(store: &Store, chat: &ChatId, act: &Act, now: Timestamp) -> Act {
+    let moved = store
+        .move_act(
+            &act.id,
+            &[ActState::Proposed],
+            ActState::Approved,
+            None,
+            now,
+        )
+        .await
+        .expect("the act moves");
+    assert!(moved);
+    let approved = recorded(store, chat)
+        .await
+        .into_iter()
+        .find(|other| other.id == act.id)
+        .expect("the act is there");
+    assert_eq!(approved.decided, Some(now));
+    approved
+}
+
+#[tokio::test]
+async fn a_press_under_way_never_sends_the_user_to_ask_again() {
+    let (account, toolbox, chat) = week().await;
+    let store = &account.store;
+    let call = key_on(&toolbox, THURSDAY, CALL).await;
+    let act = proposed(
+        &account,
+        &toolbox,
+        &chat,
+        "propose_rsvp",
+        json!({ "event_key": call, "day": THURSDAY, "response": "yes" }),
+        "Proposed answering Yes to the invitation.",
+    )
+    .await;
+    let approved = yes_pressed(store, &chat, &act, at(61)).await;
+    let under_way = Some(format!(
+        "Proposed: answer Yes to the event with key {call} on 2026-11-19 (being carried out, its outcome isn't known yet)"
+    ));
+
+    // The calendar is being checked, and then the change is about to be made on a frame of
+    // the page that was pressed. The account's other tab shows the same card all the while.
+    assert!(
+        act_calendar::checking(store, &act.id, at(61))
+            .await
+            .expect("the note is written")
+    );
+    let checking = newest(store, &chat).await;
+    assert!(
+        act_calendar::sending(store, &approved)
+            .await
+            .expect("the note is written")
+    );
+    let sending = newest(store, &chat).await;
+    assert_eq!(sending.state, ActState::Approved);
+    assert_eq!(sending.decided, Some(at(61)), "the yes is as old as it was");
+    for (shown, says) in [(&checking, CHECKING), (&sending, SENDING)] {
+        let card = acts::card(shown).expect("a card");
+        assert_eq!(card.status.as_deref(), Some(says));
+        assert!(card.buttons.is_empty(), "a press under way has no button");
+        // The change may still be made: a user who asked again now would get it twice.
+        let status = card.status.expect("a status").to_lowercase();
+        for word in ["ask again", "may not", "if this stays", "wasn't"] {
+            assert!(!status.contains(word), "{says}: {word}");
+        }
+        // And the model isn't told that it may not have finished, which would have it
+        // propose the same again, nor that it was sent.
+        assert_eq!(acts::told(shown), under_way, "{says}");
+    }
+    nothing_is_queued(store).await;
+
+    // Only an approved act whose record says neither that it is under way nor that it was
+    // sent is one that may not have been: here one that an older Email left with the
+    // sentence it showed for a press under way.
+    let mut left = sending.clone();
+    for note in [
+        None,
+        Some(UNCHECKED),
+        Some(
+            "Checking the calendar… If this stays, it may not have been sent: check the calendar, and ask again if it wasn't.",
+        ),
+        Some("Checking the calendar… "),
+        Some("x Sending to the calendar…"),
+    ] {
+        left.note = note.map(str::to_owned);
+        let card = acts::card(&left).expect("a card");
+        assert_eq!(card.status.as_deref(), Some(UNFINISHED), "{note:?}");
+        assert_eq!(
+            acts::told(&left),
+            Some(format!(
+                "Proposed: answer Yes to the event with key {call} on 2026-11-19 (may not have finished)"
+            )),
+            "{note:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_the_press_a_proposal_still_belongs_to_notes_it_as_sending() {
+    let (account, toolbox, chat) = week().await;
+    let store = &account.store;
+    let call = key_on(&toolbox, THURSDAY, CALL).await;
+    let arguments = json!({ "event_key": call, "day": THURSDAY, "response": "yes" });
+    let said = "Proposed answering Yes to the invitation.";
+
+    // Turned down in the account's other tab before this press gets to it: the press finds
+    // it isn't approved, which stops it, and nothing is written on it.
+    let act = proposed(
+        &account,
+        &toolbox,
+        &chat,
+        "propose_rsvp",
+        arguments.clone(),
+        said,
+    )
+    .await;
+    let moved = store
+        .move_act(
+            &act.id,
+            &[ActState::Proposed],
+            ActState::Declined,
+            Some("Not done"),
+            at(61),
+        )
+        .await
+        .expect("the act moves");
+    assert!(moved);
+    let declined = newest(store, &chat).await;
+    assert!(
+        !act_calendar::checking(store, &act.id, at(62))
+            .await
+            .expect("the store answers"),
+        "it isn't approved"
+    );
+    assert!(
+        !act_calendar::sending(store, &declined)
+            .await
+            .expect("the store answers")
+    );
+    let after = newest(store, &chat).await;
+    assert_eq!(after.state, ActState::Declined);
+    assert_eq!(after.note.as_deref(), Some("Not done"));
+    assert_eq!(after.decided, Some(at(61)));
+
+    // Approved, and not yet noted as being checked: its note isn't this press's, so it
+    // isn't taken.
+    let act = proposed(
+        &account,
+        &toolbox,
+        &chat,
+        "propose_rsvp",
+        arguments.clone(),
+        said,
+    )
+    .await;
+    let approved = yes_pressed(store, &chat, &act, at(61)).await;
+    assert!(
+        !act_calendar::sending(store, &approved)
+            .await
+            .expect("the store answers")
+    );
+    assert_eq!(newest(store, &chat).await.note, None);
+    // Noted, it is taken, once: the note is then no longer the one a press takes it by.
+    assert!(
+        act_calendar::checking(store, &act.id, at(61))
+            .await
+            .expect("the note is written")
+    );
+    assert!(
+        act_calendar::sending(store, &approved)
+            .await
+            .expect("the note is written")
+    );
+    assert!(
+        !act_calendar::sending(store, &approved)
+            .await
+            .expect("the store answers"),
+        "it was taken already"
+    );
+    assert_eq!(newest(store, &chat).await.note.as_deref(), Some(SENDING));
+    // Its change was sent. A press that comes to it after that doesn't write over that.
+    store
+        .move_act(
+            &act.id,
+            &[ActState::Approved],
+            ActState::Approved,
+            Some(SENT),
+            at(61),
+        )
+        .await
+        .expect("the note is written");
+    assert!(
+        !act_calendar::sending(store, &approved)
+            .await
+            .expect("the store answers")
+    );
+    assert_eq!(newest(store, &chat).await.note.as_deref(), Some(SENT));
+
+    // Put back by a press that couldn't check, and pressed again later: the yes is another
+    // one, so the first press, were it still on its way, doesn't take the proposal.
+    let act = proposed(&account, &toolbox, &chat, "propose_rsvp", arguments, said).await;
+    let first = yes_pressed(store, &chat, &act, at(61)).await;
+    assert!(
+        act_calendar::checking(store, &act.id, at(61))
+            .await
+            .expect("the note is written")
+    );
+    let moved = store
+        .move_act(
+            &act.id,
+            &[ActState::Approved],
+            ActState::Proposed,
+            Some(UNCHECKED),
+            at(62),
+        )
+        .await
+        .expect("the act moves back");
+    assert!(moved);
+    let back = newest(store, &chat).await;
+    let second = yes_pressed(store, &chat, &back, at(64)).await;
+    assert!(
+        act_calendar::checking(store, &act.id, at(64))
+            .await
+            .expect("the note is written")
+    );
+    assert!(
+        !act_calendar::sending(store, &first)
+            .await
+            .expect("the store answers"),
+        "the yes of the first press is gone"
+    );
+    assert_eq!(newest(store, &chat).await.note.as_deref(), Some(CHECKING));
+    assert!(
+        act_calendar::sending(store, &second)
+            .await
+            .expect("the note is written")
+    );
+    let taken = newest(store, &chat).await;
+    assert_eq!(taken.note.as_deref(), Some(SENDING));
+    assert_eq!(taken.decided, Some(at(64)));
+    nothing_is_queued(store).await;
+}
+
+#[test]
+fn a_yes_is_too_old_to_carry_out_ninety_seconds_on() {
+    assert_eq!(act_calendar::YES_STARTS, SignedDuration::from_secs(90));
+    for seconds in [0, 1, 45, 89] {
+        assert!(!act_calendar::late(at(61), after_yes(seconds)), "{seconds}");
+    }
+    for seconds in [90, 91, 120, 3_600, 86_400] {
+        assert!(act_calendar::late(at(61), after_yes(seconds)), "{seconds}");
+    }
+    // A clock that was set back makes no yes too old.
+    assert!(!act_calendar::late(at(61), after_yes(-30)));
+    // What the card of one that was too late says: Email's own sentence, and not one of a
+    // check that couldn't be made, so the proposal fails and isn't put back to press again.
+    assert_eq!(act_calendar::TOO_LATE, TOO_LATE);
+    assert!(!act_calendar::unchecked(TOO_LATE));
 }

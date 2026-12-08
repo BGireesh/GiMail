@@ -3,9 +3,10 @@
 //! what it isn't sure of; `propose_send` records a proposal for a draft of its own chat that
 //! is still as it was written; and neither sends anything. A card that asks to send shows
 //! every recipient and the subject whole, where the mail is from and what would go out with
-//! it now; a reply's cards mark whoever isn't in its thread; an address of the thread may be in
-//! any script, and one the model gives only in ASCII; and what a later turn is told has
-//! nothing of the mail in it and says `sent` only of a mail that went.
+//! it now; a reply's cards mark whoever isn't in its thread, and say of where a mail asks
+//! replies to go that it is that; an address the thread names may be in any script, and one
+//! the model gives only in ASCII; and what a later turn is told has nothing of the mail in it
+//! and says `sent` only of a mail that went as it was proposed.
 
 use std::sync::atomic::Ordering;
 
@@ -24,8 +25,14 @@ const LENA: &str = "lena@ortizproperty.com";
 const PRIYA: &str = "priya@northwind-supply.com";
 /// What a reply to Figma says.
 const REPLY: &str = "Hi,\n\nPlease keep us at 12 seats for the renewal.\n\nThanks,\nMaya";
-/// What a proposal's card says when the user said yes and its act says no more.
+/// What a proposal's act notes when its send ended and nothing says what became of it.
 const UNFINISHED_SEND: &str = "May not have finished. Check Sent and Drafts.";
+/// What a proposal's card says when the user said yes and nothing is written on its act yet.
+const BEING_SENT: &str = "Being sent. If this stays, check Sent and Drafts.";
+/// What a proposal's act notes once the user sent its draft themself.
+const SENT_BY_HAND: &str = "The draft was sent from Email, perhaps after changes";
+/// How a card's line ends for where the mail being answered asks replies to go.
+const ASKS_REPLIES: &str = " (the address this mail asks replies to go to)";
 /// A word of the signature the mock's account sends its mail with.
 const SIGNED: &str = "Brightmoor";
 /// How every sentence about a proposal ends.
@@ -1081,6 +1088,204 @@ async fn an_address_only_someone_else_s_mail_names_is_new_to_the_thread() {
 }
 
 #[tokio::test]
+async fn a_reply_to_where_the_mail_asks_replies_to_go_says_so_on_its_line() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    let desk = "claims@harborline-freight.com";
+    // A notice sent from an address nobody reads, which asks for replies at the claims desk.
+    let notice = gmail::mime::Email {
+        from: Some(gmail::mime::Mailbox::new(
+            "Harborline Freight",
+            "no-reply@harborline-freight.com",
+        )),
+        to: vec![gmail::mime::Mailbox::address(ACCOUNT)],
+        reply_to: Some(gmail::mime::Mailbox::address(desk)),
+        subject: "Claim 4417 needs your answer".to_owned(),
+        text: Some("Reply to this mail with the number of pallets that arrived wet.".to_owned()),
+        message_id: Some("claim-4417.1@harborline-freight.com".to_owned()),
+        ..gmail::mime::Email::default()
+    };
+    let raw = gmail::wire::encode_base64url(&notice.to_rfc822());
+    let claim = mail.account.deliver(7, json!({ "raw": raw })).await;
+    mail.account.sync().await;
+    let quoted = "Includes the quoted mail it replies to".to_owned();
+    let quoted_to_new =
+        "Includes the quoted mail it replies to, which the new recipients will get".to_owned();
+    let asked_at = format!("To: {desk}{ASKS_REPLIES}");
+
+    // A plain reply goes to the desk. The thread doesn't know the desk, and the cards say
+    // what it is, not that it is new. That alone doesn't change what is said of the quote.
+    let (_, drafted) = found(
+        &toolbox,
+        "create_draft",
+        json!({ "reply_to": claim, "body": "Six pallets arrived wet." }),
+    )
+    .await;
+    assert_eq!(
+        drafted["did"],
+        json!(format!("Drafted a reply to {desk}. It is not sent."))
+    );
+    found(
+        &toolbox,
+        "propose_send",
+        json!({ "draft": drafted["draft"] }),
+    )
+    .await;
+    let mut acts_of_chat = recorded(store, &chat).await;
+    let proposal = acts_of_chat.pop().expect("the proposal");
+    let draft = acts_of_chat.pop().expect("the draft");
+    assert_eq!(
+        emails(&draft_of(store, &draft.payload).await.record.to),
+        [desk]
+    );
+    for act in [&draft, &proposal] {
+        assert_eq!(act.payload["reply_to"], json!([desk]));
+        assert_eq!(act.payload["new"], json!([]));
+        let card = acts::card(act).expect("a card");
+        assert!(card.lines.contains(&asked_at), "{}", card.lines.len());
+        assert!(
+            card.lines
+                .iter()
+                .all(|line| !line.contains("new to this thread"))
+        );
+        let line = acts::told(act).expect("a line");
+        assert!(!line.contains("harborline"), "{line}");
+    }
+    let asked = acts::card(&proposal).expect("a card");
+    assert!(asked.lines.contains(&quoted));
+    assert!(!asked.lines.contains(&quoted_to_new));
+
+    // Someone the model adds is new all the same, and is who gets the quoted mail.
+    let (_, drafted) = found(
+        &toolbox,
+        "create_draft",
+        json!({ "reply_to": claim, "body": "Six pallets arrived wet.", "cc": [PRIYA] }),
+    )
+    .await;
+    found(
+        &toolbox,
+        "propose_send",
+        json!({ "draft": drafted["draft"] }),
+    )
+    .await;
+    let proposal = recorded(store, &chat).await.pop().expect("the proposal");
+    assert_eq!(proposal.payload["reply_to"], json!([desk]));
+    assert_eq!(proposal.payload["new"], json!([PRIYA]));
+    let asked = acts::card(&proposal).expect("a card");
+    assert!(asked.lines.contains(&asked_at));
+    assert!(
+        asked
+            .lines
+            .contains(&format!("Cc: {PRIYA} (new to this thread)"))
+    );
+    assert!(asked.lines.contains(&quoted_to_new));
+
+    // Where a mail asks replies to go is said only of the mail being answered and only of an
+    // address the thread doesn't know. Lena wrote in her thread, so her line says no more.
+    found(
+        &toolbox,
+        "create_draft",
+        json!({ "reply_to": mail.lease, "body": "Friday works for me.", "cc": [desk] }),
+    )
+    .await;
+    let act = recorded(store, &chat).await.pop().expect("the draft");
+    assert_eq!(act.payload["reply_to"], json!([]));
+    assert_eq!(act.payload["new"], json!([desk]));
+    assert_eq!(
+        acts::card(&act).expect("a card").lines,
+        [
+            format!("To: {LENA}"),
+            format!("Cc: {desk} (new to this thread)")
+        ]
+    );
+    nothing_is_sent(store).await;
+}
+
+#[tokio::test]
+async fn an_address_the_thread_names_may_be_in_any_script_and_is_still_marked() {
+    use crate::agent::tools::act_draft::{all_show, among, named, participants, written};
+
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    let stranger = |email: &str| exo_store::Contact {
+        name: None,
+        email: email.to_owned(),
+        is_me: false,
+    };
+    let (zoe, yuki) = ("zoë@müller-logistik.de", "ゆき@田中商事.jp");
+    let turned = "lena@ortiz\u{202e}moc.ytreporp";
+
+    // Lena's answer asks for replies at an address in her own script, and copies a
+    // colleague whose address is in another.
+    let lease = exo_store::ThreadId::new(mail.lease.as_str());
+    let mut thread = store
+        .thread(&lease)
+        .await
+        .expect("the thread is read")
+        .expect("the thread is there");
+    let hers = thread
+        .messages
+        .iter_mut()
+        .find(|message| message.from.as_ref().is_some_and(|from| !from.is_me))
+        .expect("Lena's answer");
+    hers.reply_to.push(stranger(zoe));
+    hers.cc.push(stranger(yuki));
+    hers.cc.push(stranger(turned));
+    let known = participants(Some(&thread), ACCOUNT, &[]);
+    let named = named(Some(&thread));
+    for theirs in [zoe, yuki, turned] {
+        assert!(!among(&known, theirs), "still new to the thread: {theirs}");
+        assert!(among(&named, theirs), "{theirs}");
+    }
+    assert!(among(&named, LENA) && among(&named, ACCOUNT));
+    assert!(!among(&named, "blind@evil.example"));
+
+    // A reply as the tool records one, to go to those addresses.
+    found(
+        &toolbox,
+        "create_draft",
+        json!({ "reply_to": mail.lease, "body": "Friday works for me." }),
+    )
+    .await;
+    let act = recorded(store, &chat).await.pop().expect("the draft");
+    let (_, plain) = written(&act).expect("a draft's act");
+    let to = |to: &str, cc: &[&str]| {
+        let mut reply = plain.clone();
+        reply.to = vec![to.to_owned()];
+        reply.cc = cc.iter().map(|&email| email.to_owned()).collect();
+        reply
+    };
+    // What the thread names goes through in its own script.
+    assert!(all_show(&to(zoe, &[yuki]), &known, &named));
+    assert!(all_show(&to(LENA, &[PRIYA]), &known, &named));
+    // By who the thread knows alone, which is all that was asked before, it was refused.
+    assert!(!all_show(&to(zoe, &[]), &known, &[]));
+    // What the thread names nowhere must be ASCII: the model gave it.
+    assert!(!all_show(&to(LENA, &["дмитрий@почта.рф"]), &known, &named));
+    // An address that only looks like one the thread names is not that one: a long s, and
+    // a Kelvin sign, each of which folds to the ASCII letter.
+    assert!(!all_show(
+        &to("lena@ortizproperty.com", &["zoë@müller-logi\u{17f}tik.de"]),
+        &known,
+        &named
+    ));
+    assert!(!all_show(
+        &to("lena@ortizproperty.com", &["zoë@müller-logisti\u{212a}.de"]),
+        &known,
+        &named
+    ));
+    // And one that turns the text around doesn't show as written, wherever it is named.
+    assert!(!all_show(&to(turned, &[]), &known, &named));
+    assert!(!all_show(&to(LENA, &[turned]), &known, &named));
+    // Nor does the address a mail is from, when it isn't one of the user's own.
+    let mut forged = to(LENA, &[]);
+    forged.from = "maya@brightmoor.\u{441}o".to_owned();
+    assert!(!all_show(&forged, &known, &named));
+}
+
+#[tokio::test]
 async fn a_send_card_shows_the_signature_the_mail_would_go_out_with_now() {
     let mail = mailbox().await;
     let store = &mail.account.store;
@@ -1256,10 +1461,14 @@ async fn a_send_is_said_to_be_sent_only_once_its_act_says_so() {
         (acts::told(&act).expect("a line"), card.status)
     };
 
-    // The user said yes and nothing says what became of it: the app quit, say.
+    // The user said yes a moment ago, in this page or the account's other one, and nothing
+    // is written on the act yet. The card doesn't say that it may have failed, which for a
+    // minute and a half it hasn't, nor `Sending…`, which it isn't if Email quit.
     propose().await;
     let (line, status) = moved(ActState::Proposed, ActState::Approved, None).await;
-    assert_eq!(status.as_deref(), Some(UNFINISHED_SEND));
+    assert_eq!(status.as_deref(), Some(BEING_SENT));
+    assert_ne!(status.as_deref(), Some(UNFINISHED_SEND));
+    assert_ne!(status.as_deref(), Some("Sending…"));
     assert!(line.contains("may not have finished"), "{line}");
     assert!(!line.contains("(sent)"), "{line}");
     // Held for undo.
@@ -1312,6 +1521,19 @@ async fn a_send_is_said_to_be_sent_only_once_its_act_says_so() {
     assert!(!line.contains("(sent)"), "{line}");
     assert!(!line.contains("couldn't be"), "{line}");
     // The draft can be proposed again after each of those.
+    propose().await;
+
+    // The user said yes, the press was never carried out, and later the draft's mail was
+    // found sent: the user sent it from the composer, perhaps changed. Neither the card nor
+    // the line says that what the card shows was sent.
+    moved(ActState::Proposed, ActState::Approved, None).await;
+    let (line, status) = moved(ActState::Approved, ActState::Done, Some(SENT_BY_HAND)).await;
+    assert_eq!(status.as_deref(), Some(SENT_BY_HAND));
+    assert_eq!(
+        line,
+        told("the draft was sent by the user, possibly changed")
+    );
+    assert!(!line.contains("(sent)"), "{line}");
     propose().await;
 
     // Nothing a later turn is told has a word of the mail or of who it is to, and the

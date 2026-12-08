@@ -235,6 +235,38 @@ fn yes_pressed_twice_answers_once() {
 }
 
 #[test]
+fn a_yes_carried_out_too_late_answers_nothing_and_fails() {
+    let (mut app, stand_ins) = with_an_answer_proposed("agent-calendar-rsvp-late");
+    // The press is taken on the frame of the click, and carried out on later frames: the
+    // act is moved, then the calendar's server asked, each off the frame.
+    app.click_now(button(&app, "act-0-approve"));
+    // No frame comes for ten minutes, as for a tab that isn't shown. The user, who saw
+    // nothing happen, may have asked again elsewhere by now.
+    let later = mock_servers::Config::default()
+        .now
+        .checked_add(jiff::SignedDuration::from_mins(10))
+        .expect("in range");
+    app.set_now(later);
+    // Drawn again, the page doesn't answer the invitation: the yes is too old.
+    wait_for_cards(
+        &mut app,
+        &[
+            "act: Answer Yes to this invitation? | Failed: Not done: Email took too long to start. Ask again. | ",
+        ],
+    );
+    app.settle();
+    assert_eq!(acts(&app), [("rsvp".to_owned(), "failed".to_owned())]);
+    assert_eq!(app.mail().agent_button("act-0-approve"), None);
+    app.wait(1.0);
+    assert_eq!(
+        my_answer(&the_event(&app, CALL)).as_deref(),
+        Some("needsAction"),
+        "nothing went to the calendar"
+    );
+    assert_eq!(stand_ins.started(), 1, "pressing asks the agent nothing");
+}
+
+#[test]
 fn dont_leaves_the_invitation_unanswered() {
     let (mut app, stand_ins) = with_an_answer_proposed("agent-calendar-rsvp-decline");
     app.click(button(&app, "act-0-decline"));

@@ -122,20 +122,30 @@ pub(crate) const SENT: &str = "Sent to the calendar. If it is refused, Email say
 /// calendar's server ([`checking`]). It is Email's own and says nothing of how the press
 /// ended.
 pub(crate) const CHECKING: &str = "Checking the calendar…";
+/// The note of a proposal whose event was checked and whose change is about to be made, on
+/// the next frame of the page that was pressed ([`sending`]). It is Email's own and says
+/// nothing of how the press ended either.
+pub(crate) const SENDING: &str = "Sending to the calendar…";
+/// What a card says of a proposal whose press came to be carried out too long after the yes
+/// ([`late`]). Nothing was changed, and the proposal has failed.
+pub(crate) const TOO_LATE: &str = "Not done: Email took too long to start. Ask again.";
+/// How long after the user's yes the press may still make the change. It mirrors
+/// `YES_STARTS` of `agent/press/draft.rs`, the 90 seconds within which a send may start: a
+/// page that isn't drawn takes no step, so a press may come to be carried out long after it
+/// was made, when the user has seen nothing happen and asked again.
+pub(crate) const YES_STARTS: SignedDuration = SignedDuration::from_secs(90);
 
 /// What a tool says when how a series repeats can't be read from the calendar's server.
 const SERIES_UNREAD: &str = "The calendar couldn't be reached to read how that series repeats, so a change to all of it can't be proposed now. Try again later, or leave `all` out for this one event.";
 /// What a tool says of a series whose rule can't be compared at the press.
 const SERIES_UNCOMPARED: &str = "That series repeats in a way that can't be checked here, so a change to all of it isn't available: the user can make it in the calendar. Leave `all` out for this one event.";
 
-/// What a card says of a proposal that was approved and never said how it ended: Email quit,
-/// or its window closed, between the yes and the change. Nothing sends it again, since a
-/// change sent twice would be made twice, so the card says what the user can do.
+/// What a card says of a proposal that was approved and whose record says neither that its
+/// change was sent nor that its press is under way ([`under_way`]). Nothing sends it again,
+/// since a change sent twice would be made twice, so the card says what the user can do. A
+/// press that is under way is never shown so: its change may still be made, and a user sent
+/// to ask again would get it twice.
 const UNFINISHED: &str = "May not have been sent. Check the calendar, and ask again if it wasn't.";
-/// What a card says of a proposal whose press is being carried out ([`CHECKING`]). The act's
-/// record can't tell a check under way from one that Email quit in the middle of, so the
-/// sentence says what to do if it never goes away.
-const IN_FLIGHT: &str = "Checking the calendar… If this stays, it may not have been sent: check the calendar, and ask again if it wasn't.";
 /// What a card says of a proposal the user said no to, when its note says no more.
 const DECLINED: &str = "Not done";
 /// The line that says a change is to a whole series.
@@ -287,6 +297,48 @@ pub(crate) async fn checking(store: &Store, id: &ActId, now: Timestamp) -> exo_s
             ActState::Approved,
             Some(CHECKING),
             now,
+        )
+        .await
+}
+
+/// Whether a yes given at `yes` is too old at `now` for its change to be made
+/// ([`YES_STARTS`]). The page that was pressed asks this on the frame that would make the
+/// change, by its own clock.
+pub(crate) fn late(yes: Timestamp, now: Timestamp) -> bool {
+    now.duration_since(yes) >= YES_STARTS
+}
+
+/// Notes on the proposal `act`, whose event has been checked, that its change is about to be
+/// made ([`SENDING`]), and says whether it did: only while the proposal is still this
+/// press's. `act` is the proposal as the press was handed it, just approved.
+///
+/// The store is read again for that. The proposal must still be approved, with the note this
+/// press wrote ([`checking`]) and the yes this press was made by: one that is gone, that
+/// ended otherwise meanwhile, or that was put back and pressed again is another press's or
+/// nobody's, and nothing is written on it. The note is written in one write that only an
+/// approved act takes, and leaves the time of the yes as it was.
+///
+/// # Errors
+/// On database failures.
+pub(crate) async fn sending(store: &Store, act: &Act) -> exo_store::Result<bool> {
+    let Some(yes) = act.decided else {
+        return Ok(false);
+    };
+    let stands = store.act(&act.id).await?.is_some_and(|stored| {
+        stored.state == ActState::Approved
+            && stored.note.as_deref() == Some(CHECKING)
+            && stored.decided == Some(yes)
+    });
+    if !stands {
+        return Ok(false);
+    }
+    store
+        .move_act(
+            &act.id,
+            &[ActState::Approved],
+            ActState::Approved,
+            Some(SENDING),
+            yes,
         )
         .await
 }
@@ -1690,15 +1742,19 @@ fn guests_counted(count: usize) -> String {
 /// Whether the record of `act`, a proposal the user approved, says its change was handed to
 /// the calendar: its note is the one the press writes once the change is queued. Any other
 /// note is from before the change (that of a press that couldn't check, which the yes after
-/// it leaves in place, or [`CHECKING`]), and says nothing of the change.
+/// it leaves in place, [`CHECKING`] or [`SENDING`]), and says nothing of the change.
 fn handed_over(act: &Act) -> bool {
     act.note.as_deref() == Some(SENT)
 }
 
-/// Whether the record of `act`, a proposal the user approved, says its event is being checked
-/// ([`checking`]): the press is under way, unless Email quit in the middle of it.
-fn being_checked(act: &Act) -> bool {
-    act.note.as_deref() == Some(CHECKING)
+/// The note of `act`, a proposal the user approved, when it says the press is under way: its
+/// event is being checked ([`checking`]) or its change is about to be made ([`sending`]). The
+/// press then ends within [`YES_STARTS`] of the yes or makes no change at all
+/// (`agent/press/calendar.rs`), unless Email quit in the middle of it.
+fn under_way(act: &Act) -> Option<&'static str> {
+    [CHECKING, SENDING]
+        .into_iter()
+        .find(|note| act.note.as_deref() == Some(*note))
 }
 
 /// Where a proposal stands, as its card says it, and whether it still has its buttons: only
@@ -1706,16 +1762,18 @@ fn being_checked(act: &Act) -> bool {
 /// couldn't check its event ([`unchecked`]) and put it back: then it says why and what to do
 /// before pressing again, over its buttons. No other note is shown on a card that asks.
 ///
-/// One that was approved says that its change was sent only when its record says so, that
-/// the calendar is being checked while its press is under way ([`being_checked`]), and
-/// otherwise that it may not have been sent.
+/// One that was approved says that its change was sent only when its record says so. While
+/// its press is under way ([`under_way`]) it says just that, in the note's own words, and
+/// never to ask again: the change may still be made, and asked for again it would be made
+/// twice. Otherwise it says that it may not have been sent. A card is made from the act alone
+/// and is given no time, so one whose press Email quit in the middle of keeps saying that it
+/// is under way.
 fn standing(act: &Act) -> (Option<String>, bool) {
     let note = act.note.clone().filter(|note| !note.trim().is_empty());
     match act.state {
         ActState::Proposed => (note.filter(|note| unchecked(note)), true),
         ActState::Approved if handed_over(act) => (Some(SENT.to_owned()), false),
-        ActState::Approved if being_checked(act) => (Some(IN_FLIGHT.to_owned()), false),
-        ActState::Approved => (Some(UNFINISHED.to_owned()), false),
+        ActState::Approved => (Some(under_way(act).unwrap_or(UNFINISHED).to_owned()), false),
         ActState::Declined => (Some(note.unwrap_or_else(|| DECLINED.to_owned())), false),
         ActState::Failed => (
             Some(note.map_or_else(|| "Failed".to_owned(), |why| format!("Failed: {why}"))),
@@ -1930,8 +1988,10 @@ fn and_series(all: bool) -> &'static str {
 /// title, no place, no description, no name, no address of a guest, and not the note of an
 /// act that failed. The event is named by its key and its day, which the read tools take. It
 /// says `sent to the calendar` only of an act whose record says it was handed over
-/// ([`handed_over`]), and of one that was approved and never said how it ended, that it may
-/// not have finished.
+/// ([`handed_over`]). Of one whose press is under way ([`under_way`]) it says that it is
+/// being carried out and that how it ends isn't known yet, so that a later turn neither
+/// reports it done nor proposes it again. Of any other that was approved and never said how
+/// it ended, it says that it may not have finished.
 pub(crate) fn told(act: &Act) -> Option<String> {
     let event = |at: &At, all: bool| {
         format!(
@@ -1958,6 +2018,9 @@ pub(crate) fn told(act: &Act) -> Option<String> {
     let became = match act.state {
         ActState::Proposed => "waiting",
         ActState::Approved if handed_over(act) => "sent to the calendar",
+        ActState::Approved if under_way(act).is_some() => {
+            "being carried out, its outcome isn't known yet"
+        }
         ActState::Approved | ActState::Doing => "may not have finished",
         ActState::Declined => "declined",
         ActState::Failed => "failed, nothing was changed",

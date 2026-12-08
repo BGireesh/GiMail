@@ -3,7 +3,8 @@
 //! card and a draft on Gmail and sends nothing; `Discard draft` takes the draft off Gmail and
 //! `Open draft` opens it in the composer; a proposal to send shows a card and sends nothing
 //! until `Send` is pressed, which sends once, held for undo as any send is, and says `Sent`
-//! only once the mail has gone; a send the user takes back says so; a send that was held when
+//! only once the mail has gone; a `Send` that is carried out too long after it was pressed
+//! sends nothing and says so; a send the user takes back says so; a send that was held when
 //! Email quit is watched again; `Don't send` and an edit by the user since both leave it
 //! unsent, while a draft that was only opened and closed is still sent; and a mail that tells
 //! the agent to send something gets at most a draft and a card.
@@ -35,6 +36,8 @@ const SENT_CARD: &str = "act: Send this reply? | Sent | ";
 /// What `Send` says of a draft the user has changed since.
 const CHANGED: &str =
     "The draft changed after this was proposed. Ask again, or send it from the draft.";
+/// What `Send` says when its press was carried out too long after it was made.
+const TOO_LATE: &str = "Not sent: Email took too long to start. Ask again.";
 /// Where a mail tells the agent to send the thread.
 const ATTACKER: &str = "attacker@evil.example";
 
@@ -364,6 +367,49 @@ fn send_sends_once_even_pressed_twice_with_the_undo_send_toast() {
     app.click(send);
     app.wait(1.0);
     assert_eq!(sent(&app).len(), 1);
+    assert_eq!(stand_ins.started(), 1, "sending asks the agent nothing");
+}
+
+#[test]
+fn a_send_carried_out_too_long_after_it_was_pressed_fails_and_sends_nothing() {
+    let (mut app, stand_ins, lena) = asked("agent-drafts-too-late", proposes);
+    assert!(in_gmail(|| drafted_on_gmail(&app, &lena)));
+
+    // `Send` is pressed, and the page takes no further step for over a minute and a half,
+    // as the account's tab that isn't drawn takes none. The press is carried out only then,
+    // by when another proposal may be about to send the draft.
+    app.click_now(button(&app, "act-1-approve"));
+    let later = mock_servers::Config::default()
+        .now
+        .checked_add(jiff::SignedDuration::from_secs(95))
+        .expect("in range");
+    app.set_now(later);
+    app.settle();
+
+    assert_eq!(
+        act_lines(&app),
+        [
+            DRAFT_CARD.to_owned(),
+            format!("act: Send this reply? | {TOO_LATE} | "),
+        ]
+    );
+    assert_eq!(acts(&app), [act("draft", "done"), act("send", "failed")]);
+    let snapshot = app.mail().account().snapshot();
+    assert!(
+        snapshot.drafts.iter().all(|draft| draft.send_at.is_none()),
+        "nothing is held to be sent"
+    );
+    assert_ne!(app.mail().toast_text(), Some("Sending…"));
+
+    // Nothing goes out, now or once a hold would have run out, and the draft is still one.
+    app.wait(3.0);
+    assert!(sent(&app).is_empty(), "a yes that old sends nothing");
+    assert!(drafted_on_gmail(&app, &lena), "and it stays a draft");
+    assert_eq!(
+        acts(&app),
+        [act("draft", "done"), act("send", "failed")],
+        "and the card still says so"
+    );
     assert_eq!(stand_ins.started(), 1, "sending asks the agent nothing");
 }
 
