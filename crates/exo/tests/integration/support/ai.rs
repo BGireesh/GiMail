@@ -242,6 +242,18 @@ impl StandIns {
             .collect()
     }
 
+    /// What the tool server replied to each call the last run of the agent made, whole and as
+    /// it was sent: a result, or the error it answers a call it won't run with. A line that
+    /// isn't JSON is given as its text.
+    pub fn agent_replies(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.home.join("agent-results"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|_| serde_json::json!(line)))
+            .collect()
+    }
+
     /// Leaves only `file` of the files that say how to answer, or none of them.
     fn answer_with(&self, file: Option<(&str, &str)>) {
         for name in ["answer", "sed", "fail"] {

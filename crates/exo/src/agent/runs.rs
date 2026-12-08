@@ -30,7 +30,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use exo_ai::agent::{Limits, Message, Role, Run, Step};
 use exo_store::{
-    ChatId, ChatMessage, ChatRole, ChatState, ChatStep, NewChatMessage, StepOutcome, Store,
+    Act, ChatId, ChatMessage, ChatRole, ChatState, ChatStep, NewChatMessage, StepOutcome, Store,
     ThreadId,
 };
 use jiff::Timestamp;
@@ -263,8 +263,18 @@ struct Asked {
     tools: Toolbox,
     /// The account's address.
     me: String,
+    /// Whether the run's tools include the ones that change things, as `tools` was made.
+    may_act: bool,
     /// The time.
     clock: Clock,
+}
+
+/// What a run is told that isn't in its chat: whose account it is, and what it may do.
+struct Facts {
+    /// The account's address.
+    me: String,
+    /// Whether its tools include the ones that change things, which decides its instructions.
+    may_act: bool,
 }
 
 /// Starts one run on `runtime`. `post` is called with everything the page should know, in
@@ -286,6 +296,7 @@ fn start(asked: Asked, runtime: &Handle, post: impl Fn(Posted) + Send + Sync + '
         ai,
         tools,
         me,
+        may_act,
         clock,
     } = asked;
     let began = runtime.spawn(begin(
@@ -297,7 +308,7 @@ fn start(asked: Asked, runtime: &Handle, post: impl Fn(Posted) + Send + Sync + '
         runtime.clone(),
         post.clone(),
     ));
-    let rest = pump(began, store, ai, tools, me, clock, post);
+    let rest = pump(began, store, ai, tools, Facts { me, may_act }, clock, post);
     Task(runtime.spawn(rest).abort_handle())
 }
 
@@ -394,7 +405,7 @@ async fn pump(
     store: Store,
     ai: exo_ai::Ai,
     tools: Toolbox,
-    me: String,
+    facts: Facts,
     clock: Clock,
     post: Post,
 ) {
@@ -433,8 +444,17 @@ async fn pump(
     {
         log::warn!("agent: what the user was told couldn't be written to the store");
     }
+    // What Email did or proposed after the chat's earlier answers, and what became of it since,
+    // goes with them. A store that can't be read for it leaves the answers as they were said.
+    let made = match store.chat_acts(&chat).await {
+        Ok(made) => made,
+        Err(_) => {
+            log::warn!("agent: the chat's acts so far couldn't be read from the store");
+            Vec::new()
+        }
+    };
     let mut messages = match store.chat_messages(&chat).await {
-        Ok(Some(messages)) => history(&messages, asked_at),
+        Ok(Some(messages)) => history(&messages, &made, asked_at),
         // Deleted since. The answer's message went with it, so there is nothing to end.
         Ok(None) => {
             ending.ended = true;
@@ -456,10 +476,10 @@ async fn pump(
         Some(Stored::All | Stored::Nothing) | None => None,
     };
     let mut steps = ai.run(Run {
-        // wave 1 D: the instructions differ by whether the toolbox may act, and the turns
-        // before this one are told what the agent did in them (`acts::told`).
-        instructions: prompt::INSTRUCTIONS.to_owned(),
-        context: prompt::context(&me, &now, covers_since, &threads),
+        // The instructions are for the tools this run has: the ones that change things are
+        // spoken of only to a run that was given them.
+        instructions: prompt::instructions(facts.may_act),
+        context: prompt::context(&facts.me, &now, covers_since, &threads),
         messages,
         tools: Arc::new(tools),
         limits: Limits::default(),
@@ -554,17 +574,22 @@ async fn pump(
 }
 
 /// The chat's turns before the question numbered `before`, as a run is given them
-/// ([`chat::turns`]), without the answers that failed: what a failed answer had said by then is
-/// no part of what the chat came to.
-fn history(messages: &[ChatMessage], before: u32) -> Vec<Message> {
+/// ([`chat::turns`]), without what the answers that failed said: what a failed answer had said by
+/// then is no part of what the chat came to. What it did before it failed is: an act of the
+/// chat's (`made`) was made whatever became of the answer, so a failed answer that made one is
+/// kept for the line about it, and says nothing else.
+fn history(messages: &[ChatMessage], made: &[Act], before: u32) -> Vec<Message> {
     let kept: Vec<ChatMessage> = messages
         .iter()
-        .filter(|message| {
-            !(message.role == ChatRole::Assistant && message.state == ChatState::Failed)
-        })
         .cloned()
+        .map(|mut message| {
+            if message.role == ChatRole::Assistant && message.state == ChatState::Failed {
+                message.text.clear();
+            }
+            message
+        })
         .collect();
-    chat::turns(&kept, before)
+    chat::turns(&kept, made, before)
 }
 
 /// Puts a running, empty answer in the store, after its question when that is new, in a new
@@ -764,7 +789,11 @@ impl Mail {
         let number = self.agent.next_run;
         self.agent.next_run += 1;
         let store = self.account.loader().store;
-        let tools = Toolbox::new(self.agent_sources(store.clone()));
+        // Whether it may act is read once, here: the run keeps the tools and the instructions
+        // it starts with, whatever the view's switch is turned to while it goes.
+        let sources = self.agent_sources(store.clone());
+        let may_act = sources.may_act;
+        let tools = Toolbox::new(sources);
         let live = Live {
             message: None,
             question,
@@ -805,6 +834,7 @@ impl Mail {
                 ai,
                 tools,
                 me: self.account.email().to_owned(),
+                may_act,
                 clock: self.clock.clone(),
             },
             self.account.runtime().handle(),
@@ -1017,6 +1047,13 @@ impl Mail {
                 if let (false, Some(message)) = (wrote, &live.message) {
                     // The store still has it as running, and nothing is.
                     self.agent.left_behind.insert(message.clone(), None);
+                }
+                // A run that ended on its own is said to a user who isn't looking at it. One
+                // that AI being turned off stopped, as one the user stopped, is not.
+                if let (Some(chat), Some(message)) = (&chat, &live.message)
+                    && state != ChatState::Stopped
+                {
+                    self.agent_run_ended(chat.clone(), message.clone());
                 }
                 self.agent_settle(chat.as_ref(), live, state, text, note);
                 self.agent.chats_version += 1;
@@ -2444,6 +2481,73 @@ mod tests {
             assert!(!shown.contains(word), "{shown}");
         }
         assert!(shown.contains("steps: 0"), "{shown}");
+    }
+
+    #[test]
+    fn a_run_that_ends_with_the_view_closed_is_said_and_its_chat_comes_back() {
+        let script = Script::new().say(LOOKING).hold().answer(ANSWER);
+        let (mut mail, home, dir) = page("ended-unseen", &script);
+        send(&mut mail, QUESTION);
+        held(&mut mail, &home);
+        let chat = mail.agent.chat.clone().expect("the new chat shows");
+        assert!(!mail.agent_dot(), "nothing has ended yet");
+        // The user goes back to Mail, and starts another chat there later.
+        mail.agent_run(Action::NewChat, 0.0);
+        mail.agent_run(Action::Close, 0.0);
+
+        release(&home);
+        let said = wait(&mut mail, "the toast", |mail| {
+            mail.toast_text().map(str::to_owned)
+        });
+        assert_eq!(said, "Agent finished: are there renewal emails I haven't…");
+        assert!(mail.agent_dot());
+        assert_eq!(mail.agent_unseen(), 1);
+        assert!(!mail.agent_open(), "nothing opens by itself");
+
+        // The toast's `Open` shows the view, and that chat in it, which is then seen.
+        mail.agent_run(Action::OpenChat(chat.clone()), 0.0);
+        assert!(mail.agent_open());
+        assert_eq!(mail.agent.chat, Some(chat.clone()));
+        wait(&mut mail, "the chat to be seen", |mail| {
+            (!mail.agent_dot()).then_some(())
+        });
+        assert_eq!(mail.agent_unseen(), 0);
+        assert_eq!(format!("{:?}", Action::OpenChat(chat)), "OpenChat");
+        end(mail, &dir);
+    }
+
+    #[test]
+    fn a_run_the_user_stopped_is_not_said_to_them() {
+        let script = Script::new().say(LOOKING).hold().answer(ANSWER);
+        let (mut mail, home, dir) = page("stopped-unseen", &script);
+        send(&mut mail, QUESTION);
+        held(&mut mail, &home);
+        mail.agent_run(Action::Stop, 0.0);
+        mail.agent_run(Action::Close, 0.0);
+        wait(&mut mail, "the run to be done with", |mail| {
+            (mail.agent.runs.is_empty() && mail.agent.ending == 0).then_some(())
+        });
+        // Whatever the run's task still had to say has been taken in by now.
+        std::thread::sleep(Duration::from_millis(200));
+        mail.drain_ui_tasks();
+        assert_eq!(mail.agent.ending, 0);
+        assert_eq!(mail.toast_text(), None);
+        assert!(!mail.agent_dot());
+        end(mail, &dir);
+    }
+
+    #[test]
+    fn a_run_that_ends_while_its_chat_shows_is_not_said() {
+        let script = Script::new().answer(ANSWER);
+        let (mut mail, _home, dir) = page("ended-seen", &script);
+        send(&mut mail, QUESTION);
+        wait(&mut mail, "the run to be done with", |mail| {
+            (mail.agent.runs.is_empty() && mail.agent.ending == 0).then_some(())
+        });
+        assert_eq!(mail.toast_text(), None);
+        assert!(!mail.agent_dot());
+        assert_eq!(mail.agent_unseen(), 0);
+        end(mail, &dir);
     }
 
     #[test]

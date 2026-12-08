@@ -55,10 +55,7 @@ pub(super) fn values_of(event: &Event, source: &CalendarEvent, me: &str) -> Valu
     let about = if looks_like_html(&description) {
         description
     } else {
-        description
-            .lines()
-            .map(|line| format!("<div>{}</div>", exo_mail::escape_html_text(line)))
-            .collect()
+        about_of_text(&description)
     };
     let meeting = match &source.conference {
         Some(conf) if conf.pending => match conf.kind {
@@ -93,6 +90,13 @@ pub(super) fn values_of(event: &Event, source: &CalendarEvent, me: &str) -> Valu
         calendar: event.calendar_id.clone(),
         repeat: source.recurrence.clone(),
     }
+}
+
+/// Plain `text` as HTML for About's editor, a block for each of its lines.
+pub(super) fn about_of_text(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("<div>{}</div>", exo_mail::escape_html_text(line)))
+        .collect()
 }
 
 /// Whether `text` appears to contain HTML markup rather than plain text (which may still use `<`

@@ -99,10 +99,6 @@ pub(crate) enum Class {
     /// It changes something the user can undo.
     Reversible,
     /// It does something that can't be taken back, so the user is asked first.
-    #[expect(
-        dead_code,
-        reason = "wave 0 of the mail agent stage 2 plan has reversible tools only; wave 1's `propose_*` tools are the ones that ask first"
-    )]
     NeedsYes,
 }
 
@@ -128,6 +124,15 @@ fn classes() -> impl Iterator<Item = (&'static str, Class)> {
         .chain(act_draft::CLASSES)
         .chain(act_calendar::CLASSES)
         .copied()
+}
+
+/// The names of the tools that act, in the order they are listed (for the prompt's tests).
+#[cfg(test)]
+pub(in crate::agent) fn acting() -> Vec<&'static str> {
+    classes()
+        .filter(|(_, class)| *class != Class::Look)
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// The class of the tool named `name`, if there is one.

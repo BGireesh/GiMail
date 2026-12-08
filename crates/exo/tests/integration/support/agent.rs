@@ -88,6 +88,15 @@ pub fn with_renewals(name: &str) -> (Fixture, StandIns, String, String) {
     (app, stand_ins, figma, lena)
 }
 
+/// Lets the agent act on this device, as answering the `Read only` switch's prompt with
+/// `Allow` does.
+pub fn let_it_act(app: &mut Fixture) {
+    app.mail_mut()
+        .account_mut()
+        .update_device_settings(|device| device.agent_may_act = true);
+    app.settle();
+}
+
 /// A run that searches for renewals and answers with the two threads' cards.
 pub fn two_renewals(figma: &str, lena: &str) -> Script {
     Script::new()

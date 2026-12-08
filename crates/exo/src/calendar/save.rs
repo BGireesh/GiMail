@@ -233,9 +233,90 @@ pub(super) enum Then {
 
 /// The event a deletion is about.
 pub(super) struct Target {
-    calendar: String,
-    event: CalendarEvent,
-    start: Zoned,
+    /// The calendar it is on.
+    pub(super) calendar: String,
+    /// Calendar's copy of it (an instance, for a recurring event).
+    pub(super) event: CalendarEvent,
+    /// When it starts, as the calendar shows it.
+    pub(super) start: Zoned,
+}
+
+/// Whether an edit's new start is still on the day `event` was set for, which is when the edit
+/// can be made to its whole series.
+pub(super) fn keeps_its_day(values: &Values, event: &CalendarEvent) -> bool {
+    let original_source = event.original_start.as_ref().or(event.start.as_ref());
+    match (&values.when, original_source) {
+        (Some((start, _)), Some(original)) => original
+            .zoned(start.time_zone())
+            .is_none_or(|at| at.date() == start.date()),
+        _ => true,
+    }
+}
+
+/// Whether an edit of `event` to `values`, which changes the fields in `dirty`, has guests to
+/// tell: someone other than `me` is on it, or was until this edit took them off.
+pub(super) fn edit_has_guests(
+    values: &Values,
+    dirty: &[Field],
+    event: &CalendarEvent,
+    me: &str,
+) -> bool {
+    values
+        .guests
+        .iter()
+        .any(|guest| !guest.me && !guest.email.eq_ignore_ascii_case(me))
+        || (dirty.contains(&Field::Guests) && event.has_other_guests(me))
+}
+
+/// Whether deleting `event` has guests to tell: `me` organizes it, Calendar has it (it isn't
+/// `unsynced`), and someone else is on it.
+pub(super) fn delete_has_guests(event: &CalendarEvent, me: &str, unsynced: bool) -> bool {
+    event.is_me_organizer(me) && !unsynced && event.has_other_guests(me)
+}
+
+/// The change that deletes `target`'s event, or with `scope` its series or the rest of it.
+pub(super) fn delete_change(
+    target: &Target,
+    scope: Scope,
+    notify: bool,
+    comment: Option<String>,
+) -> CalendarChange {
+    let instance = target.event.id.clone().unwrap_or_default();
+    let series = target.event.recurring_event_id.clone();
+    match (scope, series) {
+        (Scope::All, Some(series)) => CalendarChange::Delete {
+            calendar: target.calendar.clone(),
+            id: series,
+            series_id: None,
+            notify,
+            comment,
+        },
+        (Scope::Following, Some(series)) => {
+            let all_day = target
+                .event
+                .start
+                .as_ref()
+                .is_some_and(EventTime::is_all_day);
+            let from = if all_day {
+                Cut::Day(target.start.date())
+            } else {
+                Cut::At(target.start.timestamp())
+            };
+            CalendarChange::Truncate {
+                calendar: target.calendar.clone(),
+                series,
+                from,
+                notify,
+            }
+        }
+        (_, series_id) => CalendarChange::Delete {
+            calendar: target.calendar.clone(),
+            id: instance,
+            series_id,
+            notify,
+            comment,
+        },
+    }
 }
 
 impl crate::Mail {
@@ -315,15 +396,22 @@ impl crate::Mail {
         self.calendar_edit_dialogs(form, true);
     }
 
-    /// Holds the new event and says so, with Undo.
-    fn calendar_schedule(&mut self, values: Values) {
-        let Some((start, end)) = values.when.clone() else {
-            return;
-        };
+    /// The new event `values` describe, for the account its calendar is read through, or `None`
+    /// when they have no time. An out-of-office event among them is offered its reply.
+    pub(super) fn calendar_new_event(&mut self, values: &Values) -> Option<CalendarEvent> {
+        let (start, end) = values.when.clone()?;
         let me = self.calendar_account(&values.calendar);
         let provider = self.calendar_provider(&values.calendar);
-        let event = new_event(&values, &start, &end, &me, provider);
+        let event = new_event(values, &start, &end, &me, provider);
         self.out_of_office_created(&values.calendar, &event);
+        Some(event)
+    }
+
+    /// Holds the new event and says so, with Undo.
+    fn calendar_schedule(&mut self, values: Values) {
+        let Some(event) = self.calendar_new_event(&values) else {
+            return;
+        };
         let token = self.account.calendar().hold(CalendarChange::Create {
             calendar: values.calendar.clone(),
             event,
@@ -358,25 +446,10 @@ impl crate::Mail {
         let Some(edited) = &form.edited else { return };
         let dirty = form.dirty();
         let recurring = edited.event.recurring_event_id.is_some();
-        let original_source = edited
-            .event
-            .original_start
-            .as_ref()
-            .or(edited.event.start.as_ref());
-        let same_day = match (&form.values.when, original_source) {
-            (Some((start, _)), Some(original)) => original
-                .zoned(start.time_zone())
-                .is_none_or(|at| at.date() == start.date()),
-            _ => true,
-        };
+        let same_day = keeps_its_day(&form.values, &edited.event);
         let allow_all = !dirty.contains(&Field::When) || same_day;
         let me = self.calendar_account(&form.values.calendar);
-        let has_guests = form
-            .values
-            .guests
-            .iter()
-            .any(|guest| !guest.me && !guest.email.eq_ignore_ascii_case(&me))
-            || (dirty.contains(&Field::Guests) && edited.event.has_other_guests(&me));
+        let has_guests = edit_has_guests(&form.values, &dirty, &edited.event, &me);
         let outlook = edited.event.provider == CalendarProviderKind::Microsoft;
         let ask_notify = has_guests && !outlook;
         let always_notify = has_guests && outlook;
@@ -404,16 +477,43 @@ impl crate::Mail {
     fn calendar_apply_edit(&mut self, form: EventForm, scope: Scope, notify: bool) {
         let Some(edited) = &form.edited else { return };
         let dirty = form.dirty();
-        let calendar = form.values.calendar.clone();
-        let me = self.calendar_account(&calendar);
-        let mut patch = patch_of(&form.values, &dirty, &me, Some(&edited.event));
-        let data = self.account.calendar().data();
         let instance = edited.event.clone();
-        let (id, series_id, shift, shown) = match (scope, instance.recurring_event_id.clone()) {
-            (Scope::All, Some(series)) => {
+        if scope == Scope::Following
+            && let Some(series) = instance.recurring_event_id.clone()
+        {
+            let me = self.calendar_account(&form.values.calendar);
+            let patch = patch_of(&form.values, &dirty, &me, Some(&instance));
+            let token = self.calendar_split(&form, &instance, series, patch, notify);
+            return self.calendar_edited_toast(token, notify);
+        }
+        let whole = scope == Scope::All;
+        let change = self.calendar_edit_change(&form.values, &dirty, &instance, whole, notify);
+        let token = self.account.calendar().hold(change);
+        self.calendar_edited_toast(token, notify);
+    }
+
+    /// The change that makes `instance` as `values` have it in the fields in `dirty`: to the
+    /// one event, or with `whole` to every event of its series when it is one of a series.
+    /// Until Calendar has the change, the events it touches show as the change's `shown` has
+    /// them, which for a series is those in the window the calendar has read.
+    pub(super) fn calendar_edit_change(
+        &self,
+        values: &Values,
+        dirty: &[Field],
+        instance: &CalendarEvent,
+        whole: bool,
+        notify: bool,
+    ) -> CalendarChange {
+        let calendar = values.calendar.clone();
+        let me = self.calendar_account(&calendar);
+        let mut patch = patch_of(values, dirty, &me, Some(instance));
+        let data = self.account.calendar().data();
+        let series = instance.recurring_event_id.clone().filter(|_| whole);
+        let (id, series_id, shift, shown) = match series {
+            Some(series) => {
                 let shift = dirty
                     .contains(&Field::When)
-                    .then(|| shift_of(&instance, &form.values))
+                    .then(|| shift_of(instance, values))
                     .flatten();
                 let (start_template, end_template) = (patch.start.clone(), patch.end.clone());
                 let mut series_patch = patch.clone();
@@ -446,11 +546,7 @@ impl crate::Mail {
                     .collect();
                 (series, None, shift, shown)
             }
-            (Scope::Following, Some(series)) => {
-                let token = self.calendar_split(&form, &instance, series, patch, notify);
-                return self.calendar_edited_toast(token, notify);
-            }
-            _ => {
+            None => {
                 let mut updated = instance.clone();
                 updated.apply_patch(&patch);
                 (
@@ -461,11 +557,11 @@ impl crate::Mail {
                 )
             }
         };
-        if scope == Scope::All && shift.is_none() {
+        if whole && shift.is_none() {
             patch.start = None;
             patch.end = None;
         }
-        let token = self.account.calendar().hold(CalendarChange::Edit {
+        CalendarChange::Edit {
             calendar,
             id,
             series_id,
@@ -473,8 +569,7 @@ impl crate::Mail {
             notify,
             shift,
             shown,
-        });
-        self.calendar_edited_toast(token, notify);
+        }
     }
 
     /// `This and all following events`: series `series` ends before its edited `instance`, and
@@ -582,9 +677,8 @@ impl crate::Mail {
         let organizer = source.is_me_organizer(&me);
         // Ask whether to tell them (or add an optional cancel note on Outlook) when it's mine,
         // with someone else on it, and Calendar has it.
-        let ask_notify = organizer
-            && !self.calendar_unsynced(&event.calendar_id, &source)
-            && source.has_other_guests(&me);
+        let unsynced = self.calendar_unsynced(&event.calendar_id, &source);
+        let ask_notify = delete_has_guests(&source, &me, unsynced);
         let outlook_note = source.provider == CalendarProviderKind::Microsoft;
         let target = Target {
             calendar: event.calendar_id.clone(),
@@ -632,42 +726,7 @@ impl crate::Mail {
         notify: bool,
         comment: Option<String>,
     ) {
-        let instance = target.event.id.clone().unwrap_or_default();
-        let series = target.event.recurring_event_id.clone();
-        let change = match (scope, series) {
-            (Scope::All, Some(series)) => CalendarChange::Delete {
-                calendar: target.calendar.clone(),
-                id: series,
-                series_id: None,
-                notify,
-                comment,
-            },
-            (Scope::Following, Some(series)) => {
-                let all_day = target
-                    .event
-                    .start
-                    .as_ref()
-                    .is_some_and(EventTime::is_all_day);
-                let from = if all_day {
-                    Cut::Day(target.start.date())
-                } else {
-                    Cut::At(target.start.timestamp())
-                };
-                CalendarChange::Truncate {
-                    calendar: target.calendar.clone(),
-                    series,
-                    from,
-                    notify,
-                }
-            }
-            (_, series_id) => CalendarChange::Delete {
-                calendar: target.calendar.clone(),
-                id: instance,
-                series_id,
-                notify,
-                comment,
-            },
-        };
+        let change = delete_change(target, scope, notify, comment);
         if self.calendar_unsynced(&target.calendar, &target.event) {
             self.account.calendar().queue(change);
             self.commands.toast(Toast::new("Event deleted."));

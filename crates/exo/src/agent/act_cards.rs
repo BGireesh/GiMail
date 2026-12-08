@@ -9,7 +9,8 @@
 //! [`place`] says where each part is and how tall the card is, which the transcript needs
 //! before it draws anything. The preview's text is laid out by `view`, which keeps every
 //! layout of the transcript: it is plain text, never markdown and never links, at most
-//! [`PREVIEW_LINES`] lines of it.
+//! [`PREVIEW_LINES`] lines of it, unless the card asks for a yes ([`ActCard::asks`]): what a
+//! proposal would send or change is shown whole.
 //!
 //! A button is drawn by its [`Tone`]: plain as the view's other small buttons, primary filled
 //! with the accent the app's forms use, and a destructive one in the palette's critical
@@ -24,7 +25,8 @@ use super::{
     view,
 };
 
-/// The most lines of a preview that are drawn. One with more ends in `…`.
+/// The most lines of a preview that are drawn on a card that doesn't ask for a yes. One with
+/// more ends in `…`.
 pub(super) const PREVIEW_LINES: usize = 12;
 /// A preview's text.
 pub(super) const PREVIEW: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 13.0, 19.0);

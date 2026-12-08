@@ -48,6 +48,11 @@ const DECLINED: &str = "Not done";
 /// The states of a change that stands, which `Undo` takes back. One that may not have finished
 /// is taken back as far as it got.
 const STANDING: &[ActState] = &[ActState::Done, ActState::Doing];
+/// The states `Undo` takes a change to mail back from: those of a change that stands, and that
+/// of a proposal that was approved, whose change to threads (a move to the trash, or one to
+/// more threads than are changed without asking) can be taken back as any other. What an
+/// approved draft or calendar proposal did (a mail sent, a change sent to the calendar) can't.
+const STANDING_MAIL: &[ActState] = &[ActState::Done, ActState::Doing, ActState::Approved];
 /// The state of a proposal the user hasn't decided, which `Approve` and `Decline` decide.
 const PROPOSED: &[ActState] = &[ActState::Proposed];
 
@@ -66,9 +71,9 @@ pub(super) struct Acts {
     read: Option<(ChatId, u64)>,
     /// When the store may be asked again, after it couldn't be read.
     retry: Option<Instant>,
-    /// The acts with a press in flight, and which press it is. Their cards have no buttons
-    /// until the press has ended.
-    pressing: HashMap<ActId, Press>,
+    /// The acts with a press in flight: which press it is, and the state the act was in before
+    /// it, once that is known. Their cards have no buttons until the press has ended.
+    pressing: HashMap<ActId, (Press, Option<ActState>)>,
 }
 
 impl Acts {
@@ -109,10 +114,16 @@ impl Acts {
     }
 }
 
-/// The states `press` moves an act from, the state it moves it to and the note that goes with
-/// that. `None` for a press that leaves the act's state as it is.
-fn moves(press: Press) -> Option<(&'static [ActState], ActState, Option<&'static str>)> {
+/// The states `press` moves an act of `domain` from, the state it moves it to and the note that
+/// goes with that. `None` for a press that leaves the act's state as it is.
+fn moves(
+    press: Press,
+    domain: Option<Domain>,
+) -> Option<(&'static [ActState], ActState, Option<&'static str>)> {
     match press {
+        Press::Undo if domain == Some(Domain::Mail) => {
+            Some((STANDING_MAIL, ActState::Undone, Some(UNDONE)))
+        }
         Press::Undo => Some((STANDING, ActState::Undone, Some(UNDONE))),
         Press::Approve => Some((PROPOSED, ActState::Approved, None)),
         Press::Decline => Some((PROPOSED, ActState::Declined, Some(DECLINED))),
@@ -123,12 +134,14 @@ fn moves(press: Press) -> Option<(&'static [ActState], ActState, Option<&'static
 /// Writes how the press `press` of act `id` ended.
 ///
 /// With a note and no error, the note is put on the act as it stands. With an error, an act
-/// that was approved has failed, and one whose change couldn't be taken back is done again,
-/// so that its `Undo` is there to try once more. Either way the sentence is its note.
+/// that was approved has failed, and one whose change couldn't be taken back is again what it
+/// was before the press (`was`; done, when that isn't known), so that its `Undo` is there to
+/// try once more. Either way the sentence is its note.
 async fn end(
     store: &Store,
     id: &ActId,
     press: Option<Press>,
+    was: Option<ActState>,
     result: Result<Option<String>, String>,
     now: Timestamp,
 ) -> exo_store::Result<()> {
@@ -138,7 +151,7 @@ async fn end(
         Err(why) => {
             let back = match press {
                 Some(Press::Approve) => Some((ActState::Approved, ActState::Failed)),
-                Some(Press::Undo) => Some((ActState::Undone, ActState::Done)),
+                Some(Press::Undo) => Some((ActState::Undone, was.unwrap_or(ActState::Done))),
                 _ => None,
             };
             if let Some((from, to)) = back
@@ -224,11 +237,18 @@ impl Mail {
         if self.agent.acts.pressing(&id) {
             return;
         }
-        self.agent.acts.pressing.insert(id.clone(), press);
+        self.agent.acts.pressing.insert(id.clone(), (press, None));
         self.agent.stamp += 1;
         let (store, ui) = (self.account.loader().store, self.ui_sender());
         self.account.runtime().spawn(async move {
-            let moved = match moves(press) {
+            // Read before the move, for what kind of act it is and the state it is in.
+            let before = store.act(&id).await.ok().flatten();
+            let domain = before
+                .as_ref()
+                .and_then(|act| Kind::parse(&act.kind))
+                .map(Kind::domain);
+            let was = before.map(|act| act.state);
+            let moved = match moves(press, domain) {
                 Some((from, to, note)) => match store.move_act(&id, from, to, note, now).await {
                     Ok(moved) => moved,
                     Err(_) => {
@@ -244,7 +264,7 @@ impl Mail {
             } else {
                 None
             };
-            ui.send(move |mail| mail.agent_pressed(&id, press, now, act));
+            ui.send(move |mail| mail.agent_pressed(&id, press, now, was, act));
         });
     }
 
@@ -252,7 +272,17 @@ impl Mail {
     /// it didn't (`None`). An act that moved goes to its domain, which ends the press
     /// ([`Mail::agent_act_ended`]). For one that didn't, the press is over and the acts are
     /// read again, which shows what the act had become.
-    fn agent_pressed(&mut self, id: &ActId, press: Press, now: Timestamp, act: Option<Act>) {
+    fn agent_pressed(
+        &mut self,
+        id: &ActId,
+        press: Press,
+        now: Timestamp,
+        was: Option<ActState>,
+        act: Option<Act>,
+    ) {
+        if let Some(pressed) = self.agent.acts.pressing.get_mut(id) {
+            pressed.1 = was;
+        }
         let Some(act) = act else {
             self.agent.acts.pressing.remove(id);
             self.agent.acts.changed();
@@ -281,12 +311,13 @@ impl Mail {
         id: &ActId,
         result: Result<Option<String>, String>,
     ) {
-        let press = self.agent.acts.pressing.get(id).copied();
+        let (press, was) = self.agent.acts.pressing.get(id).copied().unzip();
+        let was = was.flatten();
         let now = self.clock.now().timestamp();
         let (store, ui) = (self.account.loader().store, self.ui_sender());
         let id = id.clone();
         self.account.runtime().spawn(async move {
-            if end(&store, &id, press, result, now).await.is_err() {
+            if end(&store, &id, press, was, result, now).await.is_err() {
                 log::warn!("agent: how an act ended couldn't be written to the store");
             }
             ui.send(move |mail| {

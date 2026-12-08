@@ -152,10 +152,6 @@ impl Kind {
 
 /// A button on an act's card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "wave 0 of the mail agent stage 2 plan draws `Undo` only; wave 1's proposals and drafts put the other buttons on their cards"
-)]
 pub(crate) enum Press {
     /// Take back a change that was made.
     Undo,
@@ -187,10 +183,6 @@ impl Press {
 
 /// How a card's button is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "wave 0 of the mail agent stage 2 plan has plain buttons only; wave 1's proposals have a primary and a destructive one"
-)]
 pub(crate) enum Tone {
     /// A small secondary button, as `Try again` is.
     Plain,
@@ -230,6 +222,16 @@ pub(crate) struct ActCard {
     pub status: Option<String>,
     /// Its buttons, left to right.
     pub buttons: Vec<ActButton>,
+}
+
+impl ActCard {
+    /// Whether the card asks for a yes: it has the button that carries a proposal out. Such a
+    /// card shows its preview whole, since the user decides on exactly what it shows.
+    pub(crate) fn asks(&self) -> bool {
+        self.buttons
+            .iter()
+            .any(|button| button.press == Press::Approve)
+    }
 }
 
 /// Shows how long each part is and which buttons it has, and none of its words: a card's lines
@@ -496,13 +498,6 @@ pub(crate) fn card(act: &Act) -> Option<ActCard> {
 /// The line a later turn is given about `act`, from its domain module: `Email did: Starred 3
 /// threads.`, or what was proposed and what the user decided. `None` for an act there is
 /// nothing to tell of.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wave 1 D of the mail agent stage 2 plan gives these lines to later turns in prompt.rs"
-    )
-)]
 pub(crate) fn told(act: &Act) -> Option<String> {
     match Kind::parse(&act.kind)?.domain() {
         Domain::Mail => act_mail::told(act),

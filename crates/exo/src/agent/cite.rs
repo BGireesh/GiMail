@@ -9,11 +9,18 @@
 //! `[[thread:…` or `[[event:…` is ever shown. Text left with nothing but a list marker or
 //! punctuation, as a bullet whose whole content was a citation is, is dropped with it.
 //!
+//! An answer may also end with up to three `[[next:…]]` marks: what the user might ask next,
+//! which Email shows as buttons under the chat's last answer ([`FollowUps`]). Such a mark is
+//! never shown as text, wherever it stands, but only the ones at the very end of an answer, with
+//! no text and no citation after them, are offered. One inside fenced code is the code's text.
+//!
 //! An answer is read once from its start to its end ([`pieces`]), in time in proportion to its
 //! length whatever it holds: it may be a megabyte, and what it says may have been steered by a
 //! mail the model read.
 
 use jiff::civil::Date;
+
+use super::markdown;
 
 /// The most characters a cited thread's id has.
 const MAX_ID: usize = 200;
@@ -22,6 +29,10 @@ const MAX_ID: usize = 200;
 /// the same, or a card would be drawn that can't be linked to). A key is a calendar's id, an
 /// event's and for an instance its start, and Outlook's ids alone run to 150 characters each.
 const MAX_EVENT_KEY: usize = 1024;
+/// The most follow-ups an answer offers. Marks past these are ignored.
+pub(crate) const MAX_NEXT: usize = 3;
+/// The most characters a follow-up has. A longer one is cut.
+pub(crate) const MAX_NEXT_LENGTH: usize = 60;
 
 /// What a citation names.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -54,6 +65,8 @@ pub(crate) enum Piece<'a> {
     Text(&'a str),
     /// A citation.
     Cite(Cite),
+    /// A `[[next:…]]` mark: what stands between its colon and its `]]`, as the answer has it.
+    Next(&'a str),
 }
 
 /// Shows how long a text is, and none of its words.
@@ -62,17 +75,20 @@ impl std::fmt::Debug for Piece<'_> {
         match self {
             Self::Text(text) => write!(f, "Text({} characters)", text.chars().count()),
             Self::Cite(cite) => write!(f, "Cite({cite:?})"),
+            Self::Next(mark) => write!(f, "Next({} characters)", mark.chars().count()),
         }
     }
 }
 
-/// Which citation a `[[` starts.
+/// Which mark a `[[` starts.
 #[derive(Clone, Copy)]
 enum Kind {
     /// `[[thread:`.
     Thread,
     /// `[[event:`.
     Event,
+    /// `[[next:`.
+    Next,
 }
 
 /// `answer` as its text and its citations, in order. Malformed citations are removed from the
@@ -90,6 +106,9 @@ pub(crate) fn pieces(answer: &str) -> Pieces<'_> {
         at: 0,
         held: None,
         ended: false,
+        scanned: 0,
+        line_from: 0,
+        fenced: false,
     }
 }
 
@@ -101,10 +120,39 @@ pub(crate) struct Pieces<'a> {
     text_from: usize,
     /// Where the search for `[[` goes on from.
     at: usize,
-    /// A citation found behind text that was given out first.
-    held: Option<Cite>,
+    /// A citation or a follow-up found behind text that was given out first.
+    held: Option<Piece<'a>>,
     /// Whether the answer's last text has been given out.
     ended: bool,
+    /// How far the answer has been looked through for the ends of its lines
+    /// ([`Pieces::fenced_at`]).
+    scanned: usize,
+    /// Where the line that holds `scanned` starts.
+    line_from: usize,
+    /// Whether the line that holds `scanned` is inside fenced code.
+    fenced: bool,
+}
+
+impl Pieces<'_> {
+    /// Whether the line that holds byte `at` of the answer is inside fenced code: an odd number
+    /// of the lines before it start with three backticks, as `markdown` reads a fence. `at` is
+    /// never less than it was the last time this was asked, so each line of the answer is
+    /// looked at once however many times it is.
+    fn fenced_at(&mut self, at: usize) -> bool {
+        while let Some(found) = self.answer[self.scanned..at].find('\n') {
+            let end = self.scanned + found;
+            if self.answer[self.line_from..end]
+                .trim_start()
+                .starts_with("```")
+            {
+                self.fenced = !self.fenced;
+            }
+            self.line_from = end + 1;
+            self.scanned = end + 1;
+        }
+        self.scanned = at;
+        self.fenced
+    }
 }
 
 /// Shows how far the reading has got, and nothing of the answer.
@@ -118,8 +166,8 @@ impl<'a> Iterator for Pieces<'a> {
     type Item = Piece<'a>;
 
     fn next(&mut self) -> Option<Piece<'a>> {
-        if let Some(cite) = self.held.take() {
-            return Some(Piece::Cite(cite));
+        if let Some(held) = self.held.take() {
+            return Some(held);
         }
         if self.ended {
             return None;
@@ -133,21 +181,26 @@ impl<'a> Iterator for Pieces<'a> {
                 self.at = open + 1;
                 continue;
             };
+            // A follow-up written inside fenced code is the code's text.
+            if matches!(kind, Kind::Next) && self.fenced_at(open) {
+                self.at = open + 1;
+                continue;
+            }
             let text = tidy(&answer[self.text_from..open]);
             let body = &after[body_at..];
             let (inner, taken) = match end_of(body) {
                 (Some(close), taken) => (Some(&body[..close]), taken),
                 (None, taken) => (None, taken),
             };
-            let cite = inner.filter(|_| exact).and_then(|inner| parse(kind, inner));
+            let mark = inner.filter(|_| exact).and_then(|inner| parse(kind, inner));
             self.at = open + 2 + body_at + taken;
             self.text_from = self.at;
-            match (text, cite) {
-                (Some(text), cite) => {
-                    self.held = cite;
+            match (text, mark) {
+                (Some(text), mark) => {
+                    self.held = mark;
                     return Some(Piece::Text(text));
                 }
-                (None, Some(cite)) => return Some(Piece::Cite(cite)),
+                (None, Some(mark)) => return Some(mark),
                 (None, None) => {}
             }
         }
@@ -176,12 +229,17 @@ fn end_of(body: &str) -> (Option<usize>, usize) {
     (None, body.len())
 }
 
-/// Whether what follows a `[[` starts a citation: `thread` or `event` in any case, with spaces
-/// around it or not, then a colon. Returns which, where what follows the colon starts, and
-/// whether it is written exactly (`thread:` or `event:`), which a citation that counts is.
+/// Whether what follows a `[[` starts a citation or a follow-up: `thread`, `event` or `next` in
+/// any case, with spaces around it or not, then a colon. Returns which, where what follows the
+/// colon starts, and whether it is written exactly (`thread:`, `event:` or `next:`), which a
+/// mark that counts is.
 fn start_of(after: &str) -> Option<(Kind, usize, bool)> {
     let word_at = after.trim_start_matches(' ');
-    for (word, kind) in [("thread", Kind::Thread), ("event", Kind::Event)] {
+    for (word, kind) in [
+        ("thread", Kind::Thread),
+        ("event", Kind::Event),
+        ("next", Kind::Next),
+    ] {
         let Some(written) = word_at.get(..word.len()) else {
             continue;
         };
@@ -198,20 +256,85 @@ fn start_of(after: &str) -> Option<(Kind, usize, bool)> {
     None
 }
 
-/// The citation of `kind` written as `inner` (what stands between the colon and the `]]`), if
-/// it is well formed.
-fn parse(kind: Kind, inner: &str) -> Option<Cite> {
+/// The mark of `kind` written as `inner` (what stands between the colon and the `]]`): a
+/// citation if it is well formed, or a follow-up, which is whatever it says until it is cleaned
+/// ([`FollowUps::labels`]).
+fn parse(kind: Kind, inner: &str) -> Option<Piece<'_>> {
     match kind {
-        Kind::Thread => is_id(inner).then(|| Cite::Thread(inner.to_owned())),
+        Kind::Thread => is_id(inner).then(|| Piece::Cite(Cite::Thread(inner.to_owned()))),
         Kind::Event => {
             let (day, key) = inner.split_once(':')?;
             let day = day_of(day)?;
-            is_key(key).then(|| Cite::Event {
-                day,
-                key: key.to_owned(),
+            is_key(key).then(|| {
+                Piece::Cite(Cite::Event {
+                    day,
+                    key: key.to_owned(),
+                })
             })
         }
+        Kind::Next => Some(Piece::Next(inner)),
     }
+}
+
+/// The follow-ups an answer ends with, gathered as the answer is read: give it every piece in
+/// order ([`FollowUps::saw`]), and it keeps the `[[next:…]]` marks that nothing but more of them
+/// comes after.
+#[derive(Default)]
+pub(crate) struct FollowUps<'a> {
+    /// The marks since the answer's last text or citation, as they were written.
+    marks: Vec<&'a str>,
+}
+
+/// Shows how many marks are held, and none of their words.
+impl std::fmt::Debug for FollowUps<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FollowUps({} marks)", self.marks.len())
+    }
+}
+
+impl<'a> FollowUps<'a> {
+    /// Takes in the answer's next piece. Text or a citation after a mark means the mark wasn't
+    /// at the answer's end, and it is forgotten.
+    pub(crate) fn saw(&mut self, piece: &Piece<'a>) {
+        match piece {
+            Piece::Next(mark) => self.marks.push(*mark),
+            Piece::Text(_) | Piece::Cite(_) => self.marks.clear(),
+        }
+    }
+
+    /// What the buttons say: the first [`MAX_NEXT`] of the marks the answer ends with, each
+    /// cleaned ([`label`]), without the ones that say nothing and the ones that say what an
+    /// earlier one does.
+    pub(crate) fn labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = Vec::new();
+        for mark in &self.marks {
+            let Some(label) = label(mark) else {
+                continue;
+            };
+            if labels.contains(&label) {
+                continue;
+            }
+            labels.push(label);
+            if labels.len() == MAX_NEXT {
+                break;
+            }
+        }
+        labels
+    }
+}
+
+/// What a follow-up's button says, and what it sends, for a mark written as `mark`: on one
+/// line, without the characters that are never seen ([`markdown::clean`]) or that control a
+/// terminal, and cut to [`MAX_NEXT_LENGTH`] characters. `None` when that leaves nothing.
+fn label(mark: &str) -> Option<String> {
+    let seen: String = markdown::clean(mark)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = seen.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = line.chars().take(MAX_NEXT_LENGTH).collect();
+    let cut = cut.trim_end();
+    (!cut.is_empty()).then(|| cut.to_owned())
 }
 
 /// Whether `id` can be a thread's id: 1 to [`MAX_ID`] characters, each of which an id may
@@ -298,7 +421,7 @@ mod tests {
             .iter()
             .filter_map(|piece| match piece {
                 Piece::Text(text) => Some(*text),
-                Piece::Cite(_) => None,
+                Piece::Cite(_) | Piece::Next(_) => None,
             })
             .collect()
     }
@@ -309,7 +432,7 @@ mod tests {
             .iter()
             .filter_map(|piece| match piece {
                 Piece::Cite(cite) => Some(cite.clone()),
-                Piece::Text(_) => None,
+                Piece::Text(_) | Piece::Next(_) => None,
             })
             .collect()
     }
@@ -597,10 +720,17 @@ mod tests {
             (filled("[[thread:"), 0),
             (filled("[[thread:18c2\n"), 0),
             (filled("- \n"), 0),
+            (filled("[[next:Draft replies to both]] "), 0),
+            (filled("[[next:Draft replies to both]]\n"), 0),
+            (filled("```\n[[next:a]]\n"), 0),
+            (filled("[[next:"), 0),
         ] {
             let started = std::time::Instant::now();
             let found = cites(&split(&answer)).len();
+            // The follow-ups are gathered in the same reading, and cleaned after it.
+            let offered = next(&answer).len();
             let took = started.elapsed();
+            assert!(offered <= MAX_NEXT, "{offered} follow-ups");
             assert!(
                 found >= cites_at_least,
                 "{found} citations, not {cites_at_least}"
@@ -620,5 +750,166 @@ mod tests {
         let shown = format!("{:?}", split(&format!("Lena's lease [[thread:{LENA}]]")));
         assert!(!shown.contains("Lena") && !shown.contains(LENA), "{shown}");
         assert!(shown.contains("12 characters"), "{shown}");
+        // A follow-up, and the follow-ups gathered, say as little.
+        let answer = "Lena is waiting.\n[[next:Draft a reply to Lena]]";
+        let pieces = split(answer);
+        let mut gathered = FollowUps::default();
+        for piece in &pieces {
+            gathered.saw(piece);
+        }
+        let shown = format!("{pieces:?} {gathered:?}");
+        assert!(
+            !shown.contains("Lena") && !shown.contains("Draft"),
+            "{shown}"
+        );
+        assert!(shown.contains("Next(21 characters)"), "{shown}");
+        assert!(shown.contains("FollowUps(1 marks)"), "{shown}");
+    }
+
+    /// What the buttons under `answer` say.
+    fn next(answer: &str) -> Vec<String> {
+        let mut gathered = FollowUps::default();
+        for piece in pieces(answer) {
+            gathered.saw(&piece);
+        }
+        gathered.labels()
+    }
+
+    #[test]
+    fn follow_ups_are_the_marks_an_answer_ends_with() {
+        let answer = format!(
+            "Two renewals are waiting on you:\n[[thread:{FIGMA}]]\n[[thread:{LENA}]]\n\n\
+             [[next:Draft replies to both]]\n[[next:Star them]]\n"
+        );
+        assert_eq!(next(&answer), ["Draft replies to both", "Star them"]);
+        // None of a mark is text, and the cards are where they were.
+        assert_eq!(
+            split(&answer),
+            vec![
+                Piece::Text("Two renewals are waiting on you:"),
+                thread(FIGMA),
+                thread(LENA),
+                Piece::Next("Draft replies to both"),
+                Piece::Next("Star them"),
+            ]
+        );
+        // On one line, and with nothing between them.
+        assert_eq!(
+            next("Done. [[next:Draft a reply]] [[next:Snooze it]][[next:Mark it done]]"),
+            ["Draft a reply", "Snooze it", "Mark it done"]
+        );
+        // An answer with none offers nothing.
+        assert!(next("Nothing is waiting on you.").is_empty());
+        assert!(next("").is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_before_the_answer_s_end_is_removed_and_not_offered() {
+        // Text after it.
+        let answer = "Lena is waiting. [[next:Draft a reply]] Figma can wait.";
+        assert!(next(answer).is_empty());
+        assert_eq!(
+            split(answer),
+            vec![
+                Piece::Text("Lena is waiting."),
+                Piece::Next("Draft a reply"),
+                Piece::Text(" Figma can wait."),
+            ]
+        );
+        // A card after it.
+        let answer = format!("[[next:Draft a reply]]\n[[thread:{LENA}]]");
+        assert!(next(&answer).is_empty());
+        assert_eq!(cites(&split(&answer)), [Cite::Thread(LENA.to_owned())]);
+        // Only the ones after the last text count.
+        let answer = "[[next:Star it]]\nLena is waiting.\n[[next:Draft a reply]]";
+        assert_eq!(next(answer), ["Draft a reply"]);
+        // Wherever one stands, nothing of it is shown.
+        for answer in [
+            "Lena is waiting. [[next:Draft a reply]] Figma can wait.",
+            "- [[next:Draft a reply]]\n- Figma can wait.",
+            "[[next:Draft a reply]]",
+            "Lena is waiting.\n[[next:Draft a reply",
+            "Lena is waiting.\n[[ next:Draft a reply]]",
+            "Lena is waiting.\n[[Next:Draft a reply]]",
+        ] {
+            for text in texts(&split(answer)) {
+                assert!(
+                    !text.contains("[[") && !text.contains("Draft"),
+                    "{text:?} from {answer:?}"
+                );
+            }
+        }
+        // One that isn't written exactly, or is left open, is removed and offers nothing.
+        for malformed in [
+            "[[ next:Draft a reply]]",
+            "[[Next:Draft a reply]]",
+            "[[next :Draft a reply]]",
+            "[[next:Draft a reply",
+            "[[next:Draft a reply]",
+        ] {
+            assert!(next(&format!("Lena is waiting.\n{malformed}")).is_empty());
+        }
+    }
+
+    #[test]
+    fn at_most_three_follow_ups_are_offered() {
+        let answer = "Done.\n[[next:One]]\n[[next:Two]]\n[[next:Three]]\n[[next:Four]]";
+        assert_eq!(next(answer), ["One", "Two", "Three"]);
+        // One that says nothing, or what another says, isn't counted.
+        let answer = "Done.\n[[next:]]\n[[next:One]]\n[[next: One ]]\n[[next:   ]]\n\
+                      [[next:Two]]\n[[next:\u{200b}]]\n[[next:Three]]\n[[next:Four]]";
+        assert_eq!(next(answer), ["One", "Two", "Three"]);
+        assert!(next("Done.\n[[next:]]").is_empty());
+        assert!(next("[[next:]]").is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_is_cleaned_and_cut_to_sixty_characters() {
+        // On one line, without what is never seen.
+        assert_eq!(
+            next("Done.\n[[next:  Draft\ta reply\u{202e} to\u{200b} Lena\u{2028}now\u{7}  ]]"),
+            ["Draft a reply to Lena now"]
+        );
+        // A single bracket is its text.
+        assert_eq!(
+            next("Done.\n[[next:Reply [briefly] to Lena]]"),
+            ["Reply [briefly] to Lena"]
+        );
+        // 200 characters are cut to 60, counted as characters.
+        let long = "é".repeat(200);
+        let offered = next(&format!("Done.\n[[next:{long}]]"));
+        assert_eq!(offered, ["é".repeat(60)]);
+        let words = "Draft a short reply to Lena about the lease ".repeat(5);
+        let offered = next(&format!("Done.\n[[next:{words}]]"));
+        let [label] = offered.as_slice() else {
+            panic!("one follow-up, not {}", offered.len());
+        };
+        assert!(label.chars().count() <= MAX_NEXT_LENGTH, "{label:?}");
+        assert!(words.starts_with(label.as_str()), "{label:?}");
+        assert!(!label.ends_with(' '), "{label:?}");
+    }
+
+    #[test]
+    fn a_follow_up_inside_fenced_code_is_the_code_s_text() {
+        let answer = "Write it like this:\n```\n[[next:Draft a reply]]\n```\nThat is all.";
+        assert!(next(answer).is_empty());
+        assert_eq!(split(answer), vec![Piece::Text(answer)]);
+        // At the answer's end too: it is still code.
+        let answer = "Write it like this:\n```text\n[[next:Draft a reply]]\n```";
+        assert!(next(answer).is_empty());
+        assert_eq!(split(answer), vec![Piece::Text(answer)]);
+        // One after the code has closed is a follow-up.
+        let answer = "Search with:\n```\nfrom:lena\n```\n[[next:Draft a reply]]";
+        assert_eq!(next(answer), ["Draft a reply"]);
+        assert_eq!(
+            split(answer),
+            vec![
+                Piece::Text("Search with:\n```\nfrom:lena\n```"),
+                Piece::Next("Draft a reply"),
+            ]
+        );
+        // And so is one between two blocks of code, though it isn't at the end.
+        let answer = "```\na\n```\n[[next:One]]\n```\n[[next:Two]]\n```\n[[next:Three]]";
+        assert_eq!(next(answer), ["Three"]);
     }
 }

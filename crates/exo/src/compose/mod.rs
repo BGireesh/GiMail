@@ -16,6 +16,7 @@
 //! draft with the AI tool chosen in Settings, and shows the rewrite beside the draft before
 //! anything changes ([`rewrite`]).
 
+mod agent;
 mod assistant;
 pub(crate) mod auto_bcc;
 mod availability;
@@ -59,6 +60,7 @@ use exo_commands::{Hint, Region, Toast};
 use exo_store::{Address, Alias, DraftAction, MessageDetail, ThreadDetail};
 use jiff::Timestamp;
 
+pub(crate) use agent::{Wanted, Writer, seal, write};
 pub(crate) use draft::{Field, Open};
 pub(crate) use factory::{Fields, uuid_v4};
 pub(crate) use files::{is_inline_image, mime_type};

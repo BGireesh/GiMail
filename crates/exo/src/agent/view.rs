@@ -32,7 +32,7 @@ use egui::{
     UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
 };
 use exo_store::{Chat, ChatId};
-use exo_ui::{Family, Font, TextStyle};
+use exo_ui::{Family, Font, SliderColors, SwitchRow, TextStyle};
 use jiff::Zoned;
 
 use super::{
@@ -112,6 +112,15 @@ const WELCOME: TextStyle = TextStyle::new(Font::new(Family::Sans, 600), 20.0, 28
 const NEW_CHAT: &str = "New chat";
 /// A narrow window's button for the list of chats.
 const CHATS: &str = "Chats";
+/// What the header's switch says: it is on while the agent can only look.
+const READ_ONLY: &str = "Read only";
+/// Between the switch's words and its pill.
+const SWITCH_GAP: f32 = 8.0;
+/// The switch's pill: a neutral grey off, and the accent on.
+const SWITCH: SliderColors = SliderColors {
+    off: Color32::from_rgb(0x73, 0x71, 0x6d),
+    on: Color32::from_rgb(0x71, 0x4c, 0xb6),
+};
 /// What typed with the transcript holding the keyboard stays the view's own key, and isn't
 /// typed into the box: `1` closes the view, `2` goes on to the week, and `/` only moves the
 /// keyboard to the box.
@@ -174,6 +183,8 @@ pub(super) struct Frame<'a> {
     pub now: &'a Zoned,
     /// The frame's time, for the spinner.
     pub time: f64,
+    /// Whether the agent may act on this device: the header's `Read only` switch is off.
+    pub may_act: bool,
 }
 
 /// What the view keeps between frames.
@@ -384,14 +395,31 @@ impl Texts {
     }
 
     /// The layout of the preview `text` on an act's card, in `color`, `width` wide: plain
-    /// text, with no marks read in it and no links, and at most
-    /// [`act_cards::PREVIEW_LINES`] lines, the last of which ends in `…` when there is more.
-    /// However long the text, no more of it is laid out than those lines can show.
-    fn preview(&mut self, ctx: &egui::Context, text: &str, color: Color32, width: f32) -> &Laid {
-        let key = (Kind::Preview, self.hasher.hash_one(text), text.len());
+    /// text, with no marks read in it and no links. With `whole`, all of it: what a proposal
+    /// would send or change is shown as it is, never cut. Otherwise at most
+    /// [`act_cards::PREVIEW_LINES`] lines, the last of which ends in `…` when there is more,
+    /// and no more of the text is laid out than those lines can show.
+    fn preview(
+        &mut self,
+        ctx: &egui::Context,
+        text: &str,
+        whole: bool,
+        color: Color32,
+        width: f32,
+    ) -> &Laid {
+        let key = (
+            Kind::Preview,
+            self.hasher.hash_one((text, whole)),
+            text.len(),
+        );
         let laid = self.laid.entry(key).or_insert_with(|| {
             let style = act_cards::PREVIEW;
-            let (start, more) = head(text, act_cards::PREVIEW_LINES, PIECE);
+            let (lines, most) = if whole {
+                (usize::MAX, usize::MAX)
+            } else {
+                (act_cards::PREVIEW_LINES, PIECE)
+            };
+            let (start, more) = head(text, lines, most);
             let mut job = LayoutJob::default();
             job.append(start, 0.0, style.format(color));
             if more {
@@ -399,8 +427,10 @@ impl Texts {
                 job.append("\n…", 0.0, style.format(color));
             }
             job.wrap.max_width = width;
-            job.wrap.max_rows = act_cards::PREVIEW_LINES;
-            job.wrap.overflow_character = Some('…');
+            if !whole {
+                job.wrap.max_rows = act_cards::PREVIEW_LINES;
+                job.wrap.overflow_character = Some('…');
+            }
             let mut laid = Laid::default();
             laid.push(ctx, job, style, 0.0, None, Vec::new());
             laid
@@ -724,6 +754,23 @@ fn named(says: &str) -> String {
     says.to_lowercase().replace(' ', "-")
 }
 
+/// Where each of an answer's follow-ups is drawn, from the top left of their block: side by
+/// side, and on a new row when the next doesn't fit in `width`.
+fn next_places(ctx: &egui::Context, labels: &[String], width: f32) -> Vec<Vec2> {
+    let mut places = Vec::with_capacity(labels.len());
+    let (mut x, mut y) = (0.0, 0.0);
+    for label in labels {
+        let wide = button_width(ctx, label, false);
+        if x > 0.0 && x + wide > width {
+            x = 0.0;
+            y += BUTTON_HEIGHT + PROMPT_GAP;
+        }
+        places.push(vec2(x, y));
+        x += wide + PROMPT_GAP;
+    }
+    places
+}
+
 /// One block of the transcript, placed.
 struct Placed<'a> {
     /// The block.
@@ -782,9 +829,8 @@ pub(super) fn show(
     // reported first, so that what the press is on can give the keyboard back.
     let pressed = ui.input(|input| input.pointer.primary_pressed());
 
-    // The header: `Chats` in a narrow window, the chat's title, and `New chat`.
-    // wave 1 D: the switch that lets the agent act, named `may-act`, goes in the header
-    // too and reports `Action::MayAct`.
+    // The header: `Chats` in a narrow window, the chat's title, the `Read only` switch, and
+    // `New chat`.
     let header_top = pane.top() + (HEADER - BUTTON_HEIGHT) / 2.0;
     let mut title_left = pane.left() + MARGIN;
     let mut chats_button = None;
@@ -819,12 +865,40 @@ pub(super) fn show(
     if clicked {
         did.push(Did::Run(Action::NewChat));
     }
+    // The switch, left of `New chat`: on while the agent can only look. A click asks for the
+    // other, and the page asks the user first before the agent may act.
+    let switch_width = BUTTON.width(&ctx, READ_ONLY) + SWITCH_GAP + exo_ui::SLIDER_SIZE.x;
+    let switch = Rect::from_min_size(
+        pos2(new_chat.left() - GAP - switch_width, header_top),
+        vec2(switch_width, BUTTON_HEIGHT),
+    );
+    let switch_id = exo_ui::id(&ctx, "agent-may-act");
+    let flipped = SwitchRow::new(
+        switch_id,
+        switch,
+        READ_ONLY,
+        BUTTON,
+        palette.ink(0.7, 0.7),
+        !frame.may_act,
+    )
+    .slider_id(switch_id.with("slider"))
+    .offsets(
+        BUTTON_TEXT_TOP,
+        (BUTTON_HEIGHT - exo_ui::SLIDER_SIZE.y) / 2.0,
+    )
+    .colors(SWITCH)
+    .show(ui)
+    .clicked();
+    state.buttons.push(("may-act".to_owned(), switch));
+    if flipped {
+        did.push(Did::Run(Action::MayAct(!frame.may_act)));
+    }
     TITLE.paint_line(
         ui.painter(),
         pos2(title_left, pane.top() + (HEADER - TITLE.line_height) / 2.0),
         title,
         palette.ink(0.8, 0.85),
-        Some((new_chat.left() - title_left - MARGIN).max(0.0)),
+        Some((switch.left() - title_left - MARGIN).max(0.0)),
     );
     ui.painter().hline(
         pane.left()..=pane.right(),
@@ -854,6 +928,7 @@ pub(super) fn show(
         chip: frame.chip,
         notice: frame.notice,
         last_question: frame.last_question,
+        may_act: frame.may_act,
     };
     let input_height = input.height(&ctx, typed, width);
     let input_area = Rect::from_min_size(
@@ -1091,14 +1166,15 @@ fn transcript(
                 let body = card.body.as_deref().map(|body| {
                     state
                         .texts
-                        .preview(&ctx, body, palette.text_base_default, inner)
+                        .preview(&ctx, body, card.asks(), palette.text_base_default, inner)
                         .height
                 });
                 act_cards::place(card, body).height
             }
             Shown::Buttons(_) => BUTTON_HEIGHT,
-            // wave 1 D: the height of the row of follow-ups under the last answer.
-            Shown::Next(_) => 0.0,
+            Shown::Next(labels) => next_places(&ctx, labels, width)
+                .last()
+                .map_or(0.0, |last| last.y + BUTTON_HEIGHT),
             Shown::Suggestions => suggestions_height(),
         };
         placed.push(Placed {
@@ -1363,10 +1439,12 @@ fn transcript(
                 let rect = Rect::from_min_size(pos2(left, top), vec2(width, at.height));
                 let inner = act_cards::text_width(width);
                 let ink = palette.text_base_default;
-                let body = card
-                    .body
-                    .as_deref()
-                    .map(|body| state.texts.preview(&ctx, body, ink, inner).height);
+                let body = card.body.as_deref().map(|body| {
+                    state
+                        .texts
+                        .preview(&ctx, body, card.asks(), ink, inner)
+                        .height
+                });
                 let parts = act_cards::place(card, body);
                 if visible {
                     act_cards::paint(ui, rect, card, &parts);
@@ -1374,7 +1452,7 @@ fn transcript(
                 // Its preview is text that can be selected, so it is given to the selection
                 // in view or not, as an answer's text is.
                 if let (Some(body), Some(text_at)) = (card.body.as_deref(), parts.text_at(rect)) {
-                    let laid = state.texts.preview(&ctx, body, ink, inner);
+                    let laid = state.texts.preview(&ctx, body, card.asks(), ink, inner);
                     paint(
                         ui,
                         &mut state.selection,
@@ -1395,9 +1473,22 @@ fn transcript(
                     }
                 }
             }
-            // wave 1 D: the follow-ups under the last answer, each a button named `next-{i}`
-            // that reports `Action::Next(i)`.
-            Shown::Next(_) => {}
+            // The follow-ups under the last answer. What one says is the agent's, so a
+            // button is known by its place and never by its words.
+            Shown::Next(labels) => {
+                if !visible {
+                    continue;
+                }
+                let places = next_places(&ctx, labels, width);
+                for (index, (label, place)) in labels.iter().zip(places).enumerate() {
+                    let id = exo_ui::id(&ctx, ("agent-next", index));
+                    let (rect, clicked) = button(ui, id, pos2(left, top) + place, label, false);
+                    state.buttons.push((format!("next-{index}"), rect));
+                    if clicked {
+                        did.push(Did::Run(Action::Next(index)));
+                    }
+                }
+            }
             Shown::Buttons(buttons) => {
                 if !visible {
                     continue;

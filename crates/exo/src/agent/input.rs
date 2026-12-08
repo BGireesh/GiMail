@@ -47,8 +47,10 @@ const SEND: f32 = 28.0;
 const SEND_GAP: f32 = 4.0;
 /// The chip's `×`: its box's side.
 const CLOSE: f32 = 16.0;
-/// What the empty box says.
+/// What the empty box says while the agent can only look.
 const HINT: &str = "Ask about your mail and calendar…";
+/// What the empty box says while the agent may act.
+const HINT_ACT: &str = "Ask about your mail or hand over a job…";
 /// The notice's link.
 const SETTINGS: &str = "Settings";
 /// How many characters short of the most a question may have the count of them starts to show.
@@ -65,6 +67,8 @@ pub(super) struct State {
     pub(super) said: Option<String>,
     /// Whether the send button was drawn last frame as one a click sends with (for tests).
     pub(super) lit: bool,
+    /// What the box said it is for last frame, which it shows while it is empty (for tests).
+    pub(super) hint: &'static str,
 }
 
 /// What the input area is this frame.
@@ -84,6 +88,8 @@ pub(super) struct Input<'a> {
     pub notice: Option<&'a str>,
     /// The chat's last question, which Up brings back.
     pub last_question: Option<&'a str>,
+    /// Whether the agent may act on this device, which the empty box's words follow.
+    pub may_act: bool,
 }
 
 /// What the user did in the input area this frame.
@@ -368,11 +374,13 @@ impl Input<'_> {
         if typed.chars().count() > MAX_QUESTION {
             *typed = typed.chars().take(MAX_QUESTION).collect();
         }
+        let hint = if self.may_act { HINT_ACT } else { HINT };
+        state.hint = hint;
         if typed.is_empty() {
             TYPED.paint_line(
                 ui.painter(),
                 text_rect.min,
-                HINT,
+                hint,
                 palette.text_base_subdued,
                 Some(wrap),
             );
@@ -524,6 +532,7 @@ mod tests {
             chip: None,
             notice: None,
             last_question: None,
+            may_act: false,
         };
         let long = "renewal ".repeat(490);
         assert_eq!(

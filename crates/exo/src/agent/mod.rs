@@ -57,7 +57,7 @@ use exo_ai::{
     Choice,
     agent::{IDLE_LIMIT, TOOL_LIMIT},
 };
-use exo_commands::Region;
+use exo_commands::{Region, Toast};
 use exo_store::{ActId, ActState, Chat, ChatId, ChatMessage, ChatRole, ChatState, ThreadId};
 use jiff::civil::Date;
 
@@ -201,17 +201,13 @@ pub(crate) enum Action {
     /// A button on an act's card: `Undo`, or a proposal's `Approve` and the like.
     Act(ActId, Press),
     /// One of the follow-ups under the chat's last answer, by its place: send it.
-    #[expect(
-        dead_code,
-        reason = "wave 1 D of the mail agent stage 2 plan draws an answer's follow-ups, whose clicks are this"
-    )]
     Next(usize),
-    /// The header's switch: let the agent act on this device, or only look.
-    #[expect(
-        dead_code,
-        reason = "wave 1 D of the mail agent stage 2 plan draws the header's switch, whose click is this"
-    )]
+    /// The header's `Read only` switch: let the agent act on this device, which is asked about
+    /// first, or only look.
     MayAct(bool),
+    /// A toast's `Open`, after a run ended while the user was elsewhere: show the view, and
+    /// this chat in it.
+    OpenChat(ChatId),
 }
 
 /// Shows which action it is, and nothing it carries: a chat's id, a thread's, an event's key
@@ -245,6 +241,7 @@ impl std::fmt::Debug for Action {
             Self::Act(..) => "Act",
             Self::Next(_) => "Next",
             Self::MayAct(_) => "MayAct",
+            Self::OpenChat(_) => "OpenChat",
         })
     }
 }
@@ -267,6 +264,11 @@ enum Prompt {
         /// The selected button: `Delete` is 0 and `Cancel` is 1.
         selected: usize,
     },
+    /// The `Read only` switch, turned off: whether to let the agent make changes.
+    LetAct {
+        /// The selected button: `Allow` is 0 and `Cancel` is 1.
+        selected: usize,
+    },
 }
 
 /// Shows which prompt it is and how long its text is, and no address or title.
@@ -285,6 +287,10 @@ impl std::fmt::Debug for Prompt {
                 .field("title", &title.chars().count())
                 .field("selected", selected)
                 .finish_non_exhaustive(),
+            Self::LetAct { selected } => f
+                .debug_struct("LetAct")
+                .field("selected", selected)
+                .finish(),
         }
     }
 }
@@ -295,18 +301,30 @@ impl Prompt {
     /// The delete prompt's title and buttons, and what it says under the chat's title.
     const DELETE: (&'static str, [&'static str; 2]) = ("Delete this chat?", ["Delete", "Cancel"]);
     const DELETE_TEXT: &'static str = "It can't be undone.";
+    /// The title and buttons of the prompt that lets the agent act.
+    const LET: (&'static str, [&'static str; 2]) =
+        ("Let the agent make changes?", ["Allow", "Cancel"]);
+    /// What that prompt says, a paragraph to a line.
+    const LET_TEXT: [&'static str; 2] = [
+        "It can label, snooze, star and mark mail, write drafts and add notes on its own. Each shows as a card you can undo.",
+        "Sending, deleting and calendar changes always ask you first.",
+    ];
 
     /// The selected button.
     fn selected(&self) -> usize {
         match self {
-            Self::OpenLink { selected, .. } | Self::DeleteChat { selected, .. } => *selected,
+            Self::OpenLink { selected, .. }
+            | Self::DeleteChat { selected, .. }
+            | Self::LetAct { selected } => *selected,
         }
     }
 
     /// Moves the selection by `step` buttons, round the two.
     fn select(&mut self, step: isize) {
         match self {
-            Self::OpenLink { selected, .. } | Self::DeleteChat { selected, .. } => {
+            Self::OpenLink { selected, .. }
+            | Self::DeleteChat { selected, .. }
+            | Self::LetAct { selected } => {
                 *selected = exo_ui::Alert::move_selection(*selected, 2, step, true);
             }
         }
@@ -322,6 +340,7 @@ impl Prompt {
                 Self::DELETE.1,
                 vec![title.as_str(), Self::DELETE_TEXT],
             ),
+            Self::LetAct { .. } => (Self::LET.0, Self::LET.1, Self::LET_TEXT.to_vec()),
         }
     }
 }
@@ -378,8 +397,15 @@ pub(crate) struct Agent {
     /// What the line under the input box says of a question that couldn't be put in the store,
     /// until the next is sent or another chat shows.
     unsent: Option<&'static str>,
-    /// What the view is asking, over itself: whether to open a link, or to delete a chat.
+    /// What the view is asking, over itself: whether to open a link, to delete a chat, or to
+    /// let the agent act.
     prompt: Option<Prompt>,
+    /// The chats a run of this page's ended in while the user wasn't looking, or left something
+    /// to approve in, until each is shown. Kept here and nowhere else: a relaunch forgets them.
+    unseen: HashSet<ChatId>,
+    /// How many runs have ended whose chats the store is still being read for, to tell whether
+    /// each is one the user hasn't seen.
+    ending: usize,
     /// Raised whenever the chat that shows, its run or its cards may have changed.
     stamp: u64,
     /// The [`stamp`](Self::stamp) the chat's citations were last looked through at.
@@ -513,11 +539,19 @@ impl Mail {
                     });
                 }
             }
-            Action::Delete(chat) => self.agent_delete(&chat),
+            Action::Delete(chat) => {
+                self.agent.unseen.remove(&chat);
+                self.agent_delete(&chat);
+            }
             Action::Answer(button) => match (self.agent.prompt.take(), button) {
                 (Some(Prompt::OpenLink { url, .. }), 0) => self.open_url(&url),
                 (Some(Prompt::DeleteChat { chat, .. }), 0) => {
                     self.agent_run(Action::Delete(chat), now);
+                }
+                // The next question's run may act. One under way goes on as it began.
+                (Some(Prompt::LetAct { .. }), 0) => {
+                    self.account
+                        .update_device_settings(|device| device.agent_may_act = true);
                 }
                 // `Cancel`, and an answer to a prompt that is gone.
                 _ => {}
@@ -563,10 +597,43 @@ impl Mail {
                 let at = self.clock.now().timestamp();
                 self.agent_press(id, press, at);
             }
-            // wave 1 D: send the follow-up at this place under the last answer.
-            Action::Next(_) => {}
-            // wave 1 D: write the device's setting, so the next question's run may act or not.
-            Action::MayAct(_) => {}
+            // Sent as it is offered, and not with what the user is looking at, which stays for
+            // the next question they type, as it does for `Continue`.
+            Action::Next(at) => {
+                let asked = self
+                    .agent_shown()
+                    .into_iter()
+                    .find_map(|block| match block {
+                        Shown::Next(mut labels) if at < labels.len() => {
+                            Some(labels.swap_remove(at))
+                        }
+                        _ => None,
+                    });
+                if let Some(asked) = asked
+                    && self.agent_ask(&asked, Vec::new(), false)
+                {
+                    self.agent.view.follow();
+                }
+                self.agent.input = true;
+            }
+            // Letting the agent act is asked about first, with `Cancel` selected, so Enter
+            // changes nothing. Going back to only looking is not: it takes nothing from the
+            // user. Either way it is the next question's run that the setting is read for.
+            Action::MayAct(may) => {
+                if may {
+                    self.agent.prompt = Some(Prompt::LetAct { selected: 1 });
+                } else {
+                    self.account
+                        .update_device_settings(|device| device.agent_may_act = false);
+                }
+                self.agent.input = true;
+            }
+            Action::OpenChat(chat) => {
+                if !self.agent.open {
+                    self.agent_run(Action::Open, now);
+                }
+                self.agent_run(Action::Show(chat), now);
+            }
         }
     }
 
@@ -727,10 +794,9 @@ impl Mail {
         };
         // An answer's buttons send, and nothing can be sent here while a run of this page's is
         // under way: the answer before a question on its way into the store has none.
-        // wave 1 D: the follow-ups under the last answer (`Shown::Next`) send too, and go with
-        // the buttons here.
+        // The follow-ups under the last answer send too, and go with the buttons.
         if self.agent_live().is_some() {
-            shown.retain(|block| !matches!(block, Shown::Buttons(_)));
+            shown.retain(|block| !matches!(block, Shown::Buttons(_) | Shown::Next(_)));
         }
         // A card whose button was pressed has none until the press has ended, so that it
         // can't be pressed again while what it does is under way.
@@ -752,6 +818,10 @@ impl Mail {
         if !self.agent.open || gate::gate(self.ai.as_ref()).is_some() {
             return;
         }
+        // The chat that shows is seen.
+        if let Some(chat) = &self.agent.chat {
+            self.agent.unseen.remove(chat);
+        }
         self.agent_read_chats();
         self.agent_read_messages();
         self.agent_read_acts();
@@ -772,6 +842,11 @@ impl Mail {
                 Ok(chats) => ui.send(move |mail| {
                     mail.agent.chats_read = Some(version);
                     if mail.agent.chats_version == version {
+                        // A chat that is gone, deleted in this account's other tab, has
+                        // nothing left to see.
+                        mail.agent
+                            .unseen
+                            .retain(|unseen| chats.iter().any(|chat| &chat.id == unseen));
                         mail.agent.chats = chats;
                     }
                 }),
@@ -1012,6 +1087,78 @@ impl Mail {
         });
     }
 
+    /// Takes in that a run of this page's has ended in `chat`, with `message` its answer, in
+    /// any way but the user's `Stop`. When the view isn't up, or the run left something for
+    /// the user to approve, the chat is one they haven't seen: the rail's Agent row gets a dot
+    /// until it is shown, and when the view isn't up a toast says so, with `Open`.
+    ///
+    /// Whether anything was left to approve and what the chat is called are the store's to
+    /// say, so it is read first, and [`Mail::agent_busy`] holds until it has been.
+    pub(super) fn agent_run_ended(&mut self, chat: ChatId, message: String) {
+        let closed = !self.agent.open;
+        self.agent.ending += 1;
+        let (store, ui) = (self.account.loader().store, self.ui_sender());
+        self.account.runtime().spawn(async move {
+            let waiting = match store.chat_acts(&chat).await {
+                Ok(acts) => acts
+                    .iter()
+                    .any(|act| act.message == message && act.state == ActState::Proposed),
+                Err(_) => {
+                    log::warn!("agent: an ended run's acts couldn't be read from the store");
+                    false
+                }
+            };
+            // A chat deleted since has no title, and nothing to see.
+            let title = match store.chats().await {
+                Ok(chats) => chats
+                    .into_iter()
+                    .find(|listed| listed.id == chat)
+                    .map(|listed| listed.title),
+                Err(_) => {
+                    log::warn!("agent: an ended run's chat couldn't be read from the store");
+                    None
+                }
+            };
+            ui.send(move |mail| mail.agent_ended_unseen(chat, title, closed, waiting));
+        });
+    }
+
+    /// Marks `chat` as one the user hasn't seen, after a run ended in it: `closed` is whether
+    /// the view was closed when it did, and `waiting` whether it left something to approve.
+    /// `title` is the chat's, or `None` when the store no longer has it. Nothing is marked
+    /// when the user is looking at the chat by now.
+    fn agent_ended_unseen(
+        &mut self,
+        chat: ChatId,
+        title: Option<String>,
+        closed: bool,
+        waiting: bool,
+    ) {
+        self.agent.ending = self.agent.ending.saturating_sub(1);
+        self.ctx.request_repaint();
+        let Some(title) = title else {
+            return;
+        };
+        let looking = self.agent.open && self.agent.chat.as_ref() == Some(&chat);
+        if looking || !(closed || waiting) {
+            return;
+        }
+        self.agent.unseen.insert(chat.clone());
+        if closed && !self.agent.open {
+            let title = chat::short_title(&title);
+            let says = if waiting {
+                format!("Agent is waiting for you: {title}")
+            } else {
+                format!("Agent finished: {title}")
+            };
+            self.commands.toast(Toast::new(says).action(
+                "Open",
+                None,
+                commands::Action::Agent(Action::OpenChat(chat)),
+            ));
+        }
+    }
+
     /// Closes the Agent view, leaving the page under it as it was. Also for what opens over the
     /// whole page in its place (the week view).
     pub(crate) fn agent_close(&mut self) {
@@ -1069,6 +1216,26 @@ impl Mail {
         self.agent.open
     }
 
+    /// Whether the agent can only look on this device: the header's `Read only` switch is on.
+    pub fn agent_read_only(&self) -> bool {
+        !self.account.device_settings().agent_may_act
+    }
+
+    /// How many chats have a run's ending the user hasn't seen.
+    pub fn agent_unseen(&self) -> usize {
+        self.agent.unseen.len()
+    }
+
+    /// Whether the rail's Agent row has its dot: a run ended in a chat the user hasn't seen.
+    pub fn agent_dot(&self) -> bool {
+        !self.agent.unseen.is_empty()
+    }
+
+    /// What the empty input box said it is for last frame (for tests).
+    pub fn agent_hint(&self) -> String {
+        self.agent.view.input.hint.to_owned()
+    }
+
     /// Whether the agent has something under way, for [`Mail::is_idle`]: a run of this page's,
     /// in any chat, or something [`Mail::agent_tick`] reads that is due or not yet answered
     /// (the list of chats, the messages and the acts of the chat that shows, a citation's
@@ -1077,7 +1244,7 @@ impl Mail {
     /// and isn't waited for either.
     pub(crate) fn agent_busy(&self) -> bool {
         // A press goes on whether or not the view is up.
-        if !self.agent.runs.is_empty() || self.agent.acts.pressed() {
+        if !self.agent.runs.is_empty() || self.agent.acts.pressed() || self.agent.ending > 0 {
             return true;
         }
         if !self.agent.open || gate::gate(self.ai.as_ref()).is_some() {
@@ -1280,8 +1447,9 @@ impl Mail {
     }
 
     /// Where the view's button called `name` was drawn last frame, if it was (for tests):
-    /// `send` or `stop`, `input`, `new-chat`, `chats` in a narrow window, `chip-x`,
-    /// `notice-settings`, `suggest-N`, `steps-N` and `steps-stop`, `open-all`, `continue`,
+    /// `send` or `stop`, `input`, `new-chat`, `may-act` for the `Read only` switch, `chats` in a
+    /// narrow window, `chip-x`, `notice-settings`, `suggest-N`, `steps-N` and `steps-stop`,
+    /// `next-N` for the Nth follow-up under the last answer, `open-all`, `continue`,
     /// `try-again`, `retry`, `open-ai-settings`, `chat-N` and `chat-menu-N` for the Nth chat of
     /// the list, the open menu's `chat-rename` and `chat-delete`, and `act-N-undo` and the like
     /// for a button of the Nth act card from the top of the chat, counted from 0.
@@ -1434,6 +1602,7 @@ impl Mail {
                     last_question: last_question.as_deref(),
                     now: &self.now,
                     time: now,
+                    may_act: self.account.device_settings().agent_may_act,
                 };
                 did = view::show(ui, rect, &mut state, &mut typed, &frame);
             });

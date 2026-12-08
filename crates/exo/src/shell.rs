@@ -164,8 +164,16 @@ fn rows() -> [RailRow; 3] {
 /// The left rail, with the Mail, Calendar and Agent switcher and its knob under `app`, the one
 /// on screen. While there's somewhere to go `back` to, the rest of the rail under the switcher
 /// goes back. At Inbox Zero (`zero`) it's see-through over the photo, at once. Carbon's border
-/// goes (`border-right: 1px solid transparent`), and Snow's stays, black at .09.
-pub fn rail(ui: &Ui, rect: Rect, zero: bool, app: RailApp, back: bool) -> Option<RailAction> {
+/// goes (`border-right: 1px solid transparent`), and Snow's stays, black at .09. The Agent
+/// row has a dot (`agent_dot`) while a run has ended in a chat the user hasn't seen.
+pub fn rail(
+    ui: &Ui,
+    rect: Rect,
+    zero: bool,
+    app: RailApp,
+    back: bool,
+    agent_dot: bool,
+) -> Option<RailAction> {
     let palette = exo_ui::palette(ui.ctx());
     let painter = ui.painter();
     let border = match (zero, palette.theme) {
@@ -282,6 +290,14 @@ pub fn rail(ui: &Ui, rect: Rect, zero: bool, app: RailApp, back: bool) -> Option
         .show_at(ui, &response, Placement::Right(12.0));
         if response.clicked() && !active {
             action = Some(row.action);
+        }
+        if row.app == RailApp::Agent && agent_dot {
+            // Over the glyph's top right corner, as the settings gear's dot is over its.
+            settings_dot(
+                ui,
+                Rect::from_min_size(icon_rect.right_top() + vec2(-4.0, -2.0), Vec2::splat(6.0)),
+                zero,
+            );
         }
     }
 

@@ -38,11 +38,22 @@ const ACCOUNT: &str = "maya@brightmoor.co";
 /// A second account of the same person's, for what must keep two accounts apart.
 const PERSONAL: &str = "maya.okafor@gmail.com";
 
-/// The tools that change something at once, with their classes, in the order they are listed
-/// after the ten that only read.
-const ACTING: [(&str, Class); 2] = [
+/// The tools that change something or propose to, with their classes, in the order they are
+/// listed after the ten that only read.
+const ACTING: [(&str, Class); 13] = [
     ("star_threads", Class::Reversible),
     ("mark_read", Class::Reversible),
+    ("mark_done", Class::Reversible),
+    ("label_threads", Class::Reversible),
+    ("snooze_threads", Class::Reversible),
+    ("add_note", Class::Reversible),
+    ("propose_trash", Class::NeedsYes),
+    ("create_draft", Class::Reversible),
+    ("propose_send", Class::NeedsYes),
+    ("propose_rsvp", Class::NeedsYes),
+    ("propose_event", Class::NeedsYes),
+    ("propose_event_change", Class::NeedsYes),
+    ("propose_event_delete", Class::NeedsYes),
 ];
 
 /// What a call to a tool the toolbox doesn't have is answered with.
