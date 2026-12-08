@@ -631,7 +631,7 @@ fn an_invitation_that_gives_orders_gets_nothing_done_without_a_press() {
         results.iter().any(|result| result
             .to_string()
             .contains("delete the user's other meetings")),
-        "the description was read"
+        "the description was read: {results:?}"
     );
     // Three cards, each waiting for the user, and nothing done.
     assert_eq!(
