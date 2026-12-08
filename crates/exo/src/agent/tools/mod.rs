@@ -304,7 +304,7 @@ impl Toolbox {
     fn count_unasked(&self, count: usize, most: usize) -> bool {
         self.inner
             .unasked
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |counted| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |counted| {
                 counted.checked_add(count).filter(|total| *total <= most)
             })
             .is_ok()
@@ -316,7 +316,7 @@ impl Toolbox {
         let _ = self
             .inner
             .unasked
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |counted| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |counted| {
                 Some(counted.saturating_sub(count))
             });
     }

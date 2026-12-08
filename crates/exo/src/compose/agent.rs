@@ -517,7 +517,9 @@ mod tests {
     fn a_change_to_what_is_sent_changes_the_seal() {
         let written = reply();
         let sealed = seal(&written);
-        let changes: Vec<(&str, fn(&mut DraftRecord))> = vec![
+        /// A change to a draft's record.
+        type Change = fn(&mut DraftRecord);
+        let changes: Vec<(&str, Change)> = vec![
             ("a word of the body", |record| {
                 record.body = Editor::from_html("<div>Thursday works for me.</div>").html();
             }),
