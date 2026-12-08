@@ -1085,7 +1085,8 @@ impl Mail {
         }
         self.agent.chats_read != Some(self.agent.chats_version)
             || (self.agent_unread() && !self.agent_unreadable())
-            || self.agent.acts.unread(self.agent.chat.as_ref())
+            // A chat that couldn't be read shows nothing, its acts included.
+            || (self.agent.acts.unread(self.agent.chat.as_ref()) && !self.agent_unreadable())
             || !self.agent.looking.is_empty()
             || self.agent.notice.is_none()
     }
