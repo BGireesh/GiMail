@@ -1525,7 +1525,7 @@ async fn trash_takes_at_most_50_threads_and_its_card_lists_every_one() {
     );
     assert_eq!(card.lines, lines);
     assert!(
-        card.lines.iter().all(|line| !line.contains(" more")),
+        card.lines.iter().all(|line| !line.starts_with("and ")),
         "nothing is left for the user to guess at"
     );
     assert_eq!(woken.load(Ordering::Relaxed), 0, "nothing is sent");
