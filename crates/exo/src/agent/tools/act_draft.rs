@@ -12,9 +12,12 @@
 //!   quoted mail or files, and all of its text with the signature it would go out with now,
 //!   and has `Send`, `Edit` and `Don't send`. Nothing on that card is cut.
 //!
-//! A reply may copy someone who isn't in its thread. Both cards then say so on that
+//! A reply may go to someone its thread doesn't know. Both cards then say so on that
 //! recipient's line (`Cc: priya@northwind-supply.com (new to this thread)`), and the card that
-//! asks to send says that the new recipients get the quoted mail.
+//! asks to send says that the new recipients get the quoted mail. The thread knows whoever
+//! wrote in it and whoever the user wrote to in it ([`participants`]). An address that only
+//! someone else's mail names, as a copy or as where to reply, is new: a mail can name any
+//! address it likes there.
 //!
 //! Neither tool sends anything. A mail goes out only when the user presses `Send` on the
 //! card, which `agent/press/draft.rs` carries out, and only if the draft is still the one the
@@ -27,7 +30,7 @@
 use exo_ai::agent::ToolSpec;
 use exo_store::{
     Act, ActId, ActState, Address, Alias, DraftAction, DraftRecord, MessageDetail, Settings,
-    ThreadDetail, ThreadId,
+    ThreadDetail, ThreadId, labels,
 };
 use serde_json::{Value, json};
 
@@ -108,7 +111,9 @@ const NOT_SENT: &str = "Not sent";
 const UNFINISHED_SEND: &str = "May not have finished. Check Sent and Drafts.";
 /// What a proposal's card says once its mail went, when its note says no more.
 const SENT: &str = "Sent";
-/// What a proposal's act notes once the user took the send back.
+/// What a proposal's act notes once the user took the send back. It is noted only when
+/// nobody else can have: a hold that Email may have taken off itself is noted as plain
+/// `Not sent`.
 const TOOK_BACK: &str = "Not sent: you took it back";
 /// What a proposal's act notes once its draft was discarded while it was held to be sent.
 const DRAFT_DISCARDED: &str = "Not sent: the draft was discarded";
@@ -133,7 +138,7 @@ pub(super) fn specs(_toolbox: &Toolbox) -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "create_draft",
-            description: "Writes a draft and saves it to the user's drafts. It never sends anything: the user sees a card with the draft and can open or discard it. Give either `reply_to`, to reply in a thread to its last mail from someone else (the recipients and the subject come from the thread; a reply carries the thread's quoted mail, so anyone `cc` or `bcc` adds who isn't in the thread yet is marked as new to it on the card), or `to` and `subject` for a new mail. The user's signature and, for a reply, the quoted original are added for you, so `body` is only what you write. The result's `draft` is what propose_send takes. To change a draft, write a new one."
+            description: "Writes a draft and saves it to the user's drafts. It never sends anything: the user sees a card with the draft and can open or discard it. Give either `reply_to`, to reply in a thread to its last mail from someone else (the recipients and the subject come from the thread; a reply carries the thread's quoted mail, so a recipient who hasn't written in the thread and whom the user hasn't written to in it is marked as new to it on the card), or `to` and `subject` for a new mail. The user's signature and, for a reply, the quoted original are added for you, so `body` is only what you write. The result's `draft` is what propose_send takes. To change a draft, write a new one."
                 .to_owned(),
             schema: schema(
                 json!({
@@ -218,8 +223,9 @@ pub(crate) struct Written {
     pub cc: Vec<String>,
     /// The addresses that get a copy the others don't see.
     pub bcc: Vec<String>,
-    /// Those of a reply's recipients who aren't in its thread: neither the user nor anyone a
-    /// mail of the thread is from or to. They get the thread's quoted mail.
+    /// Those of a reply's recipients its thread doesn't know ([`participants`]): neither the
+    /// user, nor anyone who wrote in the thread, nor anyone the user wrote to in it. They get
+    /// the thread's quoted mail.
     pub new: Vec<String>,
     /// Its subject.
     pub subject: String,
@@ -425,9 +431,10 @@ fn unseen(character: char) -> bool {
 }
 
 /// Whether the address `email` shows on a card as it is written. One that is `known`, the
-/// user's own or one of the thread a reply is in, may be in any script, as long as it has no
-/// blank, no control character and nothing that doesn't show ([`unseen`]). Any other, which
-/// the model gave, must be ASCII with no blank and no control character.
+/// user's own or one the thread a reply is in knows ([`participants`]), may be in any script,
+/// as long as it has no blank, no control character and nothing that doesn't show
+/// ([`unseen`]). Any other, which the model gave or only someone else's mail names, must be
+/// ASCII with no blank and no control character.
 pub(super) fn shows(email: &str, known: bool) -> bool {
     if email.is_empty() {
         return false;
@@ -441,9 +448,22 @@ pub(super) fn shows(email: &str, known: bool) -> bool {
     }
 }
 
+/// Whether the user sent `message`: it is from one of their addresses, the mail server filed
+/// it as sent, and it isn't a draft. A mail that only says it is from the user, as anyone can
+/// write, was not filed so.
+fn sent_by_user(message: &MessageDetail) -> bool {
+    message.from.as_ref().is_some_and(|from| from.is_me)
+        && message.has_label(labels::SENT)
+        && !message.is_draft()
+}
+
 /// The addresses a draft's recipient is no stranger among: the user's own (their address `me`
-/// and their `aliases`) and, for a reply in `thread`, everyone a mail of the thread is from or
-/// to.
+/// and their `aliases`) and, for a reply in `thread`, whoever a mail of the thread is from
+/// and whoever a mail the user sent in it ([`sent_by_user`]) is to or copies.
+///
+/// Who someone else's mail is to, copies or asks replies to be sent to is not among them:
+/// the sender of a mail writes those as they like, so an address there may be one that a
+/// mail's text then asks the agent to copy. Such a recipient is marked as new on the cards.
 pub(super) fn participants(
     thread: Option<&ThreadDetail>,
     me: &str,
@@ -453,8 +473,10 @@ pub(super) fn participants(
     known.extend(aliases.iter().map(|alias| alias.email.clone()));
     for message in thread.into_iter().flat_map(|thread| &thread.messages) {
         known.extend(message.from.iter().map(|contact| contact.email.clone()));
-        for list in [&message.to, &message.cc, &message.bcc, &message.reply_to] {
-            known.extend(list.iter().map(|contact| contact.email.clone()));
+        if sent_by_user(message) {
+            for list in [&message.to, &message.cc] {
+                known.extend(list.iter().map(|contact| contact.email.clone()));
+            }
         }
     }
     known

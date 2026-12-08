@@ -28,6 +28,7 @@ pub(crate) use sync::content;
 use self::files::local_files;
 use crate::db::{DraftRow, MessageRow};
 use crate::error::Result;
+use crate::ids::ThreadId;
 use crate::ids::labels::{DRAFT, SENT};
 use crate::store::{Store, reindex};
 
@@ -145,25 +146,50 @@ impl Store {
     /// A draft's row goes when it is sent, and also once a discard reaches the mail server or the
     /// draft is deleted elsewhere, so a row that is gone doesn't say the mail went.
     ///
+    /// The draft's row is read first, by its id, and a draft that is still there is answered
+    /// from it alone. The sent message is looked for only after that: among the messages of
+    /// `thread` when the draft has one, which is what a reply's caller gives, and otherwise
+    /// among all the stored messages, which no index helps with, so a caller that asks often
+    /// gives a thread or asks rarely. With an empty `rfc822_id` no message is looked for at
+    /// all, and only a discard shows.
+    ///
     /// # Errors
     /// On database failures.
-    pub async fn draft_went(&self, id: &str, rfc822_id: &str) -> Result<Option<bool>> {
+    pub async fn draft_went(
+        &self,
+        id: &str,
+        rfc822_id: &str,
+        thread: Option<&ThreadId>,
+    ) -> Result<Option<bool>> {
         let mut db = self.inner.db.clone();
+        let row = DraftRow::filter_by_id(id).first().exec(&mut db).await?;
+        let discarded = match row {
+            Some(row) if !row.discarded => return Ok(None),
+            Some(_) => true,
+            None => false,
+        };
         if !rfc822_id.is_empty() {
-            let sent = MessageRow::filter(MessageRow::fields().rfc822_id().eq(rfc822_id))
-                .exec(&mut db)
-                .await?
-                .into_iter()
-                .any(|message| {
-                    let has = |label: &str| message.label_ids.iter().any(|held| held == label);
-                    has(SENT) && !has(DRAFT)
-                });
+            let messages = match thread {
+                Some(thread) => {
+                    MessageRow::filter_by_thread_id(thread.as_str())
+                        .exec(&mut db)
+                        .await?
+                }
+                None => {
+                    MessageRow::filter(MessageRow::fields().rfc822_id().eq(rfc822_id))
+                        .exec(&mut db)
+                        .await?
+                }
+            };
+            let sent = messages.into_iter().any(|message| {
+                let has = |label: &str| message.label_ids.iter().any(|held| held == label);
+                message.rfc822_id.as_deref() == Some(rfc822_id) && has(SENT) && !has(DRAFT)
+            });
             if sent {
                 return Ok(Some(true));
             }
         }
-        let row = DraftRow::filter_by_id(id).first().exec(&mut db).await?;
-        Ok(row.filter(|row| row.discarded).map(|_| false))
+        Ok(discarded.then_some(false))
     }
 
     /// Every draft compose has, discarded ones aside.
@@ -519,7 +545,10 @@ mod tests {
             .expect("saves");
         assert!(store.draft(kept).await.expect("reads").is_some());
         assert_eq!(
-            store.draft_went(kept, &rfc(kept)).await.expect("reads"),
+            store
+                .draft_went(kept, &rfc(kept), None)
+                .await
+                .expect("reads"),
             None
         );
         // Nor while it is held to be sent: held is not sent.
@@ -528,13 +557,19 @@ mod tests {
             .await
             .expect("holds");
         assert_eq!(
-            store.draft_went(kept, &rfc(kept)).await.expect("reads"),
+            store
+                .draft_went(kept, &rfc(kept), None)
+                .await
+                .expect("reads"),
             None
         );
         // Its Gmail draft's message, which has the same Message-ID, is no sent mail.
         store_message(&store, "18c3b07d5e1a9d00", &rfc(kept), &[DRAFT]).await;
         assert_eq!(
-            store.draft_went(kept, &rfc(kept)).await.expect("reads"),
+            store
+                .draft_went(kept, &rfc(kept), None)
+                .await
+                .expect("reads"),
             None
         );
 
@@ -547,7 +582,7 @@ mod tests {
         assert_eq!(store.draft(discarded).await.expect("reads"), None);
         assert_eq!(
             store
-                .draft_went(discarded, &rfc(discarded))
+                .draft_went(discarded, &rfc(discarded), None)
                 .await
                 .expect("reads"),
             Some(false)
@@ -556,10 +591,13 @@ mod tests {
         // A draft with no row and no sent message: the store can't say what became of it.
         assert_eq!(store.draft(sent).await.expect("reads"), None);
         assert_eq!(
-            store.draft_went(sent, &rfc(sent)).await.expect("reads"),
+            store
+                .draft_went(sent, &rfc(sent), None)
+                .await
+                .expect("reads"),
             None
         );
-        assert_eq!(store.draft_went(sent, "").await.expect("reads"), None);
+        assert_eq!(store.draft_went(sent, "", None).await.expect("reads"), None);
         // Another mail the user sent, and one that only came in with that Message-ID, say
         // nothing of this draft.
         store_message(
@@ -571,14 +609,59 @@ mod tests {
         .await;
         store_message(&store, "18c3b07d5e1a9d02", &rfc(sent), &["INBOX"]).await;
         assert_eq!(
-            store.draft_went(sent, &rfc(sent)).await.expect("reads"),
+            store
+                .draft_went(sent, &rfc(sent), None)
+                .await
+                .expect("reads"),
             None
         );
         // Once its sent message is stored, it went.
         store_message(&store, "18c3b07d5e1a9d03", &rfc(sent), &[SENT]).await;
         assert_eq!(
-            store.draft_went(sent, &rfc(sent)).await.expect("reads"),
+            store
+                .draft_went(sent, &rfc(sent), None)
+                .await
+                .expect("reads"),
             Some(true)
+        );
+        // Looked for in its thread alone, it is found there and in no other thread, and it
+        // isn't looked for at all without its Message-ID.
+        let its = ThreadId::new("18c3b07d5e1a9c42");
+        assert_eq!(
+            store
+                .draft_went(sent, &rfc(sent), Some(&its))
+                .await
+                .expect("reads"),
+            Some(true)
+        );
+        let other = ThreadId::new("18c3b07d5e1a9c99");
+        assert_eq!(
+            store
+                .draft_went(sent, &rfc(sent), Some(&other))
+                .await
+                .expect("reads"),
+            None
+        );
+        assert_eq!(
+            store.draft_went(sent, "", Some(&its)).await.expect("reads"),
+            None
+        );
+        // Another mail of that thread, sent too, is not this draft's.
+        assert_eq!(
+            store
+                .draft_went("draft-other", &rfc("draft-never"), Some(&its))
+                .await
+                .expect("reads"),
+            None
+        );
+        // A draft that is still there is answered from its row, whatever is stored beside it.
+        store_message(&store, "18c3b07d5e1a9d04", &rfc(kept), &[SENT]).await;
+        assert_eq!(
+            store
+                .draft_went(kept, &rfc(kept), None)
+                .await
+                .expect("reads"),
+            None
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

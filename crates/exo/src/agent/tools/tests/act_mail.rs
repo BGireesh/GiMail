@@ -4,11 +4,14 @@
 //! recorded is read back from the store, with the card and the line for later turns that Email
 //! makes of it. What a press of a card's button would do is asked of the same functions the
 //! page asks (`undoing`, `approve`, `carry_out`, `take_back`, `discarding`), which make the
-//! change in the store.
+//! change in the store. Where two windows press at once, each press is moved and ended as the
+//! page moves and ends it ([`pressed`], [`ended`]), and what is checked is where the act then
+//! stands in the store and what its card says.
 
-use exo_store::{Act, LabelKind, ReminderStatus};
+use exo_store::{Act, ActId, LabelKind, ReminderStatus};
 
 use super::*;
+use crate::Mail;
 use crate::agent::tools::act_mail as mail_tools;
 
 /// How every answer to a call that only proposed ends.
@@ -80,6 +83,35 @@ async fn press_approve(store: &Store, act: &Act) {
         .await
         .expect("the act is moved");
     assert!(moved, "it was waiting");
+}
+
+/// Presses `press` on the card of act `id`, as far as the page goes before the act's domain
+/// carries the press out: the store moves the act, since the press applies to the state it is
+/// in. Returns the state it was in, and the act as the press left it.
+async fn pressed(store: &Store, id: &ActId, press: Press, minutes: i64) -> (Option<ActState>, Act) {
+    let (was, act) = Mail::agent_press_moved(store, id, press, at(minutes)).await;
+    (was, act.expect("the press applies to the act as it stands"))
+}
+
+/// Ends the press `press` of act `id`, which found the act in `was`, with how its domain said
+/// it went, as the page does. Returns where the act then stands and its note.
+async fn ended(
+    store: &Store,
+    id: &ActId,
+    press: Press,
+    was: Option<ActState>,
+    result: Result<Option<String>, String>,
+    minutes: i64,
+) -> (ActState, Option<String>) {
+    Mail::agent_press_ended(store, id, press, was, result, at(minutes))
+        .await
+        .expect("how the press ended is written");
+    let act = store
+        .act(id)
+        .await
+        .expect("the act is read")
+        .expect("the act is there");
+    (act.state, act.note)
 }
 
 /// `act` as it would be in `state` with `note`.
@@ -1012,16 +1044,17 @@ async fn proposing_trash_moves_nothing_until_it_is_approved() {
         acts::told(&waiting).as_deref(),
         Some("Proposed: move 2 threads to Trash (may not have finished)")
     );
-    // An Undo of a change that hasn't landed takes back nothing and changes nothing.
+    // An Undo of a change that hasn't landed takes back nothing and changes nothing: both
+    // threads are there, and neither shows the change.
     assert_eq!(
         mail_tools::take_back(store, &waiting).await,
-        Ok(Some("Took back 0 of 2".to_owned()))
+        Ok(Some("Already as it was".to_owned()))
     );
     for thread in looks(store, &[&mail.figma, &mail.lease]).await {
         assert!(!thread.trashed && !thread.done, "as it was");
     }
 
-    let note = mail_tools::carry_out(store, &act.id, approval)
+    let note = mail_tools::carry_out(store, &act.id, approval, at(61))
         .await
         .expect("trashed");
     for thread in looks(store, &[&mail.figma, &mail.lease]).await {
@@ -1123,7 +1156,7 @@ async fn approving_trash_is_refused_when_a_thread_has_changed_since() {
     let act = recorded(store, &chat).await.remove(1);
     assert_eq!(act.payload["threads"][0]["done"], json!(true));
     let approval = mail_tools::approve(store, &act).await.expect("approved");
-    mail_tools::carry_out(store, &act.id, approval)
+    mail_tools::carry_out(store, &act.id, approval, at(61))
         .await
         .expect("trashed");
     let approved = recorded(store, &chat).await.remove(1);
@@ -1277,7 +1310,7 @@ async fn more_than_25_threads_are_proposed_and_nothing_is_changed() {
     assert_eq!(approval.threads.len(), 25);
     assert_eq!(approval.mutation, Mutation::Star);
     assert_eq!(approval.note, None);
-    let note = mail_tools::carry_out(store, &star.id, approval)
+    let note = mail_tools::carry_out(store, &star.id, approval, at(61))
         .await
         .expect("starred");
     assert_eq!(note, None);
@@ -1905,7 +1938,7 @@ async fn an_approval_whose_change_fails_fails_the_act_and_leaves_nothing_to_undo
     approval.threads.push(ThreadId::new("19a4c0ffee51d2b7"));
     let why = "One of those threads isn't stored any more, so nothing was changed.";
     assert_eq!(
-        mail_tools::carry_out(store, &act.id, approval).await,
+        mail_tools::carry_out(store, &act.id, approval, at(61)).await,
         Err(why.to_owned())
     );
     for thread in looks(store, &[&mail.figma, &mail.lease]).await {
@@ -1971,10 +2004,22 @@ async fn undo_is_made_in_the_store_and_says_how_it_went() {
     for thread in looks(store, &[&mail.figma, &mail.lease]).await {
         assert!(!thread.done, "in the inbox once it answers");
     }
-    // Pressed again, there is nothing left that shows what the act did.
+    // Pressed again, there is nothing left that shows what the act did: the card doesn't
+    // count none of two as taken back, it says they are as they were.
     assert_eq!(
         mail_tools::take_back(store, &act).await,
-        Ok(Some("Took back 0 of 2".to_owned()))
+        Ok(Some("Already as it was".to_owned()))
+    );
+    // Only when every thread is there to be seen as it was. An act that also changed a thread
+    // the store no longer has can't say so of that one, and counts what it took back.
+    let mut with_gone = act.clone();
+    with_gone.payload["threads"]
+        .as_array_mut()
+        .expect("the threads it named")
+        .push(json!({ "id": "19a4c0ffee51d2b7", "was": false, "muted": false }));
+    assert_eq!(
+        mail_tools::take_back(store, &with_gone).await,
+        Ok(Some("Took back 0 of 3".to_owned()))
     );
     // With nothing changed since, every thread is taken back and there is nothing to add.
     found(
@@ -2126,6 +2171,85 @@ async fn an_undo_that_gets_in_before_an_approved_change_is_made_is_not_overtaken
     let mail = mailbox().await;
     let store = &mail.account.store;
     let (toolbox, chat, _) = mail.account.acting().await;
+    let renewals = json!({ "thread_ids": [mail.figma, mail.lease] });
+    found(&toolbox, "propose_trash", renewals.clone()).await;
+    let act = recorded(store, &chat).await.remove(0);
+    let (was_proposed, approved) = pressed(store, &act.id, Press::Approve, 61).await;
+    assert_eq!(was_proposed, Some(ActState::Proposed));
+    assert_eq!(approved.state, ActState::Approved);
+    let approval = mail_tools::approve(store, &approved)
+        .await
+        .expect("approved");
+
+    // The act says its change is applied, so another window offers Undo, and it is pressed
+    // there before the change is made: the act is undone, and nothing was there to take back.
+    let (was_approved, undone) = pressed(store, &act.id, Press::Undo, 62).await;
+    assert_eq!(was_approved, Some(ActState::Approved));
+    assert_eq!(
+        (undone.state, undone.note.as_deref()),
+        (ActState::Undone, Some("Undone"))
+    );
+    let nothing = mail_tools::take_back(store, &undone).await;
+    assert_eq!(nothing, Ok(Some("Already as it was".to_owned())));
+    assert_eq!(
+        ended(store, &act.id, Press::Undo, was_approved, nothing, 62).await,
+        (ActState::Undone, Some("Already as it was".to_owned()))
+    );
+
+    // The change is then made all the same, sees that the act was undone, and is taken back:
+    // an act that says Undone doesn't leave its threads in Trash. The card then says what
+    // happened to the change, which was made and undone, whatever the Undo had found.
+    let carried = mail_tools::carry_out(store, &act.id, approval, at(63)).await;
+    assert_eq!(carried, Ok(None), "the approval has nothing to add");
+    for thread in looks(store, &[&mail.figma, &mail.lease]).await {
+        assert!(!thread.trashed && !thread.done, "where it was");
+    }
+    assert_eq!(
+        ended(store, &act.id, Press::Approve, was_proposed, carried, 63).await,
+        (ActState::Undone, Some("Undone".to_owned()))
+    );
+    let after = recorded(store, &chat).await.remove(0);
+    let card = acts::card(&after).expect("a card");
+    assert_eq!(card.title, "Move 2 threads to Trash?");
+    assert_eq!(card.status.as_deref(), Some("Undone"));
+    assert!(card.buttons.is_empty());
+    assert_eq!(
+        acts::told(&after).as_deref(),
+        Some("Proposed: move 2 threads to Trash (done, then undone)")
+    );
+
+    // The same with the Undo's press ending last. What it found is then what the card says,
+    // which is as true of the threads: they are as they were.
+    found(&toolbox, "propose_trash", renewals).await;
+    let act = recorded(store, &chat).await.remove(1);
+    let (was_proposed, approved) = pressed(store, &act.id, Press::Approve, 64).await;
+    let approval = mail_tools::approve(store, &approved)
+        .await
+        .expect("approved");
+    let (was_approved, undone) = pressed(store, &act.id, Press::Undo, 65).await;
+    let nothing = mail_tools::take_back(store, &undone).await;
+    let carried = mail_tools::carry_out(store, &act.id, approval, at(66)).await;
+    assert_eq!(carried, Ok(None));
+    assert_eq!(
+        ended(store, &act.id, Press::Approve, was_proposed, carried, 66).await,
+        (ActState::Undone, Some("Undone".to_owned()))
+    );
+    assert_eq!(
+        ended(store, &act.id, Press::Undo, was_approved, nothing, 67).await,
+        (ActState::Undone, Some("Already as it was".to_owned()))
+    );
+    for thread in looks(store, &[&mail.figma, &mail.lease]).await {
+        assert!(!thread.trashed && !thread.done, "where it was");
+    }
+    let after = recorded(store, &chat).await.remove(1);
+    assert!(acts::card(&after).expect("a card").buttons.is_empty());
+}
+
+#[tokio::test]
+async fn a_change_that_overtook_an_undo_and_can_t_be_taken_back_has_its_undo_again() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
     found(
         &toolbox,
         "propose_trash",
@@ -2133,41 +2257,187 @@ async fn an_undo_that_gets_in_before_an_approved_change_is_made_is_not_overtaken
     )
     .await;
     let act = recorded(store, &chat).await.remove(0);
-    press_approve(store, &act).await;
-    let approval = mail_tools::approve(store, &act).await.expect("approved");
-
-    // The act says its change is applied, so another window offers Undo, and it is pressed
-    // there before the change is made: the act is undone, and nothing was there to take back.
-    let undone = store
-        .move_act(
-            &act.id,
-            &[ActState::Approved],
-            ActState::Undone,
-            Some("Undone"),
-            at(61),
-        )
+    let (was_proposed, approved) = pressed(store, &act.id, Press::Approve, 61).await;
+    let approval = mail_tools::approve(store, &approved)
         .await
-        .expect("the act is moved");
-    assert!(undone);
-    let pressed = recorded(store, &chat).await.remove(0);
+        .expect("approved");
+    // Undo is pressed in another window before the change is made, and finds nothing.
+    let (was_approved, undone) = pressed(store, &act.id, Press::Undo, 62).await;
+    let nothing = mail_tools::take_back(store, &undone).await;
     assert_eq!(
-        mail_tools::take_back(store, &pressed).await,
-        Ok(Some("Took back 0 of 2".to_owned()))
+        ended(store, &act.id, Press::Undo, was_approved, nothing, 62).await,
+        (ActState::Undone, Some("Already as it was".to_owned()))
     );
 
-    // The change is then made all the same, sees that the act was undone, and is taken back:
-    // an act that says Undone doesn't leave its threads in Trash.
+    // The change is made, the act is found undone, and taking the change back fails: here
+    // because what the act recorded can't be read. The threads are in Trash, so the act can't
+    // stay one that says it was taken back and has no button.
+    store
+        .apply(&approval.threads, approval.mutation.clone())
+        .await
+        .expect("trashed");
+    let mut unreadable = undone.clone();
+    unreadable.payload = json!({ "threads": "all of them", "to": true });
+    let said = mail_tools::overtaken(store, &unreadable, &approval, at(63)).await;
+    assert_eq!(said.as_deref(), Some("Moved 2 threads to Trash"));
     assert_eq!(
-        mail_tools::carry_out(store, &act.id, approval).await,
-        Ok(None),
-        "the card stays as Undo left it"
+        ended(store, &act.id, Press::Approve, was_proposed, Ok(said), 63).await,
+        (
+            ActState::Approved,
+            Some("Moved 2 threads to Trash".to_owned())
+        )
+    );
+    for thread in looks(store, &[&mail.figma, &mail.lease]).await {
+        assert!(thread.trashed, "the change stands");
+    }
+    let standing = recorded(store, &chat).await.remove(0);
+    assert_eq!(standing.payload["applied"], json!(true));
+    assert_eq!(standing.payload["made"], json!(true));
+    let card = acts::card(&standing).expect("a card");
+    assert_eq!(card.title, "Move 2 threads to Trash?");
+    assert_eq!(card.status.as_deref(), Some("Moved 2 threads to Trash"));
+    let presses: Vec<Press> = card.buttons.iter().map(|button| button.press).collect();
+    assert_eq!(presses, [Press::Undo]);
+    assert_eq!(
+        acts::told(&standing).as_deref(),
+        Some("Proposed: move 2 threads to Trash (done)")
+    );
+    // And that Undo takes the threads out again.
+    let (was_standing, undone) = pressed(store, &act.id, Press::Undo, 64).await;
+    assert_eq!(was_standing, Some(ActState::Approved));
+    let taken = mail_tools::take_back(store, &undone).await;
+    assert_eq!(taken, Ok(None));
+    assert_eq!(
+        ended(store, &act.id, Press::Undo, was_standing, taken, 64).await,
+        (ActState::Undone, Some("Undone".to_owned()))
+    );
+    for thread in looks(store, &[&mail.figma, &mail.lease]).await {
+        assert!(!thread.trashed && !thread.done, "back in the inbox");
+    }
+
+    // The same for a change that can be taken back, which was proposed for its size, when
+    // the act can't be read again once the change is made: whether it was undone meanwhile
+    // isn't known, and it was.
+    let invoices = invoices(&mail.account, 26).await;
+    found(&toolbox, "mark_done", json!({ "thread_ids": invoices })).await;
+    let act = recorded(store, &chat).await.remove(1);
+    let (was_proposed, approved) = pressed(store, &act.id, Press::Approve, 65).await;
+    let approval = mail_tools::approve(store, &approved)
+        .await
+        .expect("approved");
+    assert_eq!(approval.threads.len(), 26);
+    assert_eq!(approval.note, None);
+    let (was_approved, undone) = pressed(store, &act.id, Press::Undo, 66).await;
+    let nothing = mail_tools::take_back(store, &undone).await;
+    assert_eq!(
+        ended(store, &act.id, Press::Undo, was_approved, nothing, 66).await,
+        (ActState::Undone, Some("Already as it was".to_owned()))
+    );
+    store
+        .apply(&approval.threads, approval.mutation.clone())
+        .await
+        .expect("marked done");
+    let said = mail_tools::stands(store, &act.id, &approval, at(67)).await;
+    assert_eq!(said, None);
+    let (state, note) = ended(store, &act.id, Press::Approve, was_proposed, Ok(said), 67).await;
+    assert_eq!(state, ActState::Approved);
+    assert!(
+        note.unwrap_or_default().trim().is_empty(),
+        "what the Undo wrote is gone"
+    );
+    let standing = recorded(store, &chat).await.remove(1);
+    assert_eq!(standing.payload["applied"], json!(true));
+    assert_eq!(standing.payload["made"], json!(true));
+    let card = acts::card(&standing).expect("a card");
+    assert_eq!(card.title, "Marked 26 threads done");
+    assert_eq!(card.status, None);
+    let presses: Vec<Press> = card.buttons.iter().map(|button| button.press).collect();
+    assert_eq!(presses, [Press::Undo]);
+    assert_eq!(
+        acts::told(&standing).as_deref(),
+        Some("Proposed: mark 26 threads done (done)")
+    );
+    let (was_standing, undone) = pressed(store, &act.id, Press::Undo, 68).await;
+    let taken = mail_tools::take_back(store, &undone).await;
+    assert_eq!(taken, Ok(None));
+    assert_eq!(
+        ended(store, &act.id, Press::Undo, was_standing, taken, 68).await,
+        (ActState::Undone, Some("Undone".to_owned()))
+    );
+    for thread in looks(store, &invoices.iter().collect::<Vec<_>>()).await {
+        assert!(!thread.done, "back in the inbox");
+    }
+}
+
+#[tokio::test]
+async fn an_undo_of_a_change_that_was_taken_back_already_says_it_is_as_it_was() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    found(
+        &toolbox,
+        "propose_trash",
+        json!({ "thread_ids": [mail.figma, mail.lease] }),
+    )
+    .await;
+    let act = recorded(store, &chat).await.remove(0);
+    let (was_proposed, approved) = pressed(store, &act.id, Press::Approve, 61).await;
+    let approval = mail_tools::approve(store, &approved)
+        .await
+        .expect("approved");
+    // Undo is pressed in another window before the change is made, and is slow to end.
+    let (was_approved, _) = pressed(store, &act.id, Press::Undo, 62).await;
+    // Meanwhile the change is made, finds the act undone, and is taken back.
+    let carried = mail_tools::carry_out(store, &act.id, approval, at(63)).await;
+    assert_eq!(carried, Ok(None));
+    assert_eq!(
+        ended(store, &act.id, Press::Approve, was_proposed, carried, 63).await,
+        (ActState::Undone, Some("Undone".to_owned()))
+    );
+    // The Undo then ends as one that couldn't be made, which puts the act back as it was
+    // before it: approved, with an Undo, over threads that are out of Trash already.
+    let why = "Email couldn't make that change just now. Try again.";
+    assert_eq!(
+        ended(
+            store,
+            &act.id,
+            Press::Undo,
+            was_approved,
+            Err(why.to_owned()),
+            64
+        )
+        .await,
+        (ActState::Approved, Some(why.to_owned()))
+    );
+    let back = recorded(store, &chat).await.remove(0);
+    let card = acts::card(&back).expect("a card");
+    let presses: Vec<Press> = card.buttons.iter().map(|button| button.press).collect();
+    assert_eq!(presses, [Press::Undo]);
+    for thread in looks(store, &[&mail.figma, &mail.lease]).await {
+        assert!(!thread.trashed && !thread.done, "where it was");
+    }
+
+    // Pressed, that Undo has nothing to take back, and the card says why: not that none of
+    // two threads were taken back, which reads as two threads left in Trash.
+    let (was_back, undone) = pressed(store, &act.id, Press::Undo, 65).await;
+    assert_eq!(was_back, Some(ActState::Approved));
+    let taken = mail_tools::take_back(store, &undone).await;
+    assert_eq!(taken, Ok(Some("Already as it was".to_owned())));
+    assert_eq!(
+        ended(store, &act.id, Press::Undo, was_back, taken, 65).await,
+        (ActState::Undone, Some("Already as it was".to_owned()))
+    );
+    let after = recorded(store, &chat).await.remove(0);
+    let card = acts::card(&after).expect("a card");
+    assert_eq!(card.status.as_deref(), Some("Already as it was"));
+    assert!(card.buttons.is_empty());
+    assert_eq!(
+        acts::told(&after).as_deref(),
+        Some("Proposed: move 2 threads to Trash (done, then undone)")
     );
     for thread in looks(store, &[&mail.figma, &mail.lease]).await {
         assert!(!thread.trashed && !thread.done, "where it was");
     }
-    let after = recorded(store, &chat).await.remove(0);
-    assert_eq!(after.state, ActState::Undone);
-    assert!(acts::card(&after).expect("a card").buttons.is_empty());
 }
 
 #[tokio::test]

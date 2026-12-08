@@ -25,14 +25,22 @@
 //! must still be the account's own and one the user can write to.
 //!
 //! A refusal ends the proposal, which has failed, unless it is only that the check couldn't
-//! be made (`act_calendar::unchecked`: the server couldn't be reached, the calendar is hidden,
-//! Email's zone is another). Then nothing is known to be wrong with the proposal, so the press
-//! puts it back as it was, with the sentence on its card and its buttons there to press again.
+//! be made (`act_calendar::unchecked`: the server couldn't be reached, the calendar is
+//! hidden). Then nothing is known to be wrong with the proposal, so the press puts it back as
+//! it was, with the sentence on its card, which says what to do first, and its buttons there
+//! to press again. A proposal made while the Mac was in another time zone has failed: its
+//! day and times are kept as read in the zone it was made in, so every later press would be
+//! refused the same.
+//!
+//! Before anything is read, the act is noted as being checked (`act_calendar::checking`).
+//! The yes writes no note itself, so without this a proposal that was put back and is
+//! pressed again would keep the sentence of the press before while this one is carried out,
+//! and the account's other tab would show it as one that may not have been sent.
 //!
 //! The change itself is made on the frame, after the server has answered. If Email quits or
-//! its window closes in between, the act stays approved with no note and nothing carries it
-//! out later: a change made twice would be worse than one not made. Its card says that it may
-//! not have been sent and what to do (`act_calendar.rs`).
+//! its window closes in between, the act stays approved with that note and nothing carries
+//! it out later: a change made twice would be worse than one not made. Its card says what to
+//! do if it stays so (`act_calendar.rs`).
 //!
 //! The change is queued with the account's calendar by the same code as a change the user
 //! makes in the calendar (`calendar/proposed.rs`), to go at once, and its guests are told as
@@ -82,9 +90,10 @@ impl Mail {
     }
 
     /// Carries out `proposal`, which is what `act` proposes and which the user has just
-    /// approved. What it is checked against is read off the frame first: for a new event the
-    /// account's calendars, and for a proposal about an event the event's day, from the
-    /// calendar's server. Then the change is made, if it is still what the card shows, and
+    /// approved. Off the frame, the act is first noted as being checked
+    /// (`act_calendar::checking`), and then what it is checked against is read: for a new
+    /// event the account's calendars, and for a proposal about an event the event's day, from
+    /// the calendar's server. Then the change is made, if it is still what the card shows, and
     /// the press, which was made at `now`, is ended ([`Mail::agent_proposal_ended`]).
     fn agent_approve_proposal(&mut self, act: Act, proposal: Proposal, now: Timestamp) {
         let shown = self
@@ -94,6 +103,12 @@ impl Mail {
         let zone = self.now.time_zone().clone();
         let (store, ui) = (self.account.loader().store, self.ui_sender());
         self.account.runtime().spawn(async move {
+            // First, so that no note from an earlier press is read as this one's. The press
+            // goes on without it if the store can't be written: the note is only what the
+            // card says meanwhile.
+            if act_calendar::checking(&store, &act.id, now).await.is_err() {
+                log::warn!("agent: a proposal couldn't be noted as being checked");
+            }
             let read = match proposal.at() {
                 Some(at) => Day::refreshed(&store, &shown, &zone, at)
                     .await

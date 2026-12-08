@@ -341,6 +341,10 @@ impl crate::Mail {
     /// an earlier Email made, which can't be compared. `Err` with a sentence for the user when
     /// it wasn't sent, and then nothing has changed.
     ///
+    /// `stored` is the draft as the store has it at this moment and not as it was when the
+    /// button was pressed: the caller reads it again when the page took its time
+    /// (`agent/press/draft.rs`), and has checked that the proposal is still its to send.
+    ///
     /// Unlike a Send in the composer it never marks the thread done, shows no first-send
     /// alert and no hint, and waves no check through: a draft a check stops is the user's to
     /// send from the composer.

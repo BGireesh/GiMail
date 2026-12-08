@@ -39,7 +39,7 @@
 
 use exo_ai::agent::ToolSpec;
 use exo_store::{
-    AccountCalendar, Act, ActState, CalendarProviderKind, EventPerson, OnlineMeetingKind,
+    AccountCalendar, Act, ActId, ActState, CalendarProviderKind, EventPerson, OnlineMeetingKind,
     RsvpStatus, Store, StoredEvent,
 };
 use jiff::civil::{Date, DateTime};
@@ -101,20 +101,27 @@ pub(crate) const GONE: &str =
 /// What a card says of an event that isn't as its card shows it any more, or with which the
 /// change would no longer do what its card says.
 pub(crate) const CHANGED: &str = "The event changed after this was proposed. Ask again.";
-/// What a card says of an event whose calendar the user has hidden since.
+/// What a card says of an event whose calendar the user has hidden since. The proposal keeps
+/// its buttons ([`unchecked`]), so it says what makes a press work.
 pub(crate) const HIDDEN: &str =
-    "The event's calendar is no longer shown in Email. Show it and ask again.";
-/// What a card says when Email's time zone is not the one the proposal was made in.
-pub(crate) const ZONE_CHANGED: &str = "The time zone changed after this was proposed. Ask again.";
-/// What a card says when the event couldn't be read again from the calendar's server.
-pub(crate) const UNCHECKED: &str =
-    "The calendar couldn't be reached to check the event, so nothing was changed. Try again later.";
+    "That calendar is hidden. Show it in the calendar's sidebar, then press again.";
+/// What a card says when Email's time zone is not the one the proposal was made in. The
+/// proposal has failed: its day and its times are kept as read in the zone it was made in,
+/// so no later press could be let through while the Mac is in another.
+pub(crate) const ZONE_CHANGED: &str = "Your time zone changed since this was proposed. Ask again.";
+/// What a card says when the event couldn't be read again from the calendar's server. The
+/// proposal keeps its buttons ([`unchecked`]).
+pub(crate) const UNCHECKED: &str = "The calendar couldn't be reached to check the event, so nothing was changed. Press again later.";
 /// What a card says of a new event whose calendar can no longer take it.
 pub(crate) const NO_HOME: &str =
     "The calendar this event was to go on can no longer take it. Ask again.";
 /// The note of a proposal that was carried out: the change was handed to the calendar, whose
 /// server may still refuse it, and Email says so in a notice when it does.
 pub(crate) const SENT: &str = "Sent to the calendar. If it is refused, Email says so in a notice.";
+/// The note of a proposal the user has just approved, while its event is read again from the
+/// calendar's server ([`checking`]). It is Email's own and says nothing of how the press
+/// ended.
+pub(crate) const CHECKING: &str = "Checking the calendar…";
 
 /// What a tool says when how a series repeats can't be read from the calendar's server.
 const SERIES_UNREAD: &str = "The calendar couldn't be reached to read how that series repeats, so a change to all of it can't be proposed now. Try again later, or leave `all` out for this one event.";
@@ -125,6 +132,10 @@ const SERIES_UNCOMPARED: &str = "That series repeats in a way that can't be chec
 /// or its window closed, between the yes and the change. Nothing sends it again, since a
 /// change sent twice would be made twice, so the card says what the user can do.
 const UNFINISHED: &str = "May not have been sent. Check the calendar, and ask again if it wasn't.";
+/// What a card says of a proposal whose press is being carried out ([`CHECKING`]). The act's
+/// record can't tell a check under way from one that Email quit in the middle of, so the
+/// sentence says what to do if it never goes away.
+const IN_FLIGHT: &str = "Checking the calendar… If this stays, it may not have been sent: check the calendar, and ask again if it wasn't.";
 /// What a card says of a proposal the user said no to, when its note says no more.
 const DECLINED: &str = "Not done";
 /// The line that says a change is to a whole series.
@@ -247,19 +258,37 @@ pub(super) fn line(
 
 /// Whether `refusal`, a sentence a press was refused with, is of a check that couldn't be
 /// made, and not of an event found to be gone or changed: the calendar's server couldn't be
-/// reached, Email's store couldn't be read, the event's calendar is hidden, Email's zone is
-/// another, or the event is still on its way to the calendar. Nothing was changed and nothing
-/// is known to be wrong with the proposal, so it is put back for the user to press again
-/// (`agent/press/calendar.rs`) with the sentence on its card.
+/// reached, Email's store couldn't be read, the event's calendar is hidden, or the event is
+/// still on its way to the calendar. Nothing was changed and nothing is known to be wrong
+/// with the proposal, so it is put back for the user to press again
+/// (`agent/press/calendar.rs`) with the sentence on its card. Each of them is of something
+/// that passes or that the user can put right, after which a press can be carried out.
+///
+/// A zone that is another ([`ZONE_CHANGED`]) is not one of them. The check is not one that
+/// couldn't be made: it was made, and it comes out the same at every press for as long as
+/// the Mac stays in that zone, so a card put back would keep a button that refuses.
 pub(crate) fn unchecked(refusal: &str) -> bool {
-    [
-        UNCHECKED,
-        ZONE_CHANGED,
-        HIDDEN,
-        STORE_FAILED,
-        proposed::NOT_SAVED_YET,
-    ]
-    .contains(&refusal)
+    [UNCHECKED, HIDDEN, STORE_FAILED, proposed::NOT_SAVED_YET].contains(&refusal)
+}
+
+/// Notes on the proposal `id`, which the user has just approved at `now`, that its event is
+/// being checked ([`CHECKING`]), in place of whatever note it had: the yes itself writes no
+/// note, so a proposal that was put back and is pressed again would otherwise keep the
+/// sentence of the press before, and its card would read as one that was never carried out
+/// while it is being. Only an approved act is noted, in one write. Whether it was.
+///
+/// # Errors
+/// On database failures.
+pub(crate) async fn checking(store: &Store, id: &ActId, now: Timestamp) -> exo_store::Result<bool> {
+    store
+        .move_act(
+            id,
+            &[ActState::Approved],
+            ActState::Approved,
+            Some(CHECKING),
+            now,
+        )
+        .await
 }
 
 /// How the series `series` on `calendar` repeats now: its rule as the calendar's server gives
@@ -325,9 +354,10 @@ impl Day {
     /// the user has shown and `zone` Email's zone.
     ///
     /// Nothing is read, and the press is refused with a sentence, when Email's zone isn't the
-    /// one the proposal was made in (its day and its times would be read as others), when the
-    /// user has hidden the event's calendar since, and when the server can't be reached or
-    /// won't answer: an event that can't be checked is not changed.
+    /// one the proposal was made in (its day and its times would be read as others, and the
+    /// proposal has failed), when the user has hidden the event's calendar since, and when
+    /// the server can't be reached or won't answer: an event that can't be checked is not
+    /// changed.
     ///
     /// For a proposal for a whole series, how the series repeats is read from the server
     /// again too ([`At::series_holds`]), and the press is refused when it isn't as it was.
@@ -1659,21 +1689,32 @@ fn guests_counted(count: usize) -> String {
 
 /// Whether the record of `act`, a proposal the user approved, says its change was handed to
 /// the calendar: its note is the one the press writes once the change is queued. Any other
-/// note is from before the yes (that of a press that couldn't check, which the yes after it
-/// leaves in place until the press ends), and says nothing of the change.
+/// note is from before the change (that of a press that couldn't check, which the yes after
+/// it leaves in place, or [`CHECKING`]), and says nothing of the change.
 fn handed_over(act: &Act) -> bool {
     act.note.as_deref() == Some(SENT)
 }
 
+/// Whether the record of `act`, a proposal the user approved, says its event is being checked
+/// ([`checking`]): the press is under way, unless Email quit in the middle of it.
+fn being_checked(act: &Act) -> bool {
+    act.note.as_deref() == Some(CHECKING)
+}
+
 /// Where a proposal stands, as its card says it, and whether it still has its buttons: only
 /// one the user hasn't decided has them. One that waits says nothing, unless a press of it
-/// couldn't check its event ([`unchecked`]) and put it back: then it says why, over its
-/// buttons. No other note is shown on a card that asks.
+/// couldn't check its event ([`unchecked`]) and put it back: then it says why and what to do
+/// before pressing again, over its buttons. No other note is shown on a card that asks.
+///
+/// One that was approved says that its change was sent only when its record says so, that
+/// the calendar is being checked while its press is under way ([`being_checked`]), and
+/// otherwise that it may not have been sent.
 fn standing(act: &Act) -> (Option<String>, bool) {
     let note = act.note.clone().filter(|note| !note.trim().is_empty());
     match act.state {
         ActState::Proposed => (note.filter(|note| unchecked(note)), true),
         ActState::Approved if handed_over(act) => (Some(SENT.to_owned()), false),
+        ActState::Approved if being_checked(act) => (Some(IN_FLIGHT.to_owned()), false),
         ActState::Approved => (Some(UNFINISHED.to_owned()), false),
         ActState::Declined => (Some(note.unwrap_or_else(|| DECLINED.to_owned())), false),
         ActState::Failed => (

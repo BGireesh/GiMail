@@ -97,6 +97,9 @@ const FARTHEST_HOURS: i64 = 24 * 731;
 const UNFINISHED: &str = "May not have finished";
 /// What an act's card says of a change that was taken back, when its note says no more.
 const UNDONE: &str = "Undone";
+/// What an act's card says when its `Undo` found every thread it changed there, and none of
+/// them showing the change any more.
+const ALREADY: &str = "Already as it was";
 /// What an act's card says of a proposal the user said no to, when its note says no more.
 const NOT_DONE: &str = "Not done";
 /// What a note's card says once the note was deleted from it.
@@ -1049,15 +1052,27 @@ async fn make(store: &Store, threads: &[ThreadId], mutation: Mutation) -> Result
 /// thread, or with the sentence that says why it couldn't be done. When a step fails, the
 /// steps before it stand, and pressing `Undo` again takes back what is left. The caller wakes
 /// the loop that sends the store's changes to the mail server.
+///
+/// When every thread the act changed is there and none shows the change any more, the card
+/// adds `Already as it was` and no count: the change never landed, or was taken back before
+/// this `Undo` ([`carry_out`]), or the user took it all back by hand, and `Took back 0 of 2`
+/// would read as two threads left changed. With a thread gone, that can't be said of it, and
+/// the count is given.
 pub(crate) async fn take_back(store: &Store, act: &Act) -> Result<Option<String>, String> {
     let changed = changed(act).ok_or_else(|| UNREADABLE.to_owned())?;
     let present = acts::present(store, &changed).await?;
     let undoing = undoing(act, &present).ok_or_else(|| UNREADABLE.to_owned())?;
+    let (taken, all) = (undoing.taken, changed.len());
     for (threads, mutation) in undoing.steps {
         make(store, &threads, mutation).await?;
     }
-    let all = changed.len();
-    Ok((undoing.taken < all).then(|| format!("Took back {} of {all}", undoing.taken)))
+    Ok(if taken == all {
+        None
+    } else if taken == 0 && present.len() == all {
+        Some(ALREADY.to_owned())
+    } else {
+        Some(format!("Took back {taken} of {all}"))
+    })
 }
 
 /// What carrying an approved proposal out does.
@@ -1217,25 +1232,97 @@ pub(crate) async fn approve(store: &Store, act: &Act) -> Result<Approval, String
 ///
 /// The act says it is applied from before the change, so an `Undo` pressed in another window
 /// could move it to undone before the change is made, find nothing to take back, and be
-/// overtaken by the change. So the act is read once more after the change: one that was
-/// undone meanwhile has its change taken back here, and the card is left as that `Undo` left
-/// it.
+/// overtaken by the change. So the act is read once more after the change, at `now`: one that
+/// was undone meanwhile has its change taken back here ([`overtaken`]). When it can't be read,
+/// whether it was undone isn't known, and the change stands: it is made an act with an `Undo`
+/// again if it was undone ([`stands`]).
 pub(crate) async fn carry_out(
     store: &Store,
     act: &ActId,
     approval: Approval,
+    now: Timestamp,
 ) -> Result<Option<String>, String> {
-    make(store, &approval.threads, approval.mutation).await?;
+    make(store, &approval.threads, approval.mutation.clone()).await?;
     if store.set_act_payload(act, &approval.made).await.is_err() {
         log::warn!("agent: that an approved act was carried out couldn't be written to the store");
     }
-    if let Ok(Some(now)) = store.act(act).await
-        && now.state == ActState::Undone
-    {
-        take_back(store, &now).await?;
-        return Ok(None);
+    match store.act(act).await {
+        Ok(Some(undone)) if undone.state == ActState::Undone => {
+            Ok(overtaken(store, &undone, &approval, now).await)
+        }
+        // Still approved, or gone with its chat: no `Undo` got in before the change.
+        Ok(_) => Ok(approval.note),
+        Err(_) => Ok(stands(store, act, &approval, now).await),
     }
-    Ok(approval.note)
+}
+
+/// Takes back the change of `approval`, which was made after its act was undone: `undone` is
+/// the act as it was read once the change was made. It answers with what the approval's press
+/// should say on the card.
+///
+/// Taken back, the act stays undone and its note is written here, to the act if it is still
+/// undone as this writes: `Undone`, or how many threads were taken back when the user had
+/// changed one in between. The `Undo` that got in first found nothing to take back and may
+/// have said so on the card, which isn't what became of the change. The approval then has
+/// nothing to add.
+///
+/// When it can't be taken back, the change stands under an act that says it was undone, which
+/// has no button. So the act is put back as one whose change was made ([`stands`]).
+pub(super) async fn overtaken(
+    store: &Store,
+    undone: &Act,
+    approval: &Approval,
+    now: Timestamp,
+) -> Option<String> {
+    let Ok(taken) = take_back(store, undone).await else {
+        return stands(store, &undone.id, approval, now).await;
+    };
+    let note = taken.as_deref().unwrap_or(UNDONE);
+    let noted = store
+        .move_act(
+            &undone.id,
+            &[ActState::Undone],
+            ActState::Undone,
+            Some(note),
+            now,
+        )
+        .await;
+    if noted.is_err() {
+        log::warn!("agent: that an undone act's change was taken back couldn't be written");
+    }
+    None
+}
+
+/// Makes act `act` one whose change stands, if it was undone: the change of `approval` was
+/// made after an `Undo`, and wasn't taken back or may not have been. The act goes from undone
+/// back to approved, with a payload that says the change was applied and made, so its card
+/// says what was done and has its `Undo` again, which takes back whatever of the change there
+/// is. Its note is what the approval says, in place of what the `Undo` wrote: nothing, for a
+/// change whose card says it in its title. An act that isn't undone is left where it is. It
+/// answers with what the approval's press should say on the card.
+pub(super) async fn stands(
+    store: &Store,
+    act: &ActId,
+    approval: &Approval,
+    now: Timestamp,
+) -> Option<String> {
+    // Written again in case it couldn't be the first time: the card of an approved act says
+    // its change was made only when its payload does.
+    let recorded = store.set_act_payload(act, &approval.made).await;
+    let note = approval.note.as_deref().unwrap_or_default();
+    let back = store
+        .move_act(
+            act,
+            &[ActState::Undone],
+            ActState::Approved,
+            Some(note),
+            now,
+        )
+        .await;
+    if recorded.is_err() || back.is_err() {
+        log::warn!("agent: that a change stands after an undo couldn't be written to the store");
+    }
+    approval.note.clone()
 }
 
 /// The user's label called `name`, if there is one: the one spelled exactly so, or else the
@@ -1868,7 +1955,8 @@ fn button(press: Press, label: &str, tone: Tone) -> ActButton {
 ///
 /// A change that was made says what it did, `Starred 3 threads`, with an `Undo` for as long
 /// as it stands. Once taken back the card says `Undone`, or `Took back 2 of 3` when the user
-/// had changed a thread since, and has no button. A proposal asks, `Move 3 threads to Trash?`,
+/// had changed a thread since, or `Already as it was` when no thread showed the change any
+/// more, and has no button. A proposal asks, `Move 3 threads to Trash?`,
 /// lists the threads, and has the button that carries it out and `Don't`. Once carried out it
 /// is the card of the change, with `Undo`. It has that `Undo` from the moment its payload
 /// says the change is applied ([`applied`]), which is before the change is made: until then

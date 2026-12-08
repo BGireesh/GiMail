@@ -199,6 +199,35 @@ fn undo_leaves_a_thread_the_user_took_the_label_off_and_says_how_many() {
 }
 
 #[test]
+fn undo_with_nothing_left_to_take_back_says_the_threads_are_as_they_were() {
+    let (mut app, _stand_ins, figma, lena) =
+        asked("agent-mail-label-none", "file the renewals", labels);
+    let receipts = label_id(&app, "Receipts").expect("the mock has Receipts");
+    // The user takes the label off both threads by hand.
+    app.mail().account().apply(
+        &[figma.clone(), lena.clone()],
+        Mutation::RemoveLabel(receipts.clone()),
+        None,
+    );
+    app.settle();
+    for thread in [&figma, &lena] {
+        assert!(!on_gmail(&app, thread, &receipts), "{thread} on Gmail");
+    }
+
+    // Undo has nothing to do, and the card doesn't count none of two as taken back.
+    app.click(button(&app, "act-0-undo"));
+    assert_eq!(
+        act_lines(&app),
+        ["act: Labelled 2 threads Receipts | Already as it was | "]
+    );
+    assert_eq!(acts(&app), [("label".to_owned(), "undone".to_owned())]);
+    for thread in [&figma, &lena] {
+        assert!(!on_gmail(&app, thread, &receipts), "{thread} on Gmail");
+        assert!(on_gmail(&app, thread, "INBOX"), "{thread} stays put");
+    }
+}
+
+#[test]
 fn marking_threads_done_takes_them_out_of_the_inbox_and_undo_puts_them_back() {
     let (mut app, _stand_ins, figma, lena) =
         asked("agent-mail-done", "clear the renewals", |figma, lena| {

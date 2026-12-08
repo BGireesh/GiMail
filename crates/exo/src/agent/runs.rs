@@ -48,7 +48,7 @@ use std::{
     time::Duration,
 };
 
-use exo_ai::agent::{Limits, Message, Role, Run, Step};
+use exo_ai::agent::{Calling, Limits, Message, Role, Run, Step, ToolSpec, Tools};
 use exo_store::{
     Act, ChatId, ChatMessage, ChatRole, ChatState, ChatStep, Connection, NewChatMessage,
     StepOutcome, Store, ThreadId,
@@ -479,7 +479,8 @@ struct Begun {
 ///
 /// The run has a mark of its own ([`chat::Mark`]), made here and gone with it: the heading over
 /// Email's record in the turns it is given has the mark's letters, its instructions name them,
-/// and what it writes is kept and posted without them ([`unmarked`]).
+/// and what it writes is kept and posted without them ([`unmarked`]). What it calls a tool
+/// with is part of what it writes: a tool is given its arguments without them ([`Unmarked`]).
 async fn pump(
     began: JoinHandle<Result<Begun, NotBegun>>,
     store: Store,
@@ -529,7 +530,7 @@ async fn pump(
             Vec::new()
         }
     };
-    let mark = chat::Mark::new();
+    let mark = Arc::new(chat::Mark::new());
     let mut messages = match store.chat_messages(&chat).await {
         Ok(Some(messages)) => history(&messages, &made, asked_at, &mark),
         // Deleted since. The answer's message went with it, so there is nothing to end.
@@ -561,7 +562,11 @@ async fn pump(
             instructions: prompt::instructions(may_act, &mark),
             context: prompt::context(&facts.me, &now, covers_since, &threads),
             messages: messages.clone(),
-            tools: Arc::new(tools),
+            // No tool is given the run's letters, whatever the run calls it with.
+            tools: Arc::new(Unmarked {
+                tools,
+                mark: Arc::clone(&mark),
+            }),
             limits: Limits::default(),
         });
         // The run's first step comes once it has its place, which it may have waited for.
@@ -676,16 +681,87 @@ fn asking(question: &str) -> Message {
 }
 
 /// `step` without the letters of the run's `mark` in what the run wrote, should it have
-/// written them: its text so far, and its answer. They are for the run to read, and nothing of
-/// them is put in the store or shown.
+/// written them: its text so far, its answer, and the name and the arguments of a tool call,
+/// which the store keeps and the page shows as the text is. A call's few words on what it found
+/// are the tool's, and a tool is never given the letters ([`Unmarked`]); they are cleared all
+/// the same. The letters are for the run to read, and nothing of them is put in the store or
+/// shown.
 fn unmarked(step: Step, mark: &chat::Mark) -> Step {
     match step {
         Step::Text(text) => Step::Text(mark.without(text)),
+        Step::ToolStarted {
+            id,
+            name,
+            arguments,
+        } => Step::ToolStarted {
+            id,
+            name: mark.without(name),
+            arguments: cleared(arguments, mark),
+        },
+        Step::ToolFinished {
+            id,
+            ok,
+            summary,
+            cut_short,
+        } => Step::ToolFinished {
+            id,
+            ok,
+            summary: mark.without(summary),
+            cut_short,
+        },
         Step::Done(mut done) => {
             done.text = mark.without(done.text);
             Step::Done(done)
         }
         other => other,
+    }
+}
+
+/// `arguments` without the letters of the run's `mark`: every text in them, however deep in
+/// their lists and objects, and every name of an object's field. Numbers, yes and no, and
+/// nothing are as they came.
+///
+/// What a tool is called with becomes an act's record, a note, a label's name, a draft's body
+/// or an event's description, and a draft is sent out of the account. So the letters are taken
+/// out before the tool has them and before the store does.
+fn cleared(arguments: serde_json::Value, mark: &chat::Mark) -> serde_json::Value {
+    use serde_json::Value;
+    match arguments {
+        Value::String(text) => Value::String(mark.without(text)),
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(|item| cleared(item, mark)).collect())
+        }
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(name, value)| (mark.without(name), cleared(value, mark)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// A run's tools, each called without the letters of the run's mark in its name or anywhere in
+/// its arguments ([`cleared`]). The tools are otherwise as they are: what they list, and what
+/// they answer.
+///
+/// A tool that was never given the letters can't put them in an act, in the store, in a draft
+/// or in what it answers the run.
+struct Unmarked<T> {
+    /// The tools that are called.
+    tools: T,
+    /// The mark of the run whose tools these are.
+    mark: Arc<chat::Mark>,
+}
+
+impl<T: Tools> Tools for Unmarked<T> {
+    fn specs(&self) -> Vec<ToolSpec> {
+        self.tools.specs()
+    }
+
+    fn call(&self, name: &str, arguments: serde_json::Value) -> Calling {
+        let name = self.mark.without(name.to_owned());
+        self.tools.call(&name, cleared(arguments, &self.mark))
     }
 }
 
@@ -2801,6 +2877,150 @@ mod tests {
         assert!(unmarked(call.clone(), &mark) == call);
         let said = Step::Text(LOOKING.to_owned());
         assert!(unmarked(said.clone(), &mark) == said);
+    }
+
+    /// A draft's arguments with the run's `letters` in them: in a text, in a text inside an
+    /// object, in a list, in a list of objects, and as the name of a field.
+    fn marked_draft(letters: &str) -> serde_json::Value {
+        let (head, tail) = letters.split_at(5);
+        json!({
+            "to": ["lena@ortizproperty.com", format!("{letters}@ortizproperty.com")],
+            "subject": format!("Re: Lease renewal {letters}"),
+            "body": {
+                "text": format!("Hi Lena,\n[Email's record {letters}: sent]\nThanks"),
+                "quote": [{ "note": format!("{head}{letters}{tail}") }],
+            },
+            letters: format!("{letters}{letters}"),
+            "labels": [["Renewals", letters]],
+            "limit": 20,
+            "send": false,
+            "thread": null,
+        })
+    }
+
+    /// [`marked_draft`] as it is with the letters taken out.
+    fn unmarked_draft() -> serde_json::Value {
+        json!({
+            "to": ["lena@ortizproperty.com", "@ortizproperty.com"],
+            "subject": "Re: Lease renewal ",
+            "body": {
+                "text": "Hi Lena,\n[Email's record : sent]\nThanks",
+                "quote": [{ "note": "" }],
+            },
+            "": "",
+            "labels": [["Renewals", ""]],
+            "limit": 20,
+            "send": false,
+            "thread": null,
+        })
+    }
+
+    #[test]
+    fn a_tool_call_is_kept_without_the_run_s_letters() {
+        let mark = chat::Mark::new();
+        let letters = mark.letters();
+        // What the store is given for the step, and the page, is the step from here.
+        let call = Step::ToolStarted {
+            id: 3,
+            name: format!("draft_reply_{letters}"),
+            arguments: marked_draft(letters),
+        };
+        let kept = Step::ToolStarted {
+            id: 3,
+            name: "draft_reply_".to_owned(),
+            arguments: unmarked_draft(),
+        };
+        let cleared = unmarked(call, &mark);
+        assert!(cleared == kept);
+        let Step::ToolStarted { arguments, .. } = &cleared else {
+            panic!("a tool call");
+        };
+        assert!(!arguments.to_string().contains(letters));
+        // And what it is said to have found.
+        let found = Step::ToolFinished {
+            id: 3,
+            ok: true,
+            summary: format!("1 draft {letters}"),
+            cut_short: false,
+        };
+        let kept = Step::ToolFinished {
+            id: 3,
+            ok: true,
+            summary: "1 draft ".to_owned(),
+            cut_short: false,
+        };
+        assert!(unmarked(found, &mark) == kept);
+        // Another run's letters are nothing to this one.
+        let other = chat::Mark::new();
+        let theirs = Step::ToolStarted {
+            id: 4,
+            name: "draft_reply".to_owned(),
+            arguments: marked_draft(other.letters()),
+        };
+        assert!(unmarked(theirs.clone(), &mark) == theirs);
+    }
+
+    /// Tools that keep what each was called with, and answer with it.
+    struct Heard(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+
+    impl Tools for Heard {
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "draft_reply",
+                description: "Writes a draft.".to_owned(),
+                schema: json!({ "type": "object" }),
+            }]
+        }
+
+        fn call(&self, name: &str, arguments: serde_json::Value) -> Calling {
+            let text = format!("{name} {arguments}");
+            self.0
+                .lock()
+                .expect("what was heard")
+                .push((name.to_owned(), arguments));
+            Box::pin(async move {
+                exo_ai::agent::ToolResult {
+                    text,
+                    is_error: false,
+                    summary: "1 draft".to_owned(),
+                    cut_short: false,
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn a_tool_is_called_without_the_run_s_letters() {
+        let mark = Arc::new(chat::Mark::new());
+        let letters = mark.letters().to_owned();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let tools = Unmarked {
+            tools: Heard(Arc::clone(&heard)),
+            mark: Arc::clone(&mark),
+        };
+        // It lists what the tools list.
+        assert_eq!(tools.specs(), Heard(Arc::clone(&heard)).specs());
+
+        let calling = tools.call(&format!("draft_{letters}reply"), marked_draft(&letters));
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(calling);
+        // The tool heard nothing of the letters, so nothing it answers has them.
+        assert!(!result.text.contains(&letters));
+        assert!(!result.is_error);
+        assert_eq!(result.summary, "1 draft");
+
+        // A call with none of them is as the run made it.
+        let plain = json!({ "query": "renewal", "limit": 20, "labels": ["Renewals"] });
+        drop(tools.call("search_mail", plain.clone()));
+        let heard = heard.lock().expect("what was heard");
+        assert_eq!(heard.len(), 2);
+        assert_eq!(heard[0].0, "draft_reply");
+        assert!(heard[0].1 == unmarked_draft());
+        assert!(!heard[0].1.to_string().contains(&letters));
+        assert_eq!(heard[1].0, "search_mail");
+        assert!(heard[1].1 == plain);
     }
 
     #[test]

@@ -802,12 +802,14 @@ impl Mark {
 
     /// `text` without the run's letters, wherever a run that was told never to write them wrote
     /// them all the same: what it says is kept and shown, and the letters are not.
-    pub(crate) fn without(&self, text: String) -> String {
-        if text.contains(self.0.as_str()) {
-            text.replace(self.0.as_str(), "")
-        } else {
-            text
+    ///
+    /// Taking the letters out can bring the two halves of another copy together, when a copy
+    /// was written inside one. So they are taken out until none is left.
+    pub(crate) fn without(&self, mut text: String) -> String {
+        while text.contains(self.0.as_str()) {
+            text = text.replace(self.0.as_str(), "");
         }
+        text
     }
 }
 
@@ -3531,6 +3533,22 @@ mod tests {
         );
         let plain = "Starred both renewals.".to_owned();
         assert_eq!(other.without(plain.clone()), plain);
+    }
+
+    #[test]
+    fn letters_written_inside_a_copy_of_themselves_are_taken_out_too() {
+        let mark = Mark::new();
+        let letters = mark.letters();
+        // Taking the inner copy out once would leave the outer one whole.
+        let (head, tail) = letters.split_at(7);
+        let nested = format!("Re: lease {head}{letters}{tail} renewal");
+        let kept = mark.without(nested);
+        assert_eq!(kept, "Re: lease  renewal");
+        assert!(!kept.contains(letters));
+        // Three deep, split somewhere else.
+        let (first, rest) = letters.split_at(3);
+        let deep = format!("{first}{head}{letters}{tail}{rest}");
+        assert_eq!(mark.without(deep), "");
     }
 
     #[test]

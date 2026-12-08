@@ -13,12 +13,14 @@
 //!   send is the composer's: its checks, the hold for undo and the undo toast. The card says
 //!   `Sending…` while the send is held, and the act is then watched ([`watch`]) until the
 //!   store shows what became of it ([`Became`]): `Sent` only once the sent mail is in the
-//!   store, `Not sent: you took it back` when the user took it back from the toast, `Not
-//!   sent: the draft was discarded` when it was discarded meanwhile, `Failed: …` when the
-//!   mail server refused it, and plain `Not sent` when the hold is off and nothing says why.
-//!   A draft that is merely gone was not thereby sent: a discarded draft is gone too. A send
-//!   of which nothing can be told ends as failed, saying that it may not have finished, so
-//!   that the draft can be proposed, sent or discarded again.
+//!   store, `Not sent: you took it back` when only the user can have taken the hold off,
+//!   `Not sent: the draft was discarded` when it was discarded meanwhile, `Failed: …` when
+//!   the mail server refused it, and plain `Not sent` when the hold is off and nothing says
+//!   who took it off. A draft that is merely gone was not thereby sent: a discarded draft is
+//!   gone too. A send of which nothing can be told ends as failed, saying that it may not
+//!   have finished, so that the draft can be proposed, sent or discarded again. Such an act
+//!   is looked at again whenever the chat's acts are read, and says `Sent` once its mail is
+//!   in the store after all ([`settle_left`]).
 //! - `Open draft` and `Edit` close the Agent view and open the draft in the composer, a reply
 //!   in its thread and a new mail in the pane. `3` comes back to the chat.
 //! - `Discard draft` discards only a draft that is still as the agent wrote it and that no
@@ -29,12 +31,28 @@
 //!   as the composer discards one. A draft the user has changed is kept, and so is one
 //!   whose act an earlier Email recorded with a seal that can't be compared.
 //!
+//! A page carries a press out in steps on its own frames, and a page that isn't drawn, as the
+//! account's other tab isn't, takes none. So a `Send` may be carried out long after it was
+//! pressed, and what was read for it then is stale. Three rules keep that from sending a mail
+//! twice, or under a card that says it failed:
+//!
+//! - A step that would send goes only by a read of the store that is at most [`FRESH`] old,
+//!   and reads again otherwise ([`Read`]). It sends only while the proposal still has the
+//!   user's yes and nothing written on it, and only until [`YES_STARTS`] after the yes
+//!   ([`yes`]).
+//! - A proposal with the user's yes and nothing written on it holds its draft for
+//!   [`YES_HOLDS`], which is longer, and no page but the one that was pressed ever touches it
+//!   in that time: only a send that says `Sending…`, which is written after the mail is held,
+//!   is watched from another page ([`resumes`]).
+//! - After that it holds its draft no longer and can no longer be sent. If Email quit before
+//!   the press was carried out it stays as it is, saying that it may not have finished.
+//!
 //! Nothing of a draft is logged from here.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use exo_store::{Act, ActId, ActState, SendFailure, Store, StoredDraft};
-use jiff::Timestamp;
+use exo_store::{Act, ActId, ActState, SendFailure, Store, StoredDraft, ThreadId};
+use jiff::{SignedDuration, Timestamp};
 
 use super::NOT_YET;
 use crate::{
@@ -61,6 +79,8 @@ const FAILED_BEFORE: &str =
 const SENDING: &str = "Sending…";
 /// What a proposal's card says once the mail has gone.
 const SENT: &str = "Sent";
+/// What `Send` ends with when its press was carried out too long after it was made.
+const TOO_LATE: &str = "Not sent: Email took too long to start. Ask again.";
 /// What a proposal's card says once the user took the send back.
 const TOOK_BACK: &str = "Not sent: you took it back";
 /// What a proposal's card says when its draft was discarded while it was held to be sent.
@@ -68,7 +88,7 @@ const SEND_DISCARDED: &str = "Not sent: the draft was discarded";
 /// What a proposal's card says when what became of its send can't be told.
 const UNFINISHED: &str = "May not have finished. Check Sent and Drafts.";
 /// What a proposal's card says once the user said no, and when its send's hold is off and
-/// nothing says why.
+/// nothing says who took it off.
 const NOT_SENT: &str = "Not sent";
 /// What a draft's card says when the draft was sent meanwhile.
 const ALREADY_SENT: &str = "Already sent";
@@ -107,8 +127,23 @@ const LOOKS: u32 = CLOSE_LOOKS + 4320;
 const UNHELD_LOOKS: u32 = 20;
 /// How many looks a draft may be gone for with no sent mail in the store before nothing is
 /// said of its send: a minute of close looks. The sent mail is fetched a moment after the
-/// draft's row goes.
+/// draft's row goes. One that is stored later still is found by [`settle_left`].
 const GONE_LOOKS: u32 = 240;
+/// How many close looks apart the sent mail of a draft that is gone is looked for: every five
+/// seconds, as often as the rare looks are. The looks between only read the draft's row.
+const SEARCH_EVERY: u32 = 20;
+
+/// How long a proposal that has the user's yes and nothing written on it holds its draft, so
+/// that no other proposal sends the draft and nothing discards it. The page that was pressed
+/// sends within [`YES_STARTS`] or not at all, so after this nothing is about to send it.
+const YES_HOLDS: SignedDuration = SignedDuration::from_secs(120);
+/// How long after the user's yes the press may still send the mail. It is shorter than
+/// [`YES_HOLDS`] by far more than [`FRESH`], so the mail is never held after the draft was
+/// given back.
+const YES_STARTS: SignedDuration = SignedDuration::from_secs(90);
+/// How old a read of the store may be when a press is carried out by it. A page that wasn't
+/// drawn in between reads again.
+const FRESH: Duration = Duration::from_secs(2);
 
 /// What the chat's other acts say of the draft a press is about.
 #[derive(Clone, Copy, Debug)]
@@ -123,9 +158,9 @@ struct Around {
 }
 
 impl Around {
-    /// What `acts`, the acts of the chat of `act`, say of the draft `written` names. `act` is
-    /// the act the press is on: the draft's own, or a proposal to send it.
-    fn of(acts: &[Act], act: &Act, written: &Written) -> Self {
+    /// What `acts`, the acts of the chat of `act`, say at `now` of the draft `written` names.
+    /// `act` is the act the press is on: the draft's own, or a proposal to send it.
+    fn of(acts: &[Act], act: &Act, written: &Written, now: Timestamp) -> Self {
         let of_draft = |other: &&Act| sends(other, &written.draft);
         // The act that wrote the draft: this one, or the one a proposal names.
         let wrote = written.of.as_deref().unwrap_or(act.id.0.as_str());
@@ -137,7 +172,7 @@ impl Around {
             sending: acts
                 .iter()
                 .filter(of_draft)
-                .any(|other| in_flight(other) && other.id != act.id),
+                .any(|other| in_flight(other, now) && other.id != act.id),
             discarded: acts
                 .iter()
                 .any(|other| other.id.0 == wrote && other.state == ActState::Undone),
@@ -145,11 +180,108 @@ impl Around {
     }
 }
 
-/// Whether the proposal `act` has the user's yes and no end yet, so that it is sending its
-/// draft or about to. One that an earlier Email left approved, saying only that it may not
-/// have finished, has ended: it holds nothing, and its draft is free.
-fn in_flight(act: &Act) -> bool {
-    act.state == ActState::Approved && act.note.as_deref() != Some(UNFINISHED)
+/// How long ago at `now` the state of `act` last moved: for a proposal with the user's yes
+/// and nothing written on it, how long ago the yes was.
+fn since_yes(act: &Act, now: Timestamp) -> SignedDuration {
+    now.duration_since(act.decided.unwrap_or(act.created))
+}
+
+/// Whether the proposal `act` has the user's yes and no end yet at `now`, so that it is
+/// sending its draft or about to. One that an earlier Email left approved, saying only that
+/// it may not have finished, has ended: it holds nothing, and its draft is free. So has one
+/// with nothing written on it whose yes is [`YES_HOLDS`] old: its press was never carried
+/// out, and can't be any more ([`yes`]).
+fn in_flight(act: &Act, now: Timestamp) -> bool {
+    act.state == ActState::Approved
+        && match act.note.as_deref() {
+            Some(note) => note != UNFINISHED,
+            None => since_yes(act, now) < YES_HOLDS,
+        }
+}
+
+/// Where a proposal stands for the press of its `Send`, at the moment the mail would be held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Yes {
+    /// It has the user's yes, nothing is written on it and it still holds its draft: the mail
+    /// is this press's to send.
+    Stands,
+    /// It is gone, or something else has ended it or written on it. This press sends nothing
+    /// and writes nothing.
+    Ended,
+    /// The yes is too old: the draft is about to be given back, or was. Nothing is sent.
+    Late,
+}
+
+/// Where the proposal `act` stands at `now`, as the store has it (`None` when it is gone),
+/// for the press that would send its mail.
+fn yes(act: Option<&Act>, now: Timestamp) -> Yes {
+    match act {
+        Some(act) if act.state == ActState::Approved && act.note.is_none() => {
+            if since_yes(act, now) < YES_STARTS {
+                Yes::Stands
+            } else {
+                Yes::Late
+            }
+        }
+        _ => Yes::Ended,
+    }
+}
+
+/// Whether the send of the proposal `act` is watched by a page that didn't start it: only
+/// one that says `Sending…`, which is written once the mail is held. One with the user's yes
+/// and nothing written on it is never watched from elsewhere: the page that was pressed may
+/// still be about to send it, and a watch would end it under that page's feet.
+fn resumes(act: &Act) -> bool {
+    act.state == ActState::Approved && act.note.as_deref() == Some(SENDING)
+}
+
+/// Whether the proposal `act` was left at `now` with nothing told of its send, so that its
+/// sent mail is looked for once more ([`settle_left`]): one that ended saying that it may not
+/// have finished, and one with the user's yes and nothing written on it that holds its draft
+/// no longer.
+fn left(act: &Act, now: Timestamp) -> bool {
+    match (act.state, act.note.as_deref()) {
+        (ActState::Failed | ActState::Approved, Some(note)) => note == UNFINISHED,
+        (ActState::Approved, None) => since_yes(act, now) >= YES_HOLDS,
+        _ => false,
+    }
+}
+
+/// Writes `Sent` on the proposal `act`, of whose send nothing could be told ([`left`]), when
+/// `went` says that its mail is in the store after all: what [`Store::draft_went`] answers
+/// for its draft. `Ok(true)` when the act was written. The act is moved only from the state
+/// it was read in, in one write, so one that something else has moved since is left alone.
+async fn settle(
+    store: &Store,
+    act: &Act,
+    went: Option<bool>,
+    now: Timestamp,
+) -> exo_store::Result<bool> {
+    if went != Some(true) {
+        return Ok(false);
+    }
+    store
+        .move_act(&act.id, &[act.state], ActState::Done, Some(SENT), now)
+        .await
+}
+
+/// Looks once more for the sent mail of the draft `written` names, which the proposal `act`
+/// asked to send and of whose send nothing could be told ([`left`]), and writes `Sent` on the
+/// act when the mail is in the store ([`settle`]): a mail whose sent copy reached the store
+/// after the watch of its send had given up. It is known by the `Message-ID` the act
+/// recorded, and looked for among all the stored mail, so this is for the rare read of a
+/// chat's acts and not for a loop.
+async fn settle_left(
+    store: &Store,
+    act: &Act,
+    written: &Written,
+    now: Timestamp,
+) -> exo_store::Result<bool> {
+    let Some(rfc822) = written.rfc822.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    let went = store.draft_went(&written.draft, rfc822, None).await?;
+    settle(store, act, went, now).await
 }
 
 /// Whether `act` is a proposal to send the draft with the id `draft`, in whatever state.
@@ -210,7 +342,7 @@ async fn claim(store: &Store, act: &Act, draft: &str, now: Timestamp) -> Claim {
     }
     // Read again: no proposal may be left that can send the draft, or that is sending it.
     let open = |other: &Act| {
-        sends(other, draft) && (other.state == ActState::Proposed || in_flight(other))
+        sends(other, draft) && (other.state == ActState::Proposed || in_flight(other, now))
     };
     let safe = match store.chat_acts(&act.chat).await {
         Ok(acts) => !acts.iter().any(open),
@@ -254,6 +386,9 @@ enum Look {
         /// a save of it is still to go there. Only a draft whose one save the mail server
         /// refused has a refused send leave no trace but the hold being off.
         marked: bool,
+        /// Email itself may call its send off: it is to be sent later only `if no reply`, and
+        /// a reply takes the hold off as the user's own undo does.
+        callable: bool,
     },
     /// The draft is gone and its sent mail is in the store.
     Sent,
@@ -270,19 +405,68 @@ impl Look {
             held: stored.send_at.is_some(),
             failure: stored.failure,
             marked: stored.message_id.is_some() || !stored.synced,
+            callable: stored
+                .record
+                .send_later
+                .as_ref()
+                .is_some_and(|later| later.abort_on_reply),
         }
+    }
+}
+
+/// Where a look at a draft that is gone looks for its sent mail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Search {
+    /// Nowhere: the look only reads the draft's row, which says whether it was discarded.
+    Nowhere,
+    /// Among the mail of the thread the draft replies in, or among all the stored mail for a
+    /// draft that is in no thread.
+    Thread,
+    /// Among all the stored mail, which no index helps with.
+    Everywhere,
+}
+
+/// Where the look numbered `looked` looks for the sent mail of a draft that the `gone` looks
+/// before it found gone. The mail is fetched a moment after the draft's row goes, and looking
+/// for it reads many rows, so it is looked for as rarely as a send that stays held is looked
+/// at: every [`SEARCH_EVERY`] close looks, and at each rare one. The last look before nothing
+/// is said of the send looks everywhere, in case the mail was filed in another thread.
+fn search(looked: u32, gone: u32) -> Search {
+    if gone + 1 >= GONE_LOOKS {
+        Search::Everywhere
+    } else if looked >= CLOSE_LOOKS || gone.is_multiple_of(SEARCH_EVERY) {
+        Search::Thread
+    } else {
+        Search::Nowhere
     }
 }
 
 /// Looks at the draft `draft` as the store has it now. `rfc822` is the `Message-ID` it goes
 /// out with, which is kept up to date while the draft is there and is how its sent mail is
-/// known once it is gone.
-async fn look_at(store: &Store, draft: &str, rfc822: &mut String) -> exo_store::Result<Look> {
+/// known once it is gone. `thread` is the thread it replies in, and `search` where its sent
+/// mail is looked for if it is gone. A draft that reads as discarded ends the watch, so its
+/// sent mail is looked for at that look whatever `search` says.
+async fn look_at(
+    store: &Store,
+    draft: &str,
+    thread: Option<&ThreadId>,
+    rfc822: &mut String,
+    search: Search,
+) -> exo_store::Result<Look> {
     if let Some(stored) = store.draft(draft).await? {
         rfc822.clone_from(&stored.record.rfc822_id);
         return Ok(Look::of(&stored));
     }
-    Ok(match store.draft_went(draft, rfc822).await? {
+    let thread = thread.filter(|_| search != Search::Everywhere);
+    let mut went = if search == Search::Nowhere {
+        store.draft_went(draft, "", thread).await?
+    } else {
+        store.draft_went(draft, rfc822.as_str(), thread).await?
+    };
+    if went == Some(false) && search == Search::Nowhere {
+        went = store.draft_went(draft, rfc822.as_str(), thread).await?;
+    }
+    Ok(match went {
         Some(true) => Look::Sent,
         Some(false) => Look::Discarded,
         None => Look::Gone,
@@ -305,10 +489,11 @@ enum Became {
     Sent,
     /// The draft was discarded before it was sent.
     Discarded,
-    /// The user took the send back: the draft is in the store again, isn't held, and a
-    /// refusal by the mail server would have been written on it.
+    /// The user took the send back: the draft is in the store again, isn't held, a refusal
+    /// by the mail server would have been written on it, and Email calls no send of its kind
+    /// off by itself.
     TakenBack,
-    /// The hold is off, the mail didn't go, and nothing says why.
+    /// The hold is off, the mail didn't go, and nothing says who took it off.
     NotSent,
     /// The mail server refused the mail.
     Failed(SendFailure),
@@ -326,7 +511,9 @@ enum Became {
 /// has deleted its copy. So a row that is gone says nothing by itself: the mail went only
 /// when its sent copy is there. The store takes the hold off a draft the user takes back,
 /// and off one the mail server refused, on which it writes why whenever it has a copy to show
-/// (`marked` of [`Look::Draft`]).
+/// (`marked` of [`Look::Draft`]). It also takes it off a send for later `if no reply` when a
+/// reply comes (`callable`), which looks the same in the store, so the user is said to have
+/// taken a send back only when the draft is not of that kind.
 fn became(look: Look, seen: &mut Seen, looked: u32) -> Option<Became> {
     match look {
         Look::Sent => Some(Became::Sent),
@@ -343,7 +530,9 @@ fn became(look: Look, seen: &mut Seen, looked: u32) -> Option<Became> {
             seen.gone = 0;
             None
         }
-        Look::Draft { marked, .. } if seen.held => Some(if marked {
+        Look::Draft {
+            marked, callable, ..
+        } if seen.held => Some(if marked && !callable {
             Became::TakenBack
         } else {
             Became::NotSent
@@ -378,8 +567,9 @@ fn outcome(became: Became, outlook: bool) -> (ActState, String) {
 }
 
 /// Watches the send of the draft `draft` that the proposal `id` made, until the store shows
-/// what became of it, and writes that on the act: its state and its note. `rfc822` is the
-/// `Message-ID` the draft goes out with, when the act knows it. `Ok(true)` when the act was
+/// what became of it, and writes that on the act: its state and its note. `thread` is the
+/// thread the draft replies in and `rfc822` the `Message-ID` it goes out with, when the act
+/// knows them: they are how its sent mail is found. `Ok(true)` when the act was
 /// written, `Ok(false)` when there was nothing to write: the send is still held after every
 /// look, or the act has moved on or is gone.
 ///
@@ -389,6 +579,7 @@ async fn watch(
     store: &Store,
     id: &ActId,
     draft: &str,
+    thread: Option<ThreadId>,
     rfc822: Option<String>,
     outlook: bool,
     now: Timestamp,
@@ -403,7 +594,8 @@ async fn watch(
         };
         tokio::time::sleep(wait).await;
         // A read that fails is tried again at the next look.
-        let Ok(look) = look_at(store, draft, &mut rfc822).await else {
+        let search = search(looked, seen.gone);
+        let Ok(look) = look_at(store, draft, thread.as_ref(), &mut rfc822, search).await else {
             continue;
         };
         if let Some(became) = became(look, &mut seen, looked) {
@@ -416,43 +608,99 @@ async fn watch(
     Ok(false)
 }
 
+/// What a press reads of the store before it is carried out.
+struct Read {
+    /// The draft as the store has it, `None` when it is gone.
+    stored: Option<StoredDraft>,
+    /// The act the press is on as the store has it, `None` when it is gone.
+    act: Option<Act>,
+    /// What the chat's other acts say of the draft.
+    around: Around,
+    /// When this was read. A page carries a press out by it only while it is [`FRESH`].
+    at: Instant,
+}
+
+/// Reads for a press on `act` the draft `written` names and the chat's acts as the store has
+/// them at `now`. `Err` when the store couldn't be read.
+async fn read(store: &Store, act: &Act, written: &Written, now: Timestamp) -> Result<Read, ()> {
+    let stored = store.draft(&written.draft).await.map_err(drop)?;
+    let acts = store.chat_acts(&act.chat).await.map_err(drop)?;
+    Ok(Read {
+        stored,
+        around: Around::of(&acts, act, written, now),
+        act: acts.into_iter().find(|other| other.id == act.id),
+        at: Instant::now(),
+    })
+}
+
 impl Mail {
-    /// Watches again the sends among `acts` that say `Sending…` and that nothing is watching:
-    /// those an Email that has since quit started. Each ends as any send does, with what
-    /// became of its draft, or with that it may not have finished. A proposal that has the
-    /// user's yes, no note and no press under way here is one Email quit on before the send
-    /// was noted, and is watched too, so that it ends and gives its draft back.
+    /// Watches again the sends among `acts` that say `Sending…` and that this page isn't
+    /// watching: those an Email that has since quit started, and those the account's other
+    /// tab did ([`resumes`]). Each ends as any send does, with what became of its draft, or
+    /// with that it may not have finished.
+    ///
+    /// A proposal that has the user's yes and nothing written on it is left alone: the page
+    /// it was pressed in may still be about to send it. One of whose send nothing could be
+    /// told ([`left`]) has its sent mail looked for once more ([`settle_left`]), unless
+    /// another proposal to send the same draft is open, under way or sent, which then says
+    /// what became of the draft.
     pub(super) fn agent_resume_sends(&mut self, acts: &[Act]) {
+        let now = self.clock.now().timestamp();
         for act in acts {
-            let sending = act.state == ActState::Approved
-                && match act.note.as_deref() {
-                    Some(note) => note == SENDING,
-                    None => !self.agent.acts.pressing(&act.id),
-                };
-            if !sending || self.agent.acts.watched.contains(&act.id) {
+            if self.agent.acts.watched.contains(&act.id) {
                 continue;
             }
             let Some((Kind::Send, written)) = act_draft::written(act) else {
                 continue;
             };
-            self.agent.acts.watched.insert(act.id.clone());
-            let (store, ui) = (self.account.loader().store, self.ui_sender());
-            let outlook = self.account.is_outlook();
-            let now = self.clock.now().timestamp();
             let id = act.id.clone();
-            self.account.runtime().spawn(async move {
-                let (draft, rfc822) = (written.draft, written.rfc822);
-                match watch(&store, &id, &draft, rfc822, outlook, now).await {
-                    Ok(true) => ui.send(|mail| {
-                        mail.agent.acts.changed();
-                        mail.agent.stamp += 1;
-                    }),
-                    Ok(false) => {}
-                    Err(_) => {
+            if resumes(act) {
+                self.agent.acts.watched.insert(id.clone());
+                let (store, ui) = (self.account.loader().store, self.ui_sender());
+                let outlook = self.account.is_outlook();
+                self.account.runtime().spawn(async move {
+                    let thread = written.thread.as_deref().map(ThreadId::new);
+                    let (draft, rfc822) = (written.draft, written.rfc822);
+                    let ended = watch(&store, &id, &draft, thread, rfc822, outlook, now).await;
+                    if ended.is_err() {
                         log::warn!("agent: how a send ended couldn't be written to the store");
                     }
+                    let wrote = ended.unwrap_or(false);
+                    ui.send(move |mail| mail.agent_watch_ended(&id, wrote));
+                });
+                continue;
+            }
+            let told_elsewhere = |other: &Act| {
+                other.id != act.id
+                    && sends(other, &written.draft)
+                    && (matches!(other.state, ActState::Done | ActState::Proposed)
+                        || in_flight(other, now))
+            };
+            if !left(act, now) || acts.iter().any(told_elsewhere) {
+                continue;
+            }
+            self.agent.acts.watched.insert(id.clone());
+            let (store, ui) = (self.account.loader().store, self.ui_sender());
+            let act = act.clone();
+            self.account.runtime().spawn(async move {
+                let settled = settle_left(&store, &act, &written, now).await;
+                if settled.is_err() {
+                    log::warn!("agent: how a send ended couldn't be written to the store");
                 }
+                let wrote = settled.unwrap_or(false);
+                ui.send(move |mail| mail.agent_watch_ended(&id, wrote));
             });
+        }
+    }
+
+    /// Takes in that the watch of the send of the proposal `id`, or the look for its sent
+    /// mail, is over, so that a later read of the chat's acts may start another. When it
+    /// wrote on the act (`wrote`), the chat's acts are read again.
+    fn agent_watch_ended(&mut self, id: &ActId, wrote: bool) {
+        self.agent.acts.watched.remove(id);
+        if wrote {
+            self.agent.acts.changed();
+            self.agent.stamp += 1;
         }
     }
 
@@ -475,37 +723,60 @@ impl Mail {
         }
     }
 
-    /// Reads the draft `written` names as the store has it now, off the frame, and what the
-    /// chat's other acts say of it ([`Around`]), then carries `press` out.
+    /// Reads the draft `written` names and the act as the store has them now, off the frame,
+    /// and what the chat's other acts say of the draft ([`Read`]), then carries `press` out.
+    /// `now` is when the press was made, which is what it writes on the act. What is read is
+    /// read by the time it is now: this may be the second read of a press whose first went
+    /// stale.
     fn agent_read_draft(&mut self, act: Act, press: Press, written: Written, now: Timestamp) {
         let (store, ui) = (self.account.loader().store, self.ui_sender());
+        let at = self.clock.now().timestamp();
         self.account.runtime().spawn(async move {
-            let stored = store.draft(&written.draft).await.map_err(drop);
-            let around = store
-                .chat_acts(&act.chat)
-                .await
-                .map(|acts| Around::of(&acts, &act, &written))
-                .map_err(drop);
-            let read = stored.and_then(|stored| around.map(|around| (stored, around)));
-            ui.send(move |mail| mail.agent_draft_read(act, press, &written, read, now));
+            let read = read(&store, &act, &written, at).await;
+            ui.send(move |mail| mail.agent_draft_read(act, press, written, read, now));
         });
     }
 
-    /// Carries out `press` on `act` given the draft as the store has it and what the chat's
-    /// other acts say of it (`read`, `Err` when the store couldn't be read), and ends the
-    /// press, at once or once what it started has.
+    /// Carries out `press` on `act` given what was read of the store for it (`read`, `Err`
+    /// when the store couldn't be read), and ends the press, at once or once what it started
+    /// has.
+    ///
+    /// This runs on one of the page's frames, which may come long after the read: a page
+    /// that isn't drawn takes no step. A read that is no longer [`FRESH`] is not gone by:
+    /// the store is read again, and the press is carried out by that. And `Send` holds the
+    /// mail only while the proposal is still this press's to send ([`yes`]): one that
+    /// something else has ended or written on is left as it is, and one whose yes is too old
+    /// fails, saying that nothing was sent.
     fn agent_draft_read(
         &mut self,
         act: Act,
         press: Press,
-        written: &Written,
-        read: Result<(Option<StoredDraft>, Around), ()>,
+        written: Written,
+        read: Result<Read, ()>,
         now: Timestamp,
     ) {
-        let Ok((stored, around)) = read else {
+        let Ok(read) = read else {
             self.agent_act_ended(&act.id, Err(STORE_FAILED.to_owned()));
             return;
         };
+        if read.at.elapsed() > FRESH {
+            self.agent_read_draft(act, press, written, now);
+            return;
+        }
+        if matches!(press, Press::Approve) {
+            match yes(read.act.as_ref(), self.clock.now().timestamp()) {
+                Yes::Stands => {}
+                Yes::Ended => {
+                    self.agent_act_ended(&act.id, Ok(None));
+                    return;
+                }
+                Yes::Late => {
+                    self.agent_act_ended(&act.id, Err(TOO_LATE.to_owned()));
+                    return;
+                }
+            }
+        }
+        let (stored, around) = (read.stored, read.around);
         let gone = if around.sent { ALREADY_SENT } else { NOT_THERE };
         let ended = match (press, stored) {
             (Press::Approve, _) if around.discarded => Err(WAS_DISCARDED.to_owned()),
@@ -521,7 +792,7 @@ impl Mail {
                     self.compose_send_stored(&stored, &written.seal, written.signature.as_deref());
                 match sent {
                     Ok(()) => {
-                        self.agent_send_started(act, stored.id, stored.record.rfc822_id, now);
+                        self.agent_send_started(act, stored, now);
                         return;
                     }
                     Err(why) => Err(why),
@@ -537,7 +808,7 @@ impl Mail {
             }
             (Press::Discard, Some(stored)) => {
                 if self.compose_unchanged(&stored, &written.seal) {
-                    self.agent_claim_draft(act, written.clone(), now);
+                    self.agent_claim_draft(act, written, now);
                     return;
                 }
                 Ok(Some(KEPT.to_owned()))
@@ -556,14 +827,17 @@ impl Mail {
         self.agent_act_ended(&act.id, ended);
     }
 
-    /// Takes in that the proposal `act` has started the send of the draft `draft`, which is
-    /// now held for undo and goes out with the `Message-ID` `rfc822`: writes `Sending…` on the
-    /// act and ends the press, then watches the send ([`watch`]) and has the chat's acts read
-    /// again once the act says what became of it.
+    /// Takes in that the proposal `act` has started the send of the draft `stored`, which is
+    /// now held for undo: writes `Sending…` on the act and ends the press, then watches the
+    /// send ([`watch`]) and has the chat's acts read again once the act says what became of
+    /// it.
     ///
-    /// The note is written here and not by the press's end, so that this one task is all that
-    /// writes on the act from now on, in order.
-    fn agent_send_started(&mut self, act: Act, draft: String, rfc822: String, now: Timestamp) {
+    /// `Sending…` is written only now that the mail is held, and not before: it is what lets
+    /// another page watch the send ([`resumes`]), and a watch that began before the mail was
+    /// held could end the act while this page was still about to send. The note is written
+    /// here and not by the press's end, so that this one task is all that writes on the act
+    /// from now on, in order.
+    fn agent_send_started(&mut self, act: Act, stored: StoredDraft, now: Timestamp) {
         let (store, ui) = (self.account.loader().store, self.ui_sender());
         let outlook = self.account.is_outlook();
         self.agent.acts.watched.insert(act.id.clone());
@@ -577,14 +851,13 @@ impl Mail {
             }
             let id = act.id.clone();
             ui.send(move |mail| mail.agent_act_ended(&id, Ok(None)));
-            match watch(&store, &act.id, &draft, Some(rfc822), outlook, now).await {
-                Ok(true) => ui.send(|mail| {
-                    mail.agent.acts.changed();
-                    mail.agent.stamp += 1;
-                }),
-                Ok(false) => {}
-                Err(_) => log::warn!("agent: how a send ended couldn't be written to the store"),
+            let (draft, thread, rfc822) = (stored.id, stored.thread, stored.record.rfc822_id);
+            let ended = watch(&store, &act.id, &draft, thread, Some(rfc822), outlook, now).await;
+            if ended.is_err() {
+                log::warn!("agent: how a send ended couldn't be written to the store");
             }
+            let wrote = ended.unwrap_or(false);
+            ui.send(move |mail| mail.agent_watch_ended(&act.id, wrote));
         });
     }
 
@@ -638,7 +911,7 @@ impl Mail {
 mod tests {
     use exo_store::{
         ChatId, ChatRole, ChatState, Draft, DraftAction, DraftRecord, NewAct, NewChatMessage,
-        Remote,
+        Remote, SendLater,
     };
     use serde_json::json;
 
@@ -699,6 +972,7 @@ mod tests {
             held,
             failure: None,
             marked,
+            callable: false,
         }
     }
 
@@ -716,6 +990,7 @@ mod tests {
                 held: false,
                 failure: Some(SendFailure::TooLarge),
                 marked: true,
+                callable: false,
             }
         );
         // Not on the mail server yet, with a save still to go there: a refusal would show.
@@ -806,6 +1081,36 @@ mod tests {
             Some(Became::Failed(SendFailure::TooLarge))
         );
 
+        // A send for later `if no reply`: a reply takes its hold off as the user's own undo
+        // does, so nobody is said to have taken it back.
+        let mut later = stored(Some("2026-12-11T14:00:00Z"), None);
+        later.record.send_later = Some(SendLater {
+            at: "2026-12-11T14:00:00Z".parse().expect("a time"),
+            abort_on_reply: true,
+            current_message_ids: vec!["18c3b07d5e1a9c43".to_owned()],
+        });
+        let mut seen = Seen::default();
+        assert_eq!(became(Look::of(&later), &mut seen, 0), None);
+        later.send_at = None;
+        assert_eq!(
+            became(Look::of(&later), &mut seen, 1),
+            Some(Became::NotSent)
+        );
+        // One for later whatever comes is called off by nobody but the user.
+        let mut whatever = stored(Some("2026-12-11T14:00:00Z"), None);
+        whatever.record.send_later = Some(SendLater {
+            at: "2026-12-11T14:00:00Z".parse().expect("a time"),
+            abort_on_reply: false,
+            current_message_ids: Vec::new(),
+        });
+        let mut seen = Seen::default();
+        assert_eq!(became(Look::of(&whatever), &mut seen, 0), None);
+        whatever.send_at = None;
+        assert_eq!(
+            became(Look::of(&whatever), &mut seen, 1),
+            Some(Became::TakenBack)
+        );
+
         // Never seen held: nothing is said of it until the account has had its time, and
         // then not that it was sent or taken back.
         let mut seen = Seen::default();
@@ -817,6 +1122,28 @@ mod tests {
             became(draft(false, true), &mut seen, UNHELD_LOOKS),
             Some(Became::Unknown)
         );
+    }
+
+    #[test]
+    fn the_sent_mail_of_a_draft_that_is_gone_is_looked_for_rarely() {
+        // At the first look that finds it gone, and then every five seconds.
+        assert_eq!(search(7, 0), Search::Thread);
+        for gone in 1..SEARCH_EVERY {
+            assert_eq!(search(7 + gone, gone), Search::Nowhere, "{gone}");
+        }
+        assert_eq!(search(7 + SEARCH_EVERY, SEARCH_EVERY), Search::Thread);
+        assert_eq!(LOOK * SEARCH_EVERY, RARE_LOOK);
+        // In the minute before nothing is said of the send, a dozen times and not 240.
+        let searched = (0..GONE_LOOKS)
+            .filter(|gone| search(*gone, *gone) != Search::Nowhere)
+            .count();
+        assert_eq!(searched, 13);
+        // The last of them looks at all the stored mail: a reply whose subject changed is
+        // filed in a thread of its own.
+        assert_eq!(search(300, GONE_LOOKS - 2), Search::Nowhere);
+        assert_eq!(search(300, GONE_LOOKS - 1), Search::Everywhere);
+        // Each rare look, of a send that stayed held and then went, looks.
+        assert_eq!(search(CLOSE_LOOKS, 3), Search::Thread);
     }
 
     #[test]
@@ -1039,7 +1366,16 @@ mod tests {
         let watching = {
             let (store, id) = (store.clone(), send.id.clone());
             tokio::spawn(async move {
-                watch(&store, &id, DRAFT, Some(RFC822.to_owned()), false, noon()).await
+                watch(
+                    &store,
+                    &id,
+                    DRAFT,
+                    None,
+                    Some(RFC822.to_owned()),
+                    false,
+                    noon(),
+                )
+                .await
             })
         };
         tokio::time::sleep(LOOK * 2).await;
@@ -1082,12 +1418,21 @@ mod tests {
         // While it is held, the proposal counts as sending the draft.
         let acts = store.chat_acts(&at.0).await.expect("the acts are read");
         let (_, about) = act_draft::written(&wrote).expect("a draft's act");
-        assert!(Around::of(&acts, &wrote, &about).sending);
+        assert!(Around::of(&acts, &wrote, &about, noon()).sending);
 
         let watching = {
             let (store, id) = (store.clone(), send.id.clone());
             tokio::spawn(async move {
-                watch(&store, &id, DRAFT, Some(RFC822.to_owned()), false, noon()).await
+                watch(
+                    &store,
+                    &id,
+                    DRAFT,
+                    None,
+                    Some(RFC822.to_owned()),
+                    false,
+                    noon(),
+                )
+                .await
             })
         };
         tokio::time::sleep(LOOK * 2).await;
@@ -1104,7 +1449,7 @@ mod tests {
             )
         );
         let acts = store.chat_acts(&at.0).await.expect("the acts are read");
-        let around = Around::of(&acts, &wrote, &about);
+        let around = Around::of(&acts, &wrote, &about, noon());
         assert!(!around.sending && !around.sent && !around.discarded);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1127,7 +1472,7 @@ mod tests {
         let (_, about) = act_draft::written(&wrote).expect("a draft's act");
 
         // The draft is never held: Email quit before the account took the send.
-        let written = watch(&store, &send.id, DRAFT, None, false, noon())
+        let written = watch(&store, &send.id, DRAFT, None, None, false, noon())
             .await
             .expect("it writes");
         assert!(written);
@@ -1141,7 +1486,7 @@ mod tests {
         // The draft is free again: nothing counts as sending it, so `Send` on a new proposal
         // isn't answered with "already being sent", and `Discard draft` can claim it.
         let acts = store.chat_acts(&at.0).await.expect("the acts are read");
-        let around = Around::of(&acts, &wrote, &about);
+        let around = Around::of(&acts, &wrote, &about, noon());
         assert!(!around.sending && !around.sent && !around.discarded);
         let again = act(
             &store,
@@ -1154,7 +1499,7 @@ mod tests {
         .await;
         let acts = store.chat_acts(&at.0).await.expect("the acts are read");
         let (_, asked) = act_draft::written(&again).expect("a proposal");
-        assert!(!Around::of(&acts, &again, &asked).sending);
+        assert!(!Around::of(&acts, &again, &asked, noon()).sending);
         let claimed = claim(&store, &wrote, DRAFT, noon()).await;
         assert!(
             matches!(claimed, Claim::Won(Some(_))),
@@ -1186,7 +1531,7 @@ mod tests {
             )
             .await;
             let acts = store.chat_acts(&at.0).await.expect("the acts are read");
-            let sending = Around::of(&acts, &wrote, &about).sending;
+            let sending = Around::of(&acts, &wrote, &about, noon()).sending;
             // Out of the way of the next one.
             let moved = store
                 .move_act(
@@ -1207,6 +1552,181 @@ mod tests {
         // What an earlier Email wrote on a send it couldn't tell the end of, leaving it
         // approved: it ended then.
         assert!(!sending(Some(UNFINISHED)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `seconds` after the time the tests' acts are made and moved at.
+    fn after(seconds: i64) -> Timestamp {
+        noon() + SignedDuration::from_secs(seconds)
+    }
+
+    #[tokio::test]
+    async fn a_send_pressed_in_one_page_isn_t_ended_or_sent_again_from_another() {
+        let (store, dir) = store("two-pages").await;
+        let at = chat(&store).await;
+        save(&store).await;
+        let wrote = act(&store, &at, "draft", None, ActState::Done, None).await;
+        let (_, about) = act_draft::written(&wrote).expect("a draft's act");
+        // `Send` is pressed in one page: the act has the user's yes and nothing written on
+        // it. That page isn't drawn again for a while, so its next step waits.
+        let pressed = act(
+            &store,
+            &at,
+            "send",
+            Some(&wrote.id),
+            ActState::Approved,
+            None,
+        )
+        .await;
+
+        // The account's other page shows the chat five seconds later. It doesn't watch the
+        // send, which would find the draft never held, end the act and give the draft back
+        // while the first page is still about to send it. Nor does it look for a sent mail.
+        assert!(!resumes(&pressed));
+        assert!(!left(&pressed, after(5)));
+        // The draft is the first page's: no other proposal sends it, and it isn't discarded.
+        let acts = store.chat_acts(&at.0).await.expect("the acts are read");
+        assert!(Around::of(&acts, &wrote, &about, after(5)).sending);
+        let claimed = claim(&store, &wrote, DRAFT, after(5)).await;
+        assert!(matches!(claimed, Claim::Kept(why) if why == SENDING_KEPT));
+        assert_eq!(
+            stands(&store, &wrote.id).await,
+            (ActState::Done, Some(SENDING_KEPT.to_owned())),
+            "the draft's act is given back"
+        );
+        assert!(store.draft(DRAFT).await.expect("read").is_some());
+        // Back in the first page within a minute and a half, the mail is its to send.
+        assert_eq!(yes(Some(&pressed), after(5)), Yes::Stands);
+        assert_eq!(yes(Some(&pressed), after(89)), Yes::Stands);
+
+        // Later than that it sends nothing, and only after that is the draft given back: at
+        // no time can the first page send while another proposal may.
+        assert_eq!(yes(Some(&pressed), after(90)), Yes::Late);
+        assert!(in_flight(&pressed, after(119)));
+        assert!(!in_flight(&pressed, after(120)));
+        let fresh = i64::try_from(FRESH.as_secs()).expect("a few seconds");
+        assert!(YES_STARTS.as_secs() + fresh < YES_HOLDS.as_secs());
+        let acts = store.chat_acts(&at.0).await.expect("the acts are read");
+        assert!(!Around::of(&acts, &wrote, &about, after(120)).sending);
+        // From then on its sent mail is looked for, should Email have quit after holding it.
+        assert!(left(&pressed, after(120)));
+
+        // The other page proposes the draft again and sends it. When the first page is drawn
+        // at last, its act is as it was, and it still sends nothing: the mail goes out once.
+        let again = act(
+            &store,
+            &at,
+            "send",
+            Some(&wrote.id),
+            ActState::Approved,
+            Some(SENDING),
+        )
+        .await;
+        assert!(resumes(&again), "a send that says so is watched anywhere");
+        let read = store.act(&pressed.id).await.expect("read");
+        assert_eq!(yes(read.as_ref(), after(300)), Yes::Late);
+
+        // Whatever else was written on the act, or ended it, meanwhile: the press is over.
+        let moved = store
+            .move_act(
+                &pressed.id,
+                &[ActState::Approved],
+                ActState::Approved,
+                Some(UNFINISHED),
+                after(300),
+            )
+            .await
+            .expect("the act is moved");
+        assert!(moved);
+        let read = store.act(&pressed.id).await.expect("read");
+        assert_eq!(yes(read.as_ref(), after(301)), Yes::Ended);
+        let moved = store
+            .move_act(
+                &pressed.id,
+                &[ActState::Approved],
+                ActState::Failed,
+                None,
+                after(302),
+            )
+            .await
+            .expect("the act is moved");
+        assert!(moved);
+        let read = store.act(&pressed.id).await.expect("read");
+        assert_eq!(yes(read.as_ref(), after(302)), Yes::Ended);
+        assert_eq!(yes(None, after(302)), Yes::Ended);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_send_nothing_could_be_told_of_says_sent_once_its_mail_is_in_the_store() {
+        let (store, dir) = store("sent-late").await;
+        let at = chat(&store).await;
+        save(&store).await;
+        let wrote = act(&store, &at, "draft", None, ActState::Done, None).await;
+        // The watch gave up after a minute: the sent copy hadn't reached the store.
+        let failed = act(
+            &store,
+            &at,
+            "send",
+            Some(&wrote.id),
+            ActState::Failed,
+            Some(UNFINISHED),
+        )
+        .await;
+        let (_, asked) = act_draft::written(&failed).expect("a proposal");
+        assert!(left(&failed, noon()));
+        let told = act_draft::told(&failed).expect("a line");
+        assert!(told.contains("may not have finished"), "{told}");
+
+        // While the store shows no sent mail of it, the act is left as it is.
+        let settled = settle_left(&store, &failed, &asked, after(600)).await;
+        assert!(!settled.expect("the store is read"));
+        for went in [None, Some(false)] {
+            let settled = settle(&store, &failed, went, after(600)).await;
+            assert!(!settled.expect("nothing is written"), "{went:?}");
+        }
+        assert_eq!(
+            stands(&store, &failed.id).await,
+            (ActState::Failed, Some(UNFINISHED.to_owned()))
+        );
+
+        // The sent copy is stored at last: the act says so.
+        let settled = settle(&store, &failed, Some(true), after(600)).await;
+        assert!(settled.expect("the act is written"));
+        assert_eq!(
+            stands(&store, &failed.id).await,
+            (ActState::Done, Some("Sent".to_owned()))
+        );
+        let sent = store.act(&failed.id).await.expect("read").expect("there");
+        let told = act_draft::told(&sent).expect("a line");
+        assert!(told.ends_with("(sent)"), "{told}");
+        assert!(!left(&sent, after(600)));
+        // A page that read the act before that writes nothing over it.
+        let settled = settle(&store, &failed, Some(true), after(601)).await;
+        assert!(!settled.expect("nothing is written"));
+
+        // Which acts are looked at again: only those nothing was told of.
+        let stood = async |state: ActState, note: Option<&str>| {
+            act(&store, &at, "send", Some(&wrote.id), state, note).await
+        };
+        assert!(left(
+            &stood(ActState::Approved, Some(UNFINISHED)).await,
+            noon()
+        ));
+        let unnoted = stood(ActState::Approved, None).await;
+        assert!(!left(&unnoted, after(119)), "its page may still send it");
+        assert!(left(&unnoted, after(120)));
+        for (state, note) in [
+            (ActState::Approved, Some(SENDING)),
+            (ActState::Failed, Some("Failed: too large")),
+            (ActState::Failed, Some(TOO_LATE)),
+            (ActState::Undone, Some(NOT_SENT)),
+            (ActState::Declined, Some(NOT_SENT)),
+            (ActState::Done, Some(SENT)),
+            (ActState::Proposed, None),
+        ] {
+            assert!(!left(&stood(state, note).await, after(600)), "{state:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
