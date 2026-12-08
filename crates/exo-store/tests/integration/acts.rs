@@ -631,7 +631,7 @@ async fn deleting_a_chat_deletes_its_acts_and_no_others() {
     );
     assert_eq!(
         store.chat_acts(&monday.id).await.expect("reads"),
-        [kept.clone()],
+        std::slice::from_ref(&kept),
         "the other chat's is as it was"
     );
 
