@@ -3,7 +3,8 @@
 //! on Gmail and leaves a card with `Undo`, `Undo` takes back what still stands and says how
 //! much that was, a card is still there after a relaunch, and deleting a chat takes its acts
 //! with it. And what it can't do: on a device where the user hasn't let it act, which is every
-//! device until they do, the tools that change anything aren't there to be called.
+//! device until they do, the tools that change anything aren't there to be called. A proposal's
+//! card shows all it has, uncut, and can't be answered until the run that made it has ended.
 
 use crate::support;
 
@@ -275,5 +276,58 @@ fn marking_threads_read_is_undone_back_to_unread() {
     assert_eq!(act_lines(&app), ["act: Marked 2 threads read | Undone | "]);
     for thread in [&figma, &lena] {
         assert!(on_gmail(&app, thread, "UNREAD"), "{thread} on Gmail");
+    }
+}
+
+#[test]
+fn a_proposal_s_buttons_wait_until_the_answer_has_finished() {
+    /// What a card that asks says while its buttons are held back.
+    const WAITING: &str = "Waiting for the answer to finish";
+    let (mut app, stand_ins, figma, lena) = with_renewals("agent-acts-wait");
+    let_it_act(&mut app);
+    // The run proposes, and then goes on working: it hasn't said yet what it proposed or why.
+    stand_ins.plays(
+        &Script::new()
+            .call("propose_trash", json!({ "thread_ids": [figma, lena] }))
+            .say(LOOKING)
+            .hold()
+            .answer("Both are ready to go to Trash when you say so."),
+    );
+    app.key(Key::Num3);
+    ask_and_hold(&mut app, &stand_ins, "move the two renewals to the trash");
+    app.run_until("the proposal's card", |app| !act_lines(app).is_empty());
+    assert!(app.mail().agent_running(), "the run is still under way");
+    assert_eq!(acts(&app), [("trash".to_owned(), "proposed".to_owned())]);
+
+    // The card is there, whole, and says why it has no buttons yet.
+    let cards = act_lines(&app);
+    let [card] = cards.as_slice() else {
+        panic!("one card, not {}", cards.len());
+    };
+    assert!(card.ends_with(&format!(" | {WAITING} | ")), "{card}");
+    for press in ["approve", "decline", "edit"] {
+        let name = format!("act-0-{press}");
+        assert_eq!(app.mail().agent_button(&name), None, "{name}");
+    }
+    let while_waiting = whole_lines(&app, 0);
+
+    // Once the answer has ended, the card asks: its buttons are drawn, it says nothing of
+    // waiting, and it shows what it showed before, still whole.
+    stand_ins.release();
+    app.run_until("the run to end", |app| !app.mail().agent_running());
+    app.settle();
+    let cards = act_lines(&app);
+    let [card] = cards.as_slice() else {
+        panic!("one card, not {}", cards.len());
+    };
+    assert!(!card.contains(WAITING), "{card}");
+    assert!(app.mail().agent_button("act-0-approve").is_some());
+    assert!(app.mail().agent_button("act-0-decline").is_some());
+    assert_eq!(whole_lines(&app, 0), while_waiting);
+    // Waiting carried nothing out.
+    assert_eq!(acts(&app), [("trash".to_owned(), "proposed".to_owned())]);
+    for thread in [&figma, &lena] {
+        assert!(on_gmail(&app, thread, "INBOX"), "{thread} is where it was");
+        assert!(!on_gmail(&app, thread, "TRASH"), "{thread} on Gmail");
     }
 }

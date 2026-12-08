@@ -211,8 +211,10 @@ pub(crate) struct ActCard {
     pub id: ActId,
     /// What was done or is proposed, like `Starred 3 threads` or `Send this reply?`.
     pub title: String,
-    /// One-line details under the title: subjects, recipients, an event's time. Each is cut
-    /// to one line where it is drawn.
+    /// Details under the title, one to a line: subjects, recipients, an event's time. On a
+    /// card that asks for a yes ([`ActCard::asks`]) each is drawn whole, wrapped over as many
+    /// rows as it needs, so such a card has one item to a line and cuts none. On any other
+    /// card each is cut to one row where it is drawn.
     pub lines: Vec<String>,
     /// A preview in plain text, such as a mail's whole body. Drawn in a box of its own, never
     /// as markdown and never with links.
@@ -226,7 +228,9 @@ pub(crate) struct ActCard {
 
 impl ActCard {
     /// Whether the card asks for a yes: it has the button that carries a proposal out. Such a
-    /// card shows its preview whole, since the user decides on exactly what it shows.
+    /// card shows its title, its lines and its preview whole, since the user decides on
+    /// exactly what it shows. Its buttons aren't drawn while the chat's run is still under
+    /// way (`chat::hold`), and it is one that asks all the same.
     pub(crate) fn asks(&self) -> bool {
         self.buttons
             .iter()

@@ -9,7 +9,9 @@
 //!    done to undone, `Approve` from proposed to approved, `Decline` from proposed to declined.
 //!    The check and the move are one write. So a button pressed twice, or in two tabs at once,
 //!    or after the act has moved on, is carried out once or not at all, and what a press does
-//!    never depends on what the page happened to show.
+//!    never depends on what the page happened to show. An approved change to mail is taken
+//!    back only once its record says the change was made (`act_mail::applied`): before that
+//!    there is nothing to take back, and a change made after the `Undo` would stand.
 //! 2. Only when the act moved, the press is carried out by the act's domain: `mail`, `draft` or
 //!    `calendar` here, each an `impl Mail` with one entry,
 //!    `agent_press_<domain>(act, press, now)`. That function does the work (with the account's
@@ -19,14 +21,20 @@
 //!    call is what lets the card's buttons show again, so a path that forgets it leaves the
 //!    card without buttons until the chat is shown again.
 //!
-//! While a press is in flight the card has no buttons ([`Acts::pressing`]). Nothing of an act
-//! is logged from here.
+//! While a press is in flight the card has no buttons ([`Acts::pressing`]). Every way a press
+//! can go ends by taking the act out of those in flight: an act the store doesn't have or
+//! couldn't be read for is never moved, and one that was moved and then couldn't be read is
+//! put back, so that no state is left with its work undone. Nothing of an act is logged from
+//! here.
 
 mod calendar;
 mod draft;
 mod mail;
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use exo_store::{Act, ActId, ActState, ChatId, Store};
 use jiff::Timestamp;
@@ -34,6 +42,7 @@ use jiff::Timestamp;
 use super::{
     POLL,
     acts::{Domain, Kind, Press},
+    tools::{self, act_mail},
 };
 use crate::Mail;
 
@@ -48,10 +57,11 @@ const DECLINED: &str = "Not done";
 /// The states of a change that stands, which `Undo` takes back. One that may not have finished
 /// is taken back as far as it got.
 const STANDING: &[ActState] = &[ActState::Done, ActState::Doing];
-/// The states `Undo` takes a change to mail back from: those of a change that stands, and that
-/// of a proposal that was approved, whose change to threads (a move to the trash, or one to
-/// more threads than are changed without asking) can be taken back as any other. What an
-/// approved draft or calendar proposal did (a mail sent, a change sent to the calendar) can't.
+/// The states `Undo` takes a change to mail back from once the act's record says the change
+/// was made: those of a change that stands, and that of a proposal that was approved, whose
+/// change to threads (a move to the trash, or one to more threads than are changed without
+/// asking) can be taken back as any other. What an approved draft or calendar proposal did (a
+/// mail sent, a change sent to the calendar) can't.
 const STANDING_MAIL: &[ActState] = &[ActState::Done, ActState::Doing, ActState::Approved];
 /// The state of a proposal the user hasn't decided, which `Approve` and `Decline` decide.
 const PROPOSED: &[ActState] = &[ActState::Proposed];
@@ -74,6 +84,8 @@ pub(super) struct Acts {
     /// The acts with a press in flight: which press it is, and the state the act was in before
     /// it, once that is known. Their cards have no buttons until the press has ended.
     pressing: HashMap<ActId, (Press, Option<ActState>)>,
+    /// The proposals to send whose send is being watched, so that none is watched twice.
+    watched: HashSet<ActId>,
 }
 
 impl Acts {
@@ -116,12 +128,18 @@ impl Acts {
 
 /// The states `press` moves an act of `domain` from, the state it moves it to and the note that
 /// goes with that. `None` for a press that leaves the act's state as it is.
+///
+/// `applied` is whether the act's record says its change to mail was made
+/// (`act_mail::applied`). Only then is an approved one taken back: an approval that is still
+/// being carried out, or that never was, has made no change yet, and one taken back at that
+/// moment would say `Undone` over a change that is then made all the same.
 fn moves(
     press: Press,
     domain: Option<Domain>,
+    applied: bool,
 ) -> Option<(&'static [ActState], ActState, Option<&'static str>)> {
     match press {
-        Press::Undo if domain == Some(Domain::Mail) => {
+        Press::Undo if domain == Some(Domain::Mail) && applied => {
             Some((STANDING_MAIL, ActState::Undone, Some(UNDONE)))
         }
         Press::Undo => Some((STANDING, ActState::Undone, Some(UNDONE))),
@@ -204,6 +222,7 @@ impl Mail {
     /// Takes in the acts the store has for `chat`, or that it couldn't be read (`None`),
     /// unless that read is no longer the one wanted.
     fn agent_acts_read(&mut self, chat: ChatId, version: u64, found: Option<Vec<Act>>) {
+        let mut resume = Vec::new();
         let acts = &mut self.agent.acts;
         let wanted = acts
             .asked
@@ -214,6 +233,8 @@ impl Mail {
         }
         match found {
             Some(found) => {
+                // A send that an Email that has since quit left under way is watched again.
+                resume = found.clone();
                 acts.held = found;
                 acts.of = Some(chat.clone());
                 acts.retry = None;
@@ -226,6 +247,7 @@ impl Mail {
         // The read is over, whether or not it has anything to show.
         acts.read = Some((chat, version));
         self.agent.stamp += 1;
+        self.agent_resume_sends(&resume);
     }
 
     /// Carries out a press of the button `press` on the card of act `id`: moves the act's
@@ -241,14 +263,19 @@ impl Mail {
         self.agent.stamp += 1;
         let (store, ui) = (self.account.loader().store, self.ui_sender());
         self.account.runtime().spawn(async move {
-            // Read before the move, for what kind of act it is and the state it is in.
-            let before = store.act(&id).await.ok().flatten();
-            let domain = before
-                .as_ref()
-                .and_then(|act| Kind::parse(&act.kind))
-                .map(Kind::domain);
-            let was = before.map(|act| act.state);
-            let moved = match moves(press, domain) {
+            // Read before the move, for what kind of act it is, the state it is in and whether
+            // its change was made. An act that is gone, or that couldn't be read, isn't moved:
+            // nothing is known of what the press would do to it.
+            let Ok(Some(before)) = store.act(&id).await else {
+                ui.send(move |mail| mail.agent_pressed(&id, press, now, None, None));
+                return;
+            };
+            let domain = Kind::parse(&before.kind).map(Kind::domain);
+            let applied = domain == Some(Domain::Mail) && act_mail::applied(&before);
+            let was = Some(before.state);
+            let step = moves(press, domain, applied);
+            let stepped = step.is_some();
+            let moved = match step {
                 Some((from, to, note)) => match store.move_act(&id, from, to, note, now).await {
                     Ok(moved) => moved,
                     Err(_) => {
@@ -260,7 +287,25 @@ impl Mail {
             };
             // Read after the move, so the domain is given the act as it now stands.
             let act = if moved {
-                store.act(&id).await.ok().flatten()
+                match store.act(&id).await {
+                    Ok(act) => act,
+                    Err(_) => {
+                        // It moved and can't be handed to its domain, so nothing is carried
+                        // out: an approval has failed, and an act taken back is again what it
+                        // was. A proposal the user said no to stays declined.
+                        let carried = matches!(press, Press::Approve | Press::Undo);
+                        let unread = Err(tools::STORE_FAILED.to_owned());
+                        if stepped
+                            && carried
+                            && end(&store, &id, Some(press), was, unread, now)
+                                .await
+                                .is_err()
+                        {
+                            log::warn!("agent: an act couldn't be put back in the store");
+                        }
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -269,9 +314,9 @@ impl Mail {
     }
 
     /// Takes in that the press `press` of act `id` moved the act, which is now `act`, or that
-    /// it didn't (`None`). An act that moved goes to its domain, which ends the press
-    /// ([`Mail::agent_act_ended`]). For one that didn't, the press is over and the acts are
-    /// read again, which shows what the act had become.
+    /// it didn't, or that the act couldn't be read (`None`). An act that moved goes to its
+    /// domain, which ends the press ([`Mail::agent_act_ended`]). For one that didn't, the press
+    /// is over and the acts are read again, which shows what the act had become.
     fn agent_pressed(
         &mut self,
         id: &ActId,
@@ -326,5 +371,58 @@ impl Mail {
                 mail.agent.stamp += 1;
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The states `press` moves an act of `domain` from, with its change to mail `applied` or
+    /// not.
+    fn from(press: Press, domain: Domain, applied: bool) -> Vec<ActState> {
+        let (from, _, _) = moves(press, Some(domain), applied).expect("a press that moves");
+        from.to_vec()
+    }
+
+    #[test]
+    fn an_approved_change_to_mail_is_taken_back_only_once_it_was_made() {
+        // Approved and not yet carried out, or never: `Undo` has nothing to take back, and
+        // must not say it did.
+        let pending = from(Press::Undo, Domain::Mail, false);
+        assert!(!pending.contains(&ActState::Approved), "{pending:?}");
+        assert_eq!(pending, [ActState::Done, ActState::Doing]);
+        // Carried out, as its record says: it is taken back as any other change.
+        let made = from(Press::Undo, Domain::Mail, true);
+        assert_eq!(made, [ActState::Done, ActState::Doing, ActState::Approved]);
+        // What an approved draft or calendar proposal did can't be taken back, whatever a
+        // record of theirs says.
+        for domain in [Domain::Draft, Domain::Calendar] {
+            for applied in [false, true] {
+                let standing = from(Press::Undo, domain, applied);
+                assert_eq!(standing, [ActState::Done, ActState::Doing], "{domain:?}");
+            }
+        }
+        // An act of a kind this Email doesn't know is no change to mail.
+        let (unknown, to, note) = moves(Press::Undo, None, true).expect("a press that moves");
+        assert_eq!(unknown, [ActState::Done, ActState::Doing]);
+        assert_eq!((to, note), (ActState::Undone, Some(UNDONE)));
+    }
+
+    #[test]
+    fn a_proposal_is_decided_once_and_the_other_presses_move_nothing() {
+        for applied in [false, true] {
+            assert_eq!(
+                moves(Press::Approve, Some(Domain::Mail), applied),
+                Some((PROPOSED, ActState::Approved, None))
+            );
+            assert_eq!(
+                moves(Press::Decline, Some(Domain::Draft), applied),
+                Some((PROPOSED, ActState::Declined, Some(DECLINED)))
+            );
+            for press in [Press::Edit, Press::Open, Press::Discard] {
+                assert_eq!(moves(press, Some(Domain::Draft), applied), None);
+            }
+        }
     }
 }

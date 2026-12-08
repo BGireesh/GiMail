@@ -37,6 +37,10 @@
 //! A name, a subject, a file's name and the like are given on one line, at a capped length,
 //! without the characters that hide or reorder text ([`one_line`]).
 //!
+//! A toolbox is made for one run and keeps the run's count of the threads it has changed
+//! without asking ([`Toolbox::count_unasked`]), which is how the limit on that holds across a
+//! run's calls and not only within one.
+//!
 //! [`step_line`] is the line a call is shown as in the chat.
 //!
 //! A toolbox reads one account and nothing else: no function here takes a second one. Nothing
@@ -54,6 +58,7 @@ mod tests;
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use exo_ai::agent::{Calling, ToolResult, ToolSpec, Tools};
@@ -65,6 +70,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 
 use super::acts::RunRef;
+use super::markdown;
 
 /// The most characters of a body (a message's, an event's description, a note's) in a result.
 pub(crate) const MAX_BODY: usize = 20_000;
@@ -194,6 +200,9 @@ struct Inner {
     sources: Sources,
     /// How far back stored mail goes, once it has been looked up.
     stored: OnceCell<Stored>,
+    /// How many threads the run has changed without asking the user. A toolbox is made for one
+    /// run, so this is the run's count, whichever of its calls made the changes.
+    unasked: AtomicUsize,
 }
 
 impl Toolbox {
@@ -203,6 +212,7 @@ impl Toolbox {
             inner: Arc::new(Inner {
                 sources,
                 stored: OnceCell::new(),
+                unasked: AtomicUsize::new(0),
             }),
         }
     }
@@ -285,6 +295,30 @@ impl Toolbox {
     /// Wakes the loop that sends the store's changes to the mail server.
     pub(in crate::agent) fn wake(&self) {
         (self.inner.sources.wake)();
+    }
+
+    /// Counts `count` more threads as changed by this run without asking, when that leaves the
+    /// run's count at `most` or under, and says whether it did. When it would go over, nothing
+    /// is counted and the caller asks the user instead. The check and the count are one step,
+    /// so two calls at once can't both take the last of the room.
+    fn count_unasked(&self, count: usize, most: usize) -> bool {
+        self.inner
+            .unasked
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |counted| {
+                counted.checked_add(count).filter(|total| *total <= most)
+            })
+            .is_ok()
+    }
+
+    /// Takes `count` threads back out of the run's count of those changed without asking, for
+    /// a change that was counted and then couldn't be started.
+    fn uncount_unasked(&self, count: usize) {
+        let _ = self
+            .inner
+            .unasked
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |counted| {
+                Some(counted.saturating_sub(count))
+            });
     }
 
     /// The ids of the calendars the user has shown.
@@ -506,17 +540,17 @@ fn fit_list(data: &mut Value, list: &str) -> bool {
     dropped
 }
 
-/// Whether `character` tells a reader to lay the text after it out in another direction: the
-/// embeddings and overrides (U+202A to U+202E) and the isolates (U+2066 to U+2069). A name or a
-/// file's name with one can read as something it isn't.
+/// Whether `character` tells a reader to lay the text after it out in another direction. A name
+/// or a file's name with one can read as something it isn't. Which characters these are is
+/// said once, where the chat's own text is cleaned ([`markdown::turns`]).
 fn reorders(character: char) -> bool {
-    matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    markdown::turns(character)
 }
 
-/// Whether `character` takes no room: the zero-width space, non-joiner and joiner (U+200B to
-/// U+200D) and the byte order mark (U+FEFF).
+/// Whether `character` takes no room, so that one word with it passes for another
+/// ([`markdown::has_no_width`]).
 fn takes_no_room(character: char) -> bool {
-    matches!(character, '\u{200b}'..='\u{200d}' | '\u{feff}')
+    markdown::has_no_width(character)
 }
 
 /// `text` without its control characters, line breaks and tabs aside, and without the

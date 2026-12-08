@@ -149,6 +149,25 @@ pub fn card(app: &Fixture, id: &str) -> Rect {
         .unwrap_or_else(|| panic!("no card is drawn for {id}"))
 }
 
+/// The title and the lines of the `n`th act card from the top of the chat, counted from 0, the
+/// title first, after checking that the view drew each of them whole: wrapped over as many
+/// rows as it needs, and not cut to one. That is how a card that asks for a yes is drawn, so
+/// this fails for a card that doesn't ask, and for one whose line was cut.
+pub fn whole_lines(app: &Fixture, n: usize) -> Vec<String> {
+    let lines = app
+        .mail()
+        .agent_act_lines(n)
+        .unwrap_or_else(|| panic!("there is no act card {n}"));
+    let laid_out = app.mail().agent_laid_out();
+    for line in &lines {
+        assert!(
+            laid_out.iter().any(|piece| piece == line),
+            "act card {n} doesn't show this line whole: {line:?}"
+        );
+    }
+    lines
+}
+
 /// Types `question` in the input box and presses Enter, then waits for the run to end.
 pub fn ask(app: &mut Fixture, question: &str) {
     app.type_text(question);

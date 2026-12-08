@@ -11,24 +11,31 @@
 //! - `Delete note` for `note`.
 //!
 //! What each press should do is worked out in `tools/act_mail.rs`, from the act and from the
-//! store as it is now, off the frame. This file makes the changes it is told to, through the
-//! account, as a change the user makes is: the list updates at once and the mail server is
-//! told.
+//! store as it is now, and its change to threads is made there too, in the store, off the
+//! frame, as the agent's tools make theirs. This file starts that, wakes the loop that sends
+//! the store's changes to the mail server, and ends the press with how the change really
+//! went: a press is never ended as done before its change is made, and one whose change
+//! couldn't be made ends with the sentence that says so, which fails an approval and leaves a
+//! change that couldn't be taken back as it was.
+//!
+//! An approval says in the act's payload that it was applied only once its change is made
+//! (`act_mail::applied`). `Undo` is for an approved act only from then on, so it can't take
+//! back a change that is still on its way and be overtaken by it.
 //!
 //! Taking a change back follows one rule: read what each thread the act changed is like now,
 //! and take back only the ones that still show what the act did. A thread the user has
 //! changed by hand since is theirs. The card then says how many were taken back when it
 //! wasn't all of them.
 
-use exo_store::{Act, Mutation, ThreadId};
+use exo_store::Act;
 use jiff::Timestamp;
 
 use super::NOT_YET;
 use crate::{
     Mail,
     agent::{
-        acts::{self, Before, Kind, Press},
-        tools::act_mail::{self, Approval},
+        acts::{Kind, Press},
+        tools::act_mail,
     },
 };
 
@@ -43,81 +50,44 @@ impl Mail {
                 self.agent_delete_note(act, press, now);
             }
             (Some(_), Press::Approve) => self.agent_approve_mail(act),
-            (Some(_), Press::Undo) => match act_mail::changed(&act) {
-                Some(changed) => self.agent_take_back(act, changed),
-                None => self.agent_act_ended(&act.id, Err(NOT_YET.to_owned())),
-            },
+            (Some(_), Press::Undo) if act_mail::changed(&act).is_some() => {
+                self.agent_take_back(act);
+            }
             _ => self.agent_act_ended(&act.id, Err(NOT_YET.to_owned())),
         }
     }
 
-    /// Makes `mutation` to `threads` through the account, unless there are none.
-    fn agent_apply(&self, threads: &[ThreadId], mutation: Mutation) {
-        if threads.is_empty() {
-            return;
-        }
-        let ids: Vec<String> = threads
-            .iter()
-            .map(|thread| thread.as_str().to_owned())
-            .collect();
-        self.account.apply(&ids, mutation, None);
-    }
-
-    /// Takes back `act`, which changed the threads `changed`: reads what they are like now,
-    /// off the frame, and then changes the ones that are still as the act left them.
-    fn agent_take_back(&mut self, act: Act, changed: Vec<ThreadId>) {
+    /// Takes back `act`, which changed threads, off the frame: the threads that still show
+    /// what it did are changed back in the store, and the press ends once they are, with how
+    /// it went.
+    fn agent_take_back(&mut self, act: Act) {
         let (store, ui) = (self.account.loader().store, self.ui_sender());
+        let flush = self.account.flush_wake();
         self.account.runtime().spawn(async move {
-            let present = acts::present(&store, &changed).await;
-            ui.send(move |mail| mail.agent_taken_back(&act, changed.len(), present));
+            let taken = act_mail::take_back(&store, &act).await;
+            // Also after a failure: the steps before the one that failed were made.
+            flush.wake();
+            ui.send(move |mail| mail.agent_act_ended(&act.id, taken));
         });
     }
 
-    /// Takes back what `act` did to the threads that still show it, of the `changed` it
-    /// changed, given what they are like now (`present`), and ends the press.
-    fn agent_taken_back(
-        &mut self,
-        act: &Act,
-        changed: usize,
-        present: Result<Vec<Before>, String>,
-    ) {
-        let undoing = present
-            .and_then(|present| act_mail::undoing(act, &present).ok_or_else(|| NOT_YET.to_owned()));
-        let undoing = match undoing {
-            Ok(undoing) => undoing,
-            Err(why) => {
-                self.agent_act_ended(&act.id, Err(why));
-                return;
-            }
-        };
-        for (threads, mutation) in undoing.steps {
-            self.agent_apply(&threads, mutation);
-        }
-        let note =
-            (undoing.taken < changed).then(|| format!("Took back {} of {changed}", undoing.taken));
-        self.agent_act_ended(&act.id, Ok(note));
-    }
-
-    /// Carries out `act`, a proposal the user has just approved: has it checked against the
-    /// store as it is now, off the frame, and then makes its change.
+    /// Carries out `act`, a proposal the user has just approved, off the frame: it is checked
+    /// against the store as it is now, its change is made in the store, and only then does
+    /// its payload say it was applied and the press end as done. When the check refuses it or
+    /// the change can't be made, the press ends with why, which fails the act.
     fn agent_approve_mail(&mut self, act: Act) {
         let (store, ui) = (self.account.loader().store, self.ui_sender());
+        let flush = self.account.flush_wake();
         self.account.runtime().spawn(async move {
-            let approval = act_mail::approve(&store, &act).await;
-            ui.send(move |mail| mail.agent_approved_mail(&act, approval));
-        });
-    }
-
-    /// Makes the change that approving `act` comes to, or says why it can't be made, and ends
-    /// the press.
-    fn agent_approved_mail(&mut self, act: &Act, approval: Result<Approval, String>) {
-        match approval {
-            Ok(approval) => {
-                self.agent_apply(&approval.threads, approval.mutation);
-                self.agent_act_ended(&act.id, Ok(approval.note));
+            let carried = match act_mail::approve(&store, &act).await {
+                Ok(approval) => act_mail::carry_out(&store, &act.id, approval).await,
+                Err(why) => Err(why),
+            };
+            if carried.is_ok() {
+                flush.wake();
             }
-            Err(why) => self.agent_act_ended(&act.id, Err(why)),
-        }
+            ui.send(move |mail| mail.agent_act_ended(&act.id, carried));
+        });
     }
 
     /// Deletes the note `act` added, if it is still what the agent wrote, and ends the press.

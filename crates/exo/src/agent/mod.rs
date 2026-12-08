@@ -48,7 +48,7 @@ pub(crate) use keys::register;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -429,6 +429,9 @@ pub(crate) struct Agent {
     notice_asked: bool,
     /// The acts of the chat that shows, and the presses of their cards' buttons in flight.
     acts: press::Acts,
+    /// Whether the user lets the agent act on this device, as the page last saw the setting:
+    /// a copy that the tasks of runs can read, which each does when its run starts (`runs`).
+    may_act: Arc<AtomicBool>,
     /// How the view looks: its scroll, its unfolded steps, the title being edited.
     view: view::State,
 }
@@ -552,6 +555,7 @@ impl Mail {
                 (Some(Prompt::LetAct { .. }), 0) => {
                     self.account
                         .update_device_settings(|device| device.agent_may_act = true);
+                    self.agent_note_may_act();
                 }
                 // `Cancel`, and an answer to a prompt that is gone.
                 _ => {}
@@ -618,13 +622,15 @@ impl Mail {
             }
             // Letting the agent act is asked about first, with `Cancel` selected, so Enter
             // changes nothing. Going back to only looking is not: it takes nothing from the
-            // user. Either way it is the next question's run that the setting is read for.
+            // user. Either way the setting is read for the runs that start from now on: the
+            // next question's, and one that was sent already and is still waiting for a place.
             Action::MayAct(may) => {
                 if may {
                     self.agent.prompt = Some(Prompt::LetAct { selected: 1 });
                 } else {
                     self.account
                         .update_device_settings(|device| device.agent_may_act = false);
+                    self.agent_note_may_act();
                 }
                 self.agent.input = true;
             }
@@ -798,13 +804,16 @@ impl Mail {
         if self.agent_live().is_some() {
             shown.retain(|block| !matches!(block, Shown::Buttons(_) | Shown::Next(_)));
         }
+        // A card that asks for a yes has no buttons while the chat's run is under way. That
+        // is seen to where the blocks are made, but for the line added above.
+        chat::hold(&mut shown);
         // A card whose button was pressed has none until the press has ended, so that it
         // can't be pressed again while what it does is under way.
         for block in &mut shown {
-            if let Shown::Act(card) = block
+            if let Shown::Act { card, buttons } = block
                 && self.agent.acts.pressing(&card.id)
             {
-                card.buttons.clear();
+                *buttons = false;
             }
         }
         shown
@@ -1293,7 +1302,8 @@ impl Mail {
     /// ` [chip]` after it when it went with one; `steps: …` and, for a run under way,
     /// `working: …`; `text: …`; `card: {sender} <{address}> · {subject}`, with ` [Spam]` or
     /// ` [Trash]` after it; `event: {title} · {when}`;
-    /// `open all: {n}`; `act: {title} | {status or "-"} | {its buttons, joined by ", "}`;
+    /// `open all: {n}`; `act: {title} | {status or "-"} | {the buttons it is drawn with, joined
+    /// by ", "}`;
     /// `note: …`; `buttons: …`; `next: a | b | c`; and `suggestions` for an empty chat.
     pub fn agent_transcript(&self) -> Vec<String> {
         self.agent_shown()
@@ -1324,10 +1334,11 @@ impl Mail {
                 ),
                 Shown::Event(card) => format!("event: {} · {}", card.title, card.when),
                 Shown::OpenAll(ids) => format!("open all: {}", ids.len()),
-                Shown::Act(card) => {
+                Shown::Act { card, buttons } => {
                     let labels: Vec<&str> = card
                         .buttons
                         .iter()
+                        .filter(|_| *buttons)
                         .map(|button| button.label.as_str())
                         .collect();
                     format!(
@@ -1346,6 +1357,22 @@ impl Mail {
                 Shown::Suggestions => "suggestions".to_owned(),
             })
             .collect()
+    }
+
+    /// The title of the `n`th act card from the top of the chat that shows, counted from 0, and
+    /// then each of its lines, as the card has them (for tests). `None` when there is no such
+    /// card. On a card that asks for a yes each of them is wrapped and drawn whole, which
+    /// [`Mail::agent_laid_out`] shows: it then has every one of them as a piece of its own.
+    pub fn agent_act_lines(&self, n: usize) -> Option<Vec<String>> {
+        let shown = self.agent_shown();
+        let mut cards = shown.iter().filter_map(|block| match block {
+            Shown::Act { card, .. } => Some(card),
+            _ => None,
+        });
+        let card = cards.nth(n)?;
+        let mut lines = vec![card.title.clone()];
+        lines.extend(card.lines.iter().cloned());
+        Some(lines)
     }
 
     /// The acts of the chat that shows, in the order they were made, each as its kind and
@@ -1436,7 +1463,10 @@ impl Mail {
         self.agent.view.hovered.clone()
     }
 
-    /// The transcript's text as it is laid out, a piece to a string, in no order (for tests).
+    /// The transcript's text as it is laid out, a piece to a string, in no order (for tests):
+    /// the text that wraps, which is an answer's, a question's, a note's, a card's preview,
+    /// and the title and each line of a card that asks for a yes. A line that is cut to one
+    /// row where it is painted isn't among them.
     pub fn agent_laid_out(&self) -> Vec<String> {
         self.agent.view.laid_out()
     }
@@ -1516,6 +1546,8 @@ impl Mail {
     /// it asks something, and carries out what the user did in them.
     pub(crate) fn agent_show(&mut self, ui: &mut egui::Ui, rect: Rect) {
         self.agent.gate_button = None;
+        // A run that waits to start reads this when it does, whether or not the view is up.
+        self.agent_note_may_act();
         let gate = gate::gate(self.ai.as_ref());
         if gate.is_some() && !self.agent.runs.is_empty() {
             // The run that shows is stopped as `Stop` stops it. Dropping the others ends them,

@@ -189,11 +189,10 @@ pub(crate) fn parse(text: &str) -> Vec<Block> {
 }
 
 /// `text` without the characters that are never seen and change what is: those that turn the
-/// direction text runs in (U+202A to U+202E and U+2066 to U+2069), with which a file named
-/// `lease` + U+202E + `fdp.exe` reads as `leaseexe.pdf`, and those of no width (U+200B to
-/// U+200D, and U+FEFF), with which one word passes for another. Text in a script that runs
-/// right to left is kept as it is. For everything shown that someone else wrote: an answer, and
-/// a card's sender, subject and title.
+/// direction text runs in ([`turns`]), with which a file named `lease` + U+202E + `fdp.exe`
+/// reads as `leaseexe.pdf`, and those of no width ([`has_no_width`]), with which one word
+/// passes for another. Text in a script that runs right to left is kept as it is. For
+/// everything shown that someone else wrote: an answer, and a card's sender, subject and title.
 pub(crate) fn clean(text: &str) -> Cow<'_, str> {
     if text.contains(is_unseen) {
         Cow::Owned(text.chars().filter(|c| !is_unseen(*c)).collect())
@@ -202,11 +201,29 @@ pub(crate) fn clean(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Whether `c` is one of the characters [`clean`] removes.
+/// Whether `c` is one of the characters [`clean`] removes. This and the two it is made of are
+/// the one list of them: the agent's tools take the same ones out of what they give
+/// (`tools/mod.rs`).
 fn is_unseen(c: char) -> bool {
+    turns(c) || has_no_width(c)
+}
+
+/// Whether `c` tells a reader to lay text out in another direction: the embeddings and
+/// overrides (U+202A to U+202E), the isolates (U+2066 to U+2069), and the marks that are
+/// themselves nothing to see (U+200E, U+200F and the Arabic letter mark, U+061C).
+pub(crate) fn turns(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200D}' | '\u{FEFF}'
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+/// Whether `c` takes no room: the zero-width space, non-joiner and joiner (U+200B to U+200D),
+/// the byte order mark (U+FEFF), the word joiner (U+2060) and the soft hyphen (U+00AD).
+pub(crate) fn has_no_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{2060}' | '\u{00AD}'
     )
 }
 
@@ -1493,7 +1510,8 @@ mod tests {
         );
         for unseen in [
             '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
-            '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}',
+            '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', '\u{200e}',
+            '\u{200f}', '\u{061c}', '\u{2060}', '\u{00ad}',
         ] {
             let written = format!("{unseen}lease{unseen}renewal{unseen}");
             assert_eq!(clean(&written), "leaserenewal", "{:x}", u32::from(unseen));
@@ -1505,6 +1523,10 @@ mod tests {
         assert_eq!(plain(&parse(hebrew)), hebrew);
         assert!(matches!(clean(hebrew), Cow::Borrowed(_)));
         assert!(matches!(clean("lease\u{202e}"), Cow::Owned(_)));
+        // The two kinds are told apart, and every unseen character is of one of them.
+        assert!(turns('\u{200f}') && !has_no_width('\u{200f}'));
+        assert!(has_no_width('\u{2060}') && !turns('\u{2060}'));
+        assert!(!is_unseen('-') && !is_unseen(' ') && !is_unseen('\u{5d0}'));
     }
 
     #[test]

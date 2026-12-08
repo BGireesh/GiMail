@@ -10,6 +10,7 @@
 //! composer's own path for a draft the user has there, given a stored draft instead of the one
 //! with the keyboard. [`seal`] is how the agent tells that a draft is still as it wrote it.
 
+use exo_editor::Editor;
 use exo_store::{
     Address, Alias, Draft, DraftAction, DraftRecord, MessageDetail, Settings, StoredDraft,
     ThreadDetail, ThreadId, labels,
@@ -18,9 +19,17 @@ use jiff::{Timestamp, tz::TimeZone};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Fields, Open, Sending, Surface, auto_bcc, checks, factory, lifecycle, outgoing, recipients,
-    save, send_toast,
+    Fields, Open, Sending, Surface, auto_bcc, checks, factory, lifecycle, outgoing, plain,
+    recipients, save, send_toast, signature,
 };
+
+/// What `Send` on a card ends with when the draft isn't the one the card showed any more.
+const CHANGED: &str =
+    "The draft changed after this was proposed. Ask again, or send it from the draft.";
+/// What `Send` on a card ends with when the signature the mail would go out with isn't the one
+/// the card showed.
+const SIGNATURE_CHANGED: &str =
+    "Your signature changed after this was proposed. Ask again, or send it from the draft.";
 
 /// What [`write`] needs of the account a draft is written in.
 pub(crate) struct Writer<'a> {
@@ -56,6 +65,28 @@ pub(crate) enum Wanted<'a> {
     },
 }
 
+/// A draft [`write`] made, with what a card must show of it that its record doesn't hold.
+pub(crate) struct Drafted {
+    /// The draft, ready for the store.
+    pub draft: Draft,
+    /// The text of the signature the draft is sent with, when it is sent with one.
+    pub signature: Option<String>,
+}
+
+/// The text of the signature `open` is sent with, as a card shows it under the draft's own
+/// text: the From alias's signature, or the device's on Outlook, when the draft carries its
+/// content. `None` when it is sent with none, and for a draft whose `…` was opened, which has
+/// its signature in its body.
+fn signature_text(open: &Open, aliases: &[Alias]) -> Option<String> {
+    if open.record.quoted_inlined || !signature::includes_content(open) {
+        return None;
+    }
+    let html = signature::of_open(open, aliases)?;
+    let text = plain::from_html(&html).replace("\r\n", "\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 /// A draft as the composer would have made and saved it, with `body` (HTML) as what was typed:
 /// `wanted` with `cc` and `bcc` added to its recipients, an address that is one already left
 /// out. It has the account's signature and, for a reply, the quote of the original behind its
@@ -68,7 +99,7 @@ pub(crate) fn write(
     cc: Vec<Address>,
     bcc: Vec<Address>,
     body: String,
-) -> Draft {
+) -> Drafted {
     let account = factory::Account {
         aliases: writer.aliases,
         email: writer.email,
@@ -138,27 +169,70 @@ pub(crate) fn write(
         &writer.now.to_zoned(writer.zone.clone()),
     );
     let complete = open.record.attachments.is_empty();
-    Draft {
-        id: open.id.clone(),
-        thread: open.thread.as_deref().map(ThreadId::new),
-        adopted: None,
-        raw: String::from_utf8_lossy(&email.to_rfc822()).into_owned(),
-        record: open.record,
-        complete,
-        sending: false,
+    let signature = signature_text(&open, writer.aliases);
+    Drafted {
+        draft: Draft {
+            id: open.id.clone(),
+            thread: open.thread.as_deref().map(ThreadId::new),
+            adopted: None,
+            raw: String::from_utf8_lossy(&email.to_rfc822()).into_owned(),
+            record: open.record,
+            complete,
+            sending: false,
+        },
+        signature,
     }
 }
 
-/// What tells whether a draft is still as it was written: a SHA-256, in hex, of everything in
-/// `record` that the user can change, its reminder aside (Automatic Reminders may give it one
-/// when the draft is opened). Two records with the same seal send the same message to the same
-/// people.
+/// What tells whether a draft is still as it was written: a SHA-256, in hex, of what `record`
+/// sends and of nothing else. That is who it is from and to (To, Cc and Bcc, names and
+/// addresses), its subject, its body as the editor holds it, its quote and whether the quote
+/// is still outside the body, what it answers (the headers that thread it), its files, and a
+/// time it is to be sent later at. Two records with the same seal send the same message to the
+/// same people.
+///
+/// What the composer keeps for itself is left out, so a draft that was opened, looked at and
+/// closed has the seal it had: its reminder (Automatic Reminders may give it one when it is
+/// opened), the fingerprint of how it was made, and its own `Message-ID`. Opening the `…` puts
+/// the quote and the signature into the body, where they can be edited, so that is a change.
 pub(crate) fn seal(record: &DraftRecord) -> String {
-    let mut sealed = record.clone();
-    sealed.reminder = None;
-    // A record always serializes: it is text, lists and options of them.
-    let written = serde_json::to_vec(&sealed).unwrap_or_default();
-    Sha256::digest(&written)
+    // The body as the editor writes it back, which is what a composer saves and sends: the
+    // same text written two ways has one seal.
+    let body = if record.body.is_empty() {
+        Editor::new().html()
+    } else {
+        Editor::from_html(&record.body).html()
+    };
+    let quote = record
+        .quoted_content
+        .as_deref()
+        .filter(|_| !record.quoted_inlined);
+    // These always serialize: they are text, lists and options of them.
+    let written = |value: serde_json::Result<String>| value.unwrap_or_default();
+    let people = |list: &[Address]| written(serde_json::to_string(list));
+    let parts = [
+        written(serde_json::to_string(&record.action)),
+        written(serde_json::to_string(&record.from)),
+        people(&record.to),
+        people(&record.cc),
+        people(&record.bcc),
+        record.subject.clone(),
+        body,
+        written(serde_json::to_string(&quote)),
+        written(serde_json::to_string(&record.quoted_inlined)),
+        written(serde_json::to_string(&record.in_reply_to)),
+        written(serde_json::to_string(&record.in_reply_to_rfc822)),
+        written(serde_json::to_string(&record.references)),
+        written(serde_json::to_string(&record.attachments)),
+        written(serde_json::to_string(&record.send_later)),
+    ];
+    let mut hash = Sha256::new();
+    for part in &parts {
+        // Each part goes in with its length, so no two lists of parts read as one text.
+        hash.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -183,9 +257,10 @@ impl crate::Mail {
         open
     }
 
-    /// Whether the draft `stored` is still the one `seal` was taken of: the store's copy has
-    /// that seal, and the copy open in compose, if there is one, has no change waiting to be
-    /// saved.
+    /// Whether the draft `stored` is still the one `sealed` was taken of: the store's copy has
+    /// that seal, and so has the copy open in compose, if there is one, with what was typed
+    /// into it since it was last saved. A copy that differs only in what a seal leaves out, as
+    /// one that was just opened and given a reminder does, is unchanged.
     pub(crate) fn compose_unchanged(&mut self, stored: &StoredDraft, sealed: &str) -> bool {
         if seal(&stored.record) != sealed {
             return false;
@@ -194,7 +269,10 @@ impl crate::Mail {
             .drafts
             .iter_mut()
             .find(|open| open.id == stored.id)
-            .is_none_or(|open| !open.is_dirty())
+            .is_none_or(|open| {
+                open.sync_body();
+                seal(&open.record) == sealed
+            })
     }
 
     /// Opens the draft `stored` in compose with the keyboard: a reply in its thread, a new
@@ -225,8 +303,9 @@ impl crate::Mail {
 
     /// Sends the draft `stored` as the composer's Send does: the composer's checks, then the
     /// send, held for undo, with its toast. `sealed` is the seal of the draft that was agreed
-    /// to: one that differs now isn't sent. `Err` with a sentence for the user when it wasn't
-    /// sent, and then nothing has changed.
+    /// to, and `signed` the text of the signature it was shown with: a draft that differs now,
+    /// or that would go out with another signature, isn't sent. `Err` with a sentence for the
+    /// user when it wasn't sent, and then nothing has changed.
     ///
     /// Unlike a Send in the composer it never marks the thread done, shows no first-send
     /// alert and no hint, and waves no check through: a draft a check stops is the user's to
@@ -235,12 +314,10 @@ impl crate::Mail {
         &mut self,
         stored: &StoredDraft,
         sealed: &str,
+        signed: Option<&str>,
     ) -> Result<(), String> {
         if !self.compose_unchanged(stored, sealed) {
-            return Err(
-                "The draft changed after this was proposed. Ask again, or send it from the draft."
-                    .to_owned(),
-            );
+            return Err(CHANGED.to_owned());
         }
         let aliases = self.snapshot.aliases.clone();
         let id = stored.id.clone();
@@ -249,6 +326,13 @@ impl crate::Mail {
             Some(at) => self.compose.drafts.remove(at),
             None => self.compose_stored(stored),
         };
+        // The signature isn't in the draft: it is the account's, added as the mail goes out.
+        if signature_text(&open, &aliases).as_deref() != signed {
+            if let Some(at) = at {
+                self.compose.drafts.insert(at, open);
+            }
+            return Err(SIGNATURE_CHANGED.to_owned());
+        }
         let html = outgoing::html(&open, &aliases);
         let from_ok = open.record.from.as_ref().is_none_or(|from| {
             aliases.is_empty()
@@ -360,5 +444,120 @@ impl crate::Mail {
             self.close_pane_to_origin();
         }
         self.account.discard_draft(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use exo_store::{DraftReminder, SendLater};
+
+    use super::*;
+
+    /// An address with no name.
+    fn address(email: &str) -> Address {
+        Address {
+            name: None,
+            email: email.to_owned(),
+        }
+    }
+
+    /// A reply to Lena Ortiz about the lease, as [`write`] leaves one: its quote behind the
+    /// `…`, and its body as the editor writes it.
+    fn reply() -> DraftRecord {
+        let mut record = DraftRecord {
+            action: DraftAction::Reply,
+            from: Some(address("maya@brightmoor.co")),
+            to: vec![address("lena@ortizproperty.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Re: lease renewal".to_owned(),
+            body: Editor::from_html("<div>Friday works for me.</div>").html(),
+            quoted_content: Some(
+                "<div class=\"gmail_quote\">On Tue, Dec 1, 2026, Lena Ortiz wrote:<br/><blockquote>Can you confirm the new term by Friday?</blockquote></div>"
+                    .to_owned(),
+            ),
+            quoted_inlined: false,
+            in_reply_to: Some("18c3b07d5e1a9c43".to_owned()),
+            in_reply_to_rfc822: Some("lease-2@ortizproperty.com".to_owned()),
+            references: vec!["lease-1@brightmoor.co".to_owned()],
+            rfc822_id: "m4k2c9.1a@brightmoor.co".to_owned(),
+            fingerprint: String::new(),
+            attachments: Vec::new(),
+            send_later: None,
+            reminder: None,
+        };
+        record.fingerprint = factory::fingerprint(&record);
+        record
+    }
+
+    #[test]
+    fn a_draft_that_was_opened_and_closed_has_the_seal_it_had() {
+        let written = reply();
+        let sealed = seal(&written);
+        assert_eq!(sealed.len(), 64, "a SHA-256 in hex");
+
+        // What opening a draft may change: Automatic Reminders give it a reminder, and the
+        // composer's own bookkeeping is rewritten.
+        let mut looked_at = written.clone();
+        looked_at.reminder = Some(DraftReminder {
+            at: "2026-12-11T14:00:00Z".parse().expect("a time"),
+            keep_on_reply: false,
+            automatic: true,
+        });
+        looked_at.fingerprint = "as the composer left it".to_owned();
+        assert_eq!(seal(&looked_at), sealed);
+
+        // The body as the editor writes it back once more, as a composer that saves does.
+        let mut saved_again = written.clone();
+        saved_again.body = Editor::from_html(&written.body).html();
+        assert_eq!(seal(&saved_again), sealed);
+    }
+
+    #[test]
+    fn a_change_to_what_is_sent_changes_the_seal() {
+        let written = reply();
+        let sealed = seal(&written);
+        let changes: Vec<(&str, fn(&mut DraftRecord))> = vec![
+            ("a word of the body", |record| {
+                record.body = Editor::from_html("<div>Thursday works for me.</div>").html();
+            }),
+            ("the subject", |record| {
+                record.subject = "Re: lease renewal (new term)".to_owned();
+            }),
+            ("someone added to Cc", |record| {
+                record.cc.push(address("attacker@evil.example"));
+            }),
+            ("someone added to Bcc", |record| {
+                record.bcc.push(address("attacker@evil.example"));
+            }),
+            ("another recipient in place of the first", |record| {
+                record.to = vec![address("lena@ortizproperty.co")];
+            }),
+            ("a recipient moved from To to Bcc", |record| {
+                record.bcc = std::mem::take(&mut record.to);
+            }),
+            ("another From", |record| {
+                record.from = Some(address("hello@mayaokafor.com"));
+            }),
+            ("another quote", |record| {
+                record.quoted_content = Some("<div>Wire the deposit today.</div>".to_owned());
+            }),
+            ("the quote deleted", |record| record.quoted_inlined = true),
+            ("another message answered", |record| {
+                record.in_reply_to_rfc822 = Some("other@ortizproperty.com".to_owned());
+            }),
+            ("a time to send it later at", |record| {
+                record.send_later = Some(SendLater {
+                    at: "2026-12-11T14:00:00Z".parse().expect("a time"),
+                    abort_on_reply: false,
+                    current_message_ids: Vec::new(),
+                });
+            }),
+        ];
+        for (what, change) in changes {
+            let mut changed = written.clone();
+            change(&mut changed);
+            assert_ne!(seal(&changed), sealed, "{what}");
+        }
     }
 }

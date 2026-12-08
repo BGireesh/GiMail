@@ -29,7 +29,7 @@ use super::calendar::{COUNTED_OWN, COUNTED_SHOWN, Calendars, busy_spans, empty_d
 use super::mail::{FOLDERS, OPERATORS, Query, Takes, checked, fit_messages, read_message};
 use super::{
     Class, Found, MAX_BODY, MAX_RESULT, Sources, Toolbox, act_mail, class_of, clean, fit_list,
-    one_line, step_line, wrap,
+    one_line, reorders, step_line, takes_no_room, wrap,
 };
 use crate::agent::acts::{self, Press, RunRef, Tone};
 
@@ -1755,7 +1755,8 @@ fn text_that_reads_as_something_else_is_taken_out_of_names() {
     // Every one of the characters that reorder text, and of those that take no room.
     for hidden in [
         '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
-        '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}',
+        '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', '\u{200e}',
+        '\u{200f}', '\u{061c}', '\u{2060}', '\u{00ad}',
     ] {
         let name = format!("Lena{hidden} Ortiz{hidden}");
         assert_eq!(
@@ -1774,6 +1775,23 @@ fn text_that_reads_as_something_else_is_taken_out_of_names() {
         clean("Pay \u{202e}0081$\u{202c} by Friday.\u{2066}\nमैं\u{200d}"),
         "Pay 0081$ by Friday.\nमैं\u{200d}"
     );
+    // The marks that turn text and are themselves nothing to see go from a body too.
+    assert_eq!(
+        clean("Pay\u{200f} $1800\u{200e} by\u{061c} Friday."),
+        "Pay $1800 by Friday."
+    );
+    // The tools take out exactly what the chat's own text is cleaned of: one list, not two.
+    for code in 0..=0xFFFF_u32 {
+        let Some(character) = char::from_u32(code) else {
+            continue;
+        };
+        let cleaned = crate::agent::markdown::clean(&character.to_string()).is_empty();
+        assert_eq!(
+            reorders(character) || takes_no_room(character),
+            cleaned,
+            "U+{code:04X}"
+        );
+    }
     // As a message gives them: its sender, the people it is to, its files.
     let mut message = letter(
         "19a3f0c2d4e5b6aa",

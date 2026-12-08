@@ -23,10 +23,23 @@
 //! ([`Ended`]): one the page stopped a moment ago, whose ending is still on its way, and one a
 //! run left behind.
 //!
+//! Whether a run's tools include the ones that change things is the device's `Read only`
+//! switch as it is when the run starts, and a run may wait a long time for one of the two
+//! places requests run in before it does. So the task reads the switch when it is given its
+//! place, not when the question was sent ([`pump`]): a run the user sent and then turned to
+//! read only while it waited starts with the tools that only look.
+//!
 //! Nothing of a question, an answer, a step or a mail is ever logged from here, and neither is
 //! the text of a store's error, which may repeat what was being written.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use exo_ai::agent::{Limits, Message, Role, Run, Step};
 use exo_store::{
@@ -247,6 +260,11 @@ enum NotBegun {
     Busy,
 }
 
+/// Makes a run's toolbox over this account, with the tools that change things (`true`) or only
+/// the ones that read. Every toolbox it makes is for the same run: they share the run's chat
+/// and answer.
+type ToolsFor = Arc<dyn Fn(bool) -> Toolbox + Send + Sync>;
+
 /// What a run is started with.
 struct Asked {
     /// The chat the question is asked in. `None` makes a new one, titled from the question.
@@ -259,12 +277,13 @@ struct Asked {
     store: Store,
     /// The AI settings the run goes through.
     ai: exo_ai::Ai,
-    /// The account's tools.
-    tools: Toolbox,
+    /// What makes the account's tools for it, once it is known whether it may act.
+    tools: ToolsFor,
     /// The account's address.
     me: String,
-    /// Whether the run's tools include the ones that change things, as `tools` was made.
-    may_act: bool,
+    /// Whether the user lets the agent act on this device, as the page keeps it
+    /// ([`Mail::agent_note_may_act`]). The run's task reads it when the run starts.
+    may_act: Arc<AtomicBool>,
     /// The time.
     clock: Clock,
 }
@@ -273,8 +292,11 @@ struct Asked {
 struct Facts {
     /// The account's address.
     me: String,
-    /// Whether its tools include the ones that change things, which decides its instructions.
-    may_act: bool,
+    /// Whether the user lets the agent act on this device, now. It decides the run's tools and
+    /// its instructions, and is read when the run starts.
+    may_act: Arc<AtomicBool>,
+    /// What makes the run's tools.
+    tools: ToolsFor,
 }
 
 /// Starts one run on `runtime`. `post` is called with everything the page should know, in
@@ -308,7 +330,8 @@ fn start(asked: Asked, runtime: &Handle, post: impl Fn(Posted) + Send + Sync + '
         runtime.clone(),
         post.clone(),
     ));
-    let rest = pump(began, store, ai, tools, Facts { me, may_act }, clock, post);
+    let facts = Facts { me, may_act, tools };
+    let rest = pump(began, store, ai, facts, clock, post);
     Task(runtime.spawn(rest).abort_handle())
 }
 
@@ -400,11 +423,17 @@ struct Begun {
 /// One run, from its question and answer being in the store (`began`) to the answer's ending.
 /// Ended while it waits for `began`, it leaves what [`begin`] returns to be dropped, which ends
 /// the answer as stopped.
+///
+/// Whether the run may act is read twice: when the run is asked for, to make its tools and its
+/// instructions, and again when it is given its place and starts ([`Step::Started`]), which
+/// may be long after. If the user has turned the `Read only` switch between the two, the run
+/// that was asked for is dropped before anything of it is taken, which kills its program, and
+/// it is asked for again as the switch now is. So a run never starts with tools the switch
+/// didn't allow at that moment.
 async fn pump(
     began: JoinHandle<Result<Begun, NotBegun>>,
     store: Store,
     ai: exo_ai::Ai,
-    tools: Toolbox,
     facts: Facts,
     clock: Clock,
     post: Post,
@@ -430,9 +459,6 @@ async fn pump(
         mut ending,
     } = begun;
     let message = assistant.id.clone();
-    // From here the run's acts have a chat and an answer to belong to, both already in the
-    // store. This is before the run starts, so before any tool can be called.
-    tools.run_ref().set(chat.clone(), message.clone());
     post(Posted::Began {
         chat: chat.clone(),
         user: user.map(Box::new),
@@ -471,23 +497,39 @@ async fn pump(
         text: question,
     });
     let now = clock.now();
-    let covers_since = match tools.stored().await {
-        Some(Stored::Since(since)) => Some(since.to_zoned(now.time_zone().clone()).date()),
-        Some(Stored::All | Stored::Nothing) | None => None,
+    let (mut steps, mut next) = loop {
+        let may_act = facts.may_act.load(Ordering::SeqCst);
+        let tools = (facts.tools)(may_act);
+        // From here the run's acts have a chat and an answer to belong to, both already in the
+        // store. This is before the run starts, so before any tool can be called.
+        tools.run_ref().set(chat.clone(), message.clone());
+        let covers_since = match tools.stored().await {
+            Some(Stored::Since(since)) => Some(since.to_zoned(now.time_zone().clone()).date()),
+            Some(Stored::All | Stored::Nothing) | None => None,
+        };
+        let mut steps = ai.run(Run {
+            // The instructions are for the tools this run has: the ones that change things are
+            // spoken of only to a run that was given them.
+            instructions: prompt::instructions(may_act),
+            context: prompt::context(&facts.me, &now, covers_since, &threads),
+            messages: messages.clone(),
+            tools: Arc::new(tools),
+            limits: Limits::default(),
+        });
+        // The run's first step comes once it has its place, which it may have waited for.
+        let first = steps.next().await;
+        let started = matches!(first, Some(Step::Started(_)));
+        if started && facts.may_act.load(Ordering::SeqCst) != may_act {
+            // The switch was turned while the run waited. Leaving here drops the run, which
+            // kills its program before any call of its is run, and it is asked for again.
+            continue;
+        }
+        break (steps, first);
     };
-    let mut steps = ai.run(Run {
-        // The instructions are for the tools this run has: the ones that change things are
-        // spoken of only to a run that was given them.
-        instructions: prompt::instructions(facts.may_act),
-        context: prompt::context(&facts.me, &now, covers_since, &threads),
-        messages,
-        tools: Arc::new(tools),
-        limits: Limits::default(),
-    });
     // The store's number for each tool call the run has numbered.
     let mut numbers: HashMap<u64, u32> = HashMap::new();
     let (state, text, note) = loop {
-        let Some(step) = steps.next().await else {
+        let Some(step) = next else {
             // A run always ends with a step that says how. This is for one that didn't.
             break (ChatState::Failed, ending.text.clone(), None);
         };
@@ -561,6 +603,7 @@ async fn pump(
             }
         }
         post(Posted::Step(step));
+        next = steps.next().await;
     };
     let ended_at = clock.now().timestamp();
     let wrote = finish(&store, &message, state, &text, note.as_deref(), ended_at).await;
@@ -789,11 +832,12 @@ impl Mail {
         let number = self.agent.next_run;
         self.agent.next_run += 1;
         let store = self.account.loader().store;
-        // Whether it may act is read once, here: the run keeps the tools and the instructions
-        // it starts with, whatever the view's switch is turned to while it goes.
-        let sources = self.agent_sources(store.clone());
-        let may_act = sources.may_act;
-        let tools = Toolbox::new(sources);
+        // Whether it may act isn't read here: the run may wait for a place, and its task reads
+        // the switch when it starts. From then the run keeps the tools and the instructions it
+        // started with, whatever the switch is turned to while it goes.
+        let tools = self.agent_tools(store.clone());
+        self.agent_note_may_act();
+        let may_act = Arc::clone(&self.agent.may_act);
         let live = Live {
             message: None,
             question,
@@ -860,13 +904,17 @@ impl Mail {
         true
     }
 
-    /// What this account's tools read from: its store, its address, the page's zone and clock,
-    /// the calendars the user has shown, and whether the mail server can be reached. And what
-    /// its tools that act need: the run's chat and answer, which the run's task fills in;
-    /// whether the user has let the agent act on this device, read once here, so that turning
-    /// the setting off stops the next run and not one under way; whether the account is a
-    /// Gmail one; and a wake for the loop that sends the store's changes to the mail server.
-    fn agent_sources(&self, store: Store) -> Sources {
+    /// What makes one run's tools over this account. They read from its store, its address,
+    /// the page's zone and clock, the calendars the user has shown, and whether the mail server
+    /// can be reached. And the tools that act need: the run's chat and answer, which the run's
+    /// task fills in; whether the account is a Gmail one; and a wake for the loop that sends
+    /// the store's changes to the mail server.
+    ///
+    /// Whether the user has let the agent act on this device is not decided here. The run's
+    /// task says so when it makes the tools, which is when the run starts ([`pump`]): turning
+    /// the switch stops a run that is still waiting for its place from acting, and not one
+    /// under way.
+    fn agent_tools(&self, store: Store) -> ToolsFor {
         let flush = self.account.flush_wake();
         let clock = self.clock.clone();
         let calendars = self
@@ -874,18 +922,41 @@ impl Mail {
             .settings()
             .calendars_where(|calendar| calendar.show);
         let connection = store.connection();
-        Sources {
-            store,
-            me: self.account.email().to_owned(),
-            zone: self.now.time_zone().clone(),
-            now: Arc::new(move || clock.now().timestamp()),
-            calendars: Arc::new(move || calendars.clone()),
-            online: Arc::new(move || connection.borrow().is_online()),
-            run: RunRef::default(),
-            may_act: self.account.device_settings().agent_may_act,
-            gmail: !self.account.is_outlook(),
-            wake: Arc::new(move || flush.wake()),
-        }
+        let me = self.account.email().to_owned();
+        let zone = self.now.time_zone().clone();
+        let now: Arc<dyn Fn() -> Timestamp + Send + Sync> =
+            Arc::new(move || clock.now().timestamp());
+        let calendars: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+            Arc::new(move || calendars.clone());
+        let online: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || connection.borrow().is_online());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || flush.wake());
+        let run = RunRef::default();
+        let gmail = !self.account.is_outlook();
+        Arc::new(move |may_act: bool| {
+            Toolbox::new(Sources {
+                store: store.clone(),
+                me: me.clone(),
+                zone: zone.clone(),
+                now: Arc::clone(&now),
+                calendars: Arc::clone(&calendars),
+                online: Arc::clone(&online),
+                run: run.clone(),
+                may_act,
+                gmail,
+                wake: Arc::clone(&wake),
+            })
+        })
+    }
+
+    /// Takes in whether the user lets the agent act on this device, for the tasks of runs that
+    /// are waiting to start: they can't read the page's settings, so the page keeps the
+    /// switch's word where they can. Called when a question is sent, whenever the view's own
+    /// switch is turned, and every frame, which is how a change made elsewhere (the settings,
+    /// this account's other tab) gets here.
+    pub(super) fn agent_note_may_act(&self) {
+        let may_act = self.account.device_settings().agent_may_act;
+        self.agent.may_act.store(may_act, Ordering::SeqCst);
     }
 
     /// Whether nothing can be sent in the chat that shows: it has an answer under way (this
@@ -1423,6 +1494,25 @@ mod tests {
         unsafe {
             libc::kill(sleep, libc::SIGKILL);
         }
+    }
+
+    /// How many times the stand-in has been started for a run.
+    fn starts(home: &Path) -> usize {
+        std::fs::read_to_string(home.join("started")).map_or(0, |started| started.lines().count())
+    }
+
+    /// The names of the tools the tool server listed for the stand-in that started last, once
+    /// it has asked for them.
+    fn listed(home: &Path) -> Option<Vec<String>> {
+        let listed = std::fs::read_to_string(home.join("agent-tools")).ok()?;
+        let listed: serde_json::Value = serde_json::from_str(listed.trim()).ok()?;
+        let tools = listed["result"]["tools"].as_array()?;
+        Some(
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect(),
+        )
     }
 
     /// Ends a test: the page goes, which stops what it had going, and then its folder.
@@ -2317,6 +2407,74 @@ mod tests {
             Some(mail.agent_transcript()).filter(|lines| !lines.is_empty())
         });
         assert_eq!(transcript, [QUESTION.to_owned(), format!("text: {ANSWER}")]);
+        end(mail, &dir);
+    }
+
+    #[test]
+    fn a_run_that_waited_for_a_place_acts_only_if_the_switch_lets_it_when_it_starts() {
+        let script = Script::new().say(LOOKING).hold().answer(ANSWER);
+        let (mut mail, home, dir) = page("queued-read-only", &script);
+        mail.account
+            .update_device_settings(|device| device.agent_may_act = true);
+
+        // Two runs take both places, each in a chat of its own, and hold them.
+        send(&mut mail, QUESTION);
+        let first = wait(&mut mail, "the first stand-in to hold", |_| {
+            pid_in(&home.join("child"))
+        });
+        mail.agent_run(Action::NewChat, 0.0);
+        send(&mut mail, FOLLOW_UP);
+        wait(&mut mail, "the second stand-in to hold", |mail| {
+            let both = mail.agent.runs.len() == 2
+                && mail.agent.runs.values().all(|run| run.live.text == LOOKING);
+            pid_in(&home.join("child")).filter(|held| both && *held != first && starts(&home) == 2)
+        });
+        // They started while the agent was let to act, and were given the tools that do.
+        let acting = listed(&home).expect("the tools the second run was given");
+        assert!(
+            acting.iter().any(|tool| tool == "star_threads"),
+            "{acting:?}"
+        );
+
+        // A third question is sent while the agent may still act, and waits for a place.
+        mail.agent_run(Action::NewChat, 0.0);
+        send(&mut mail, "star the two renewals");
+        assert!(
+            mail.agent_live().is_some_and(|live| live.waiting_for_place),
+            "both places are taken"
+        );
+        wait(&mut mail, "the third answer to be in the store", |mail| {
+            mail.agent_live().and_then(|live| live.message.clone())
+        });
+        assert_eq!(starts(&home), 2, "the third run hasn't started");
+
+        // While it waits, the user turns the switch back to read only.
+        mail.agent_run(Action::MayAct(false), 0.0);
+        assert!(mail.agent_read_only());
+
+        // The first run goes on and ends, and the third gets its place.
+        // SAFETY: the process is the `sleep` this test's own stand-in started.
+        unsafe {
+            libc::kill(first, libc::SIGKILL);
+        }
+        wait(&mut mail, "the third run to say something", |mail| {
+            mail.agent_live()
+                .is_some_and(|live| live.text == LOOKING)
+                .then_some(())
+        });
+        // It started read only: it was given the tools that look and none that act, and its
+        // command line, which has its instructions and the tools it may call, names none.
+        let tools = listed(&home).expect("the tools the third run was given");
+        assert!(tools.iter().any(|tool| tool == "search_mail"), "{tools:?}");
+        for acting in ["star_threads", "mark_read", "create_draft", "propose_send"] {
+            assert!(tools.iter().all(|tool| tool != acting), "{tools:?}");
+        }
+        let args = std::fs::read_to_string(home.join("agent-args")).expect("its arguments");
+        assert!(
+            !args.contains("star_threads"),
+            "it was told of a tool that acts"
+        );
+        assert!(args.contains("You can only look"), "it was told it may act");
         end(mail, &dir);
     }
 

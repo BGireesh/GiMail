@@ -90,6 +90,20 @@ fn named_on_gmail(app: &Fixture, id: &str, name: &str) -> bool {
     label_id(app, name).is_some_and(|label| on_gmail(app, id, &label))
 }
 
+/// How many messages thread `id` has on Gmail.
+fn messages_on_gmail(app: &Fixture, id: &str) -> usize {
+    let gmail = app.gmail();
+    app.block_on(async {
+        gmail
+            .gmail()
+            .thread(id, gmail::Format::Minimal, &[])
+            .await
+            .expect("threads.get")
+            .messages
+            .len()
+    })
+}
+
 /// The transcript's lines that are act cards.
 fn act_lines(app: &Fixture) -> Vec<String> {
     app.mail()
@@ -356,6 +370,47 @@ fn move_to_trash_pressed_twice_quickly_trashes_once() {
     assert_eq!(acts(&app), [("trash".to_owned(), "approved".to_owned())]);
     for thread in [&figma, &lena] {
         assert!(on_gmail(&app, thread, "TRASH"), "{thread} on Gmail");
+    }
+}
+
+#[test]
+fn move_to_trash_fails_and_trashes_nothing_when_a_thread_got_another_mail_since() {
+    let (mut app, _stand_ins, figma, lena) = proposed("agent-mail-trash-changed");
+    // Figma writes again in the same thread before the user decides: the card never showed
+    // that mail.
+    let again = Email {
+        from: Some(Mailbox::new("Figma", "billing@figma.com")),
+        to: vec![Mailbox::address(ME)],
+        subject: format!("Re: {FIGMA}"),
+        text: Some("Your payment failed. Update your card to keep your files.".into()),
+        message_id: Some("renewal-1214-failed@figma.com".into()),
+        in_reply_to: Some("renewal-1214@figma.com".into()),
+        references: vec!["renewal-1214@figma.com".into()],
+        ..Email::default()
+    };
+    deliver(&mut app, &again, &["INBOX", "UNREAD"]);
+    assert_eq!(
+        messages_on_gmail(&app, &figma),
+        2,
+        "the second mail is in Figma's thread"
+    );
+    assert_eq!(act_lines(&app), [ASKS]);
+
+    app.click(button(&app, "act-0-approve"));
+    // The press ends with what really happened: nothing was moved, so the act failed, it
+    // doesn't read as done, and there is nothing to undo.
+    assert_eq!(
+        act_lines(&app),
+        [
+            "act: Couldn't move 2 threads to Trash | Failed: These changed after it was proposed. Ask again. | "
+        ]
+    );
+    assert_eq!(acts(&app), [("trash".to_owned(), "failed".to_owned())]);
+    assert_eq!(app.mail().agent_button("act-0-undo"), None);
+    assert_eq!(app.mail().agent_button("act-0-approve"), None);
+    for thread in [&figma, &lena] {
+        assert!(!on_gmail(&app, thread, "TRASH"), "{thread} on Gmail");
+        assert!(on_gmail(&app, thread, "INBOX"), "{thread} on Gmail");
     }
 }
 

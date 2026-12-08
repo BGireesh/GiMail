@@ -59,6 +59,9 @@ pub(crate) const TOO_MANY_GUESTS: &str = "An event may have at most 60 guests he
 /// Why an edit that would leave the event as it is is refused.
 pub(crate) const NOTHING_CHANGES: &str =
     "The event is already like that, so there is nothing to change.";
+/// Why an event on a calendar of another account than the chat's can't be changed from data.
+pub(crate) const NOT_THIS_ACCOUNT: &str =
+    "That event is on a calendar of another account, which can't be changed from this chat.";
 /// Why a whole series can't be moved to another day.
 pub(crate) const SERIES_DAY: &str =
     "Changing a whole series isn't available here; open it in the calendar.";
@@ -75,6 +78,9 @@ pub(crate) struct Found<'a> {
     pub me: String,
     /// The event's calendar, when the account's list has it.
     pub calendar: Option<&'a Calendar>,
+    /// Whether the event's calendar is one of the mail account's own, and not one of another
+    /// calendar account linked to it. A calendar no list has isn't known to be.
+    pub own: bool,
 }
 
 impl Found<'_> {
@@ -112,6 +118,21 @@ impl Found<'_> {
         self.stored.event.is_me_organizer(&self.me)
     }
 
+    /// The name the user knows the event's calendar by, or its id when no list has it.
+    pub(crate) fn calendar_name(&self) -> &str {
+        self.calendar
+            .map_or(self.stored.calendar_id.as_str(), Calendar::display_name)
+    }
+
+    /// Whether deleting the event takes it from everyone who sees its calendar and not only
+    /// from the user: they don't organize it, and it isn't on their own primary calendar,
+    /// where an event someone else organizes is their own copy of it. On a shared or team
+    /// calendar there is one event, and deleting it deletes it for all.
+    pub(crate) fn delete_is_for_everyone(&self) -> bool {
+        let own_primary = self.own && self.calendar.is_some_and(|calendar| calendar.primary);
+        !self.mine() && !own_primary
+    }
+
     /// Whether deleting the event tells its guests: the user organizes it and someone else is
     /// on it. Deleting an event the user only attends takes it off their own calendar.
     pub(crate) fn delete_tells_guests(&self) -> bool {
@@ -139,21 +160,45 @@ pub(crate) fn find<'a>(
                 .find(|listed| listed.calendar.id == stored.calendar_id);
             let me = listed.map_or(mail, |listed| listed.email.as_str());
             let calendar = listed.map(|listed| &listed.calendar);
+            let own = listed.is_some_and(|listed| is_account_of(listed, mail));
             let event = Event::new(stored, calendar, &BTreeMap::new(), me, zone)?;
             (event.key == key).then(|| Found {
                 stored,
                 event,
                 me: me.to_owned(),
                 calendar,
+                own,
             })
         })
 }
 
+/// Whether the calendar `listed` is one of the account whose mail address is `mail`, and not
+/// one of another calendar account linked to it. An address outside ASCII is nobody's here:
+/// matching without regard to case takes some letters outside it for ASCII ones.
+pub(crate) fn is_account_of(listed: &AccountCalendar, mail: &str) -> bool {
+    listed.email.is_ascii() && mail.is_ascii() && listed.email.eq_ignore_ascii_case(mail)
+}
+
+/// Whether a new event can still go on the calendar `calendar`, which [`new_event_home`]
+/// picked when the event was proposed: with no list of calendars it can, as it could then,
+/// and with one the calendar must be on it, be one of the mail account's own (`mail`), and
+/// be one the user can write to.
+pub(crate) fn takes_new_events(calendars: &[AccountCalendar], mail: &str, calendar: &str) -> bool {
+    calendars.is_empty()
+        || calendars.iter().any(|listed| {
+            listed.calendar.id == calendar
+                && is_account_of(listed, mail)
+                && listed.calendar.is_listable()
+                && listed.calendar.is_writable()
+        })
+}
+
 /// The calendar a new event goes on when nobody picks one, and the meeting link an event on it
-/// can be given, if any: the first writable calendar of the list as the week view orders it,
-/// which is the mail account's primary one, as a new event's form starts with. With no list
-/// yet, it is the mail account's own calendar, as the form has it then. `mail` is the mail
-/// account's address and `provider` what serves it.
+/// can be given, if any: the first writable calendar of the mail account's own, as the week
+/// view orders them, which is its primary one, as a new event's form starts with. A calendar
+/// of another account linked to this one is never picked. With no list yet, or none of its
+/// own to write to, it is the mail account's own calendar, as the form has it then. `mail` is
+/// the mail account's address and `provider` what serves it.
 pub(crate) fn new_event_home(
     calendars: &[AccountCalendar],
     mail: &str,
@@ -162,6 +207,7 @@ pub(crate) fn new_event_home(
     let own = provider.account_key(mail);
     let first = calendars
         .iter()
+        .filter(|listed| is_account_of(listed, mail))
         .filter(|listed| listed.calendar.is_listable() && listed.calendar.is_writable())
         .min_by_key(|listed| {
             list_order(
@@ -590,6 +636,8 @@ mod tests {
         let found = find(&events, &calendars, MAYA, &new_york(), &key_of(&mine)).expect("found");
         assert_eq!(found.me, MAYA);
         assert!(found.mine() && found.can_change() && found.can_delete() && found.can_answer());
+        assert!(found.own, "her own account's calendar");
+        assert_eq!(found.calendar_name(), MAYA);
         assert!(found.delete_tells_guests());
         assert!(!found.repeats());
 
@@ -597,6 +645,10 @@ mod tests {
         assert!(!found.mine() && !found.can_change());
         assert!(found.can_answer() && found.can_delete());
         assert!(!found.delete_tells_guests(), "it only leaves my calendar");
+        assert!(
+            !found.delete_is_for_everyone(),
+            "on her own primary calendar it is her copy"
+        );
 
         // A key no event has, and an event that was cancelled.
         assert!(
@@ -621,6 +673,138 @@ mod tests {
         let read_only = [listed(MAYA, MAYA, AccessRole::Reader, true)];
         let found = find(&events, &read_only, MAYA, &new_york(), &key_of(&theirs)).expect("found");
         assert!(!found.can_answer() && !found.can_delete());
+    }
+
+    #[test]
+    fn an_event_of_another_linked_account_is_not_this_account_s() {
+        // Maya's personal Google account is linked to her work one. Its events show in the
+        // same week, and there she is whoever that account is.
+        let personal = "maya.okafor@gmail.com";
+        let calendars = [
+            listed(MAYA, MAYA, AccessRole::Owner, true),
+            listed(personal, personal, AccessRole::Owner, true),
+        ];
+        let mut dentist = review(personal, &["frontdesk@parkslope-dental.com"]);
+        dentist.calendar_id = personal.to_owned();
+        dentist.event.id = Some("9c1e55d0a7b34f629c1e55d0a7b34f62".to_owned());
+        let events = [review(MAYA, &["priya@brightmoor.co"]), dentist];
+        let work =
+            find(&events, &calendars, MAYA, &new_york(), &key_of(&events[0])).expect("found");
+        assert!(work.own);
+        let other =
+            find(&events, &calendars, MAYA, &new_york(), &key_of(&events[1])).expect("found");
+        assert_eq!(other.me, personal);
+        assert!(
+            other.mine() && other.can_change() && other.can_delete(),
+            "the calendar alone would let her"
+        );
+        assert!(!other.own, "but it is not this account's");
+        // In whatever case the list writes the address.
+        let shouted = [listed(MAYA, "Maya@Brightmoor.co", AccessRole::Owner, true)];
+        let found = find(&events, &shouted, MAYA, &new_york(), &key_of(&events[0])).expect("found");
+        assert!(found.own);
+        // An address that only looks like hers is not hers: a longer one that starts or ends
+        // with hers, one on a subdomain, and one with a Cyrillic letter in it.
+        for lookalike in [
+            "maya@brightmoor.co.evil.example",
+            "x.maya@brightmoor.co",
+            "maya@brightmoor.co@evil.example",
+            "maya@mail.brightmoor.co",
+            "maya@brightmoor.c\u{43e}",
+        ] {
+            let theirs = [listed(MAYA, lookalike, AccessRole::Owner, true)];
+            let found =
+                find(&events, &theirs, MAYA, &new_york(), &key_of(&events[0])).expect("found");
+            assert!(!found.own, "{lookalike}");
+            assert!(!is_account_of(&theirs[0], MAYA), "{lookalike}");
+        }
+        // The Kelvin sign and the long s fold to `k` and `s` when case is ignored, so an
+        // address written with one is not the address written with the other.
+        for (listed_as, mail) in [
+            ("\u{212a}im@brightmoor.co", "kim@brightmoor.co"),
+            ("\u{17f}am@brightmoor.co", "sam@brightmoor.co"),
+            ("\u{17f}am@brightmoor.co", "SAM@brightmoor.co"),
+        ] {
+            let theirs = listed(mail, listed_as, AccessRole::Owner, true);
+            assert!(!is_account_of(&theirs, mail), "{listed_as}");
+            let own = listed(mail, mail, AccessRole::Owner, true);
+            assert!(is_account_of(&own, mail), "{mail}");
+        }
+        // A calendar no list has is nobody's.
+        let found = find(&events, &[], MAYA, &new_york(), &key_of(&events[0])).expect("found");
+        assert!(!found.own);
+    }
+
+    #[test]
+    fn deleting_on_a_shared_calendar_deletes_for_everyone() {
+        let team = "c_8f3b2a1d9e7c4b6a5f01@group.calendar.google.com";
+        let mut shared = listed(team, MAYA, AccessRole::Writer, false);
+        shared.calendar.summary = "Brightmoor launches".to_owned();
+        let calendars = [listed(MAYA, MAYA, AccessRole::Owner, true), shared];
+        // Tom put the launch review on the team's calendar. Maya can write to that calendar,
+        // so she can delete it, and then it is gone for the whole team.
+        let mut launch = review("tom@brightmoor.co", &["priya@brightmoor.co"]);
+        launch.calendar_id = team.to_owned();
+        launch.event.id = Some("5d2f80c6e1a94b735d2f80c6e1a94b73".to_owned());
+        // Jordan invited her to his call, which is on her own calendar as her copy.
+        let invited = review("jordan@calloway-freight.com", &[MAYA]);
+        // Her own event on the team's calendar.
+        let mut hers = review(MAYA, &[]);
+        hers.calendar_id = team.to_owned();
+        hers.event.id = Some("0b3d77e418c2a91f0b3d77e418c2a91f".to_owned());
+        let events = [launch, invited, hers];
+        let found = |at: usize| {
+            find(&events, &calendars, MAYA, &new_york(), &key_of(&events[at])).expect("found")
+        };
+
+        let launch = found(0);
+        assert!(launch.own && !launch.mine() && launch.can_delete());
+        assert!(!launch.delete_tells_guests(), "she is not its organizer");
+        assert!(launch.delete_is_for_everyone());
+        assert_eq!(launch.calendar_name(), "Brightmoor launches");
+        assert!(!found(1).delete_is_for_everyone(), "her own copy");
+        assert!(
+            !found(2).delete_is_for_everyone(),
+            "an event she organizes is hers to delete, as anywhere"
+        );
+    }
+
+    #[test]
+    fn a_new_event_never_goes_on_another_account_s_calendar() {
+        let personal = "maya.okafor@gmail.com";
+        // Her work account lists nothing she can write to, and her personal one does.
+        let calendars = [
+            listed(personal, personal, AccessRole::Owner, true),
+            listed(
+                "en.usa#holiday@group.v.calendar.google.com",
+                MAYA,
+                AccessRole::Reader,
+                false,
+            ),
+        ];
+        let (calendar, _) = new_event_home(&calendars, MAYA, CalendarProviderKind::Google);
+        assert_eq!(calendar, MAYA, "not her personal account's calendar");
+        // A proposal made for a calendar is carried out only while that calendar still takes
+        // new events from this account.
+        assert!(!takes_new_events(&calendars, MAYA, personal));
+        assert!(!takes_new_events(
+            &calendars,
+            MAYA,
+            "en.usa#holiday@group.v.calendar.google.com"
+        ));
+        assert!(
+            !takes_new_events(&calendars, MAYA, MAYA),
+            "it is not listed"
+        );
+        let mine = [listed(MAYA, MAYA, AccessRole::Owner, true)];
+        assert!(takes_new_events(&mine, MAYA, MAYA));
+        let read_only = [listed(MAYA, MAYA, AccessRole::Reader, true)];
+        assert!(!takes_new_events(&read_only, MAYA, MAYA));
+        let mut deleted = listed(MAYA, MAYA, AccessRole::Owner, true);
+        deleted.calendar.deleted = true;
+        assert!(!takes_new_events(&[deleted], MAYA, MAYA));
+        // Before any list has come, as when it was proposed.
+        assert!(takes_new_events(&[], MAYA, MAYA));
     }
 
     #[test]

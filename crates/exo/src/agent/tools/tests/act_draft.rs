@@ -1,7 +1,10 @@
 //! Tests of the draft tools that act, on a store synced from the mock server (wave 1):
 //! `create_draft` writes a reply or a new mail as the composer would and saves it, refusing
 //! what it isn't sure of; `propose_send` records a proposal for a draft of its own chat that
-//! is still as it was written; and neither sends anything.
+//! is still as it was written; and neither sends anything. A card that asks to send shows
+//! every recipient and the subject whole, where the mail is from and what goes out with it;
+//! a reply copies nobody who isn't in its thread; and what a later turn is told has nothing
+//! of the mail in it and says `sent` only of a mail that went.
 
 use std::sync::atomic::Ordering;
 
@@ -18,6 +21,10 @@ const LENA: &str = "lena@ortizproperty.com";
 const PRIYA: &str = "priya@northwind-supply.com";
 /// What a reply to Figma says.
 const REPLY: &str = "Hi,\n\nPlease keep us at 12 seats for the renewal.\n\nThanks,\nMaya";
+/// What a proposal's card says when the user said yes and its act says no more.
+const UNFINISHED_SEND: &str = "May not have finished. Check Sent and Drafts.";
+/// A word of the signature the mock's account sends its mail with.
+const SIGNED: &str = "Brightmoor";
 /// How every sentence about a proposal ends.
 const UNDECIDED: &str = "Nothing has happened yet: the user decides on the card.";
 
@@ -115,6 +122,12 @@ async fn a_reply_draft_takes_its_recipients_and_subject_from_the_thread() {
         json!(REPLY),
         "the text as it was given"
     );
+    assert_eq!(
+        act.payload["quotes"],
+        json!("reply"),
+        "it carries the quote"
+    );
+    assert_eq!(act.payload["attachments"], json!(0));
 
     // The draft is the composer's reply: to the sender, in the thread, quoting the original.
     let stored = draft_of(store, &act.payload).await;
@@ -141,7 +154,8 @@ async fn a_reply_draft_takes_its_recipients_and_subject_from_the_thread() {
     let card = acts::card(act).expect("a card");
     assert_eq!(card.title, "Drafted: Re: Your plan renews Dec 14");
     assert_eq!(card.lines, [format!("To: {FIGMA_BILLING}")]);
-    assert_eq!(card.body.as_deref(), Some(REPLY));
+    let shown = card.body.as_deref().expect("a body");
+    assert!(shown.starts_with(REPLY), "the text as it was given first");
     assert_eq!(card.status, None);
     let buttons: Vec<(Press, &str, Tone)> = card
         .buttons
@@ -158,7 +172,7 @@ async fn a_reply_draft_takes_its_recipients_and_subject_from_the_thread() {
     assert_eq!(
         acts::told(act),
         Some(format!(
-            "Email did: drafted a reply in [[thread:{}]] (draft act {}; not sent)",
+            "Email did: drafted a reply in [[thread:{}]] (draft act {}; a draft, not sent by this)",
             mail.figma, act.id.0
         ))
     );
@@ -170,11 +184,11 @@ async fn a_reply_goes_to_the_last_one_who_wrote_who_isn_t_the_user() {
     let store = &mail.account.store;
     let (toolbox, chat, _) = mail.account.acting().await;
 
-    // Lena answered the user's question, so the reply is to her.
+    // Lena answered the user's question, so the reply is to her. The user may copy themself.
     let (_, data) = found(
         &toolbox,
         "create_draft",
-        json!({ "reply_to": mail.lease, "body": "Friday works for me.", "cc": [PRIYA] }),
+        json!({ "reply_to": mail.lease, "body": "Friday works for me.", "cc": [ACCOUNT] }),
     )
     .await;
     assert_eq!(
@@ -184,11 +198,11 @@ async fn a_reply_goes_to_the_last_one_who_wrote_who_isn_t_the_user() {
     let act = recorded(store, &chat).await.remove(0);
     let stored = draft_of(store, &act.payload).await;
     assert_eq!(emails(&stored.record.to), [LENA]);
-    assert_eq!(emails(&stored.record.cc), [PRIYA]);
+    assert_eq!(emails(&stored.record.cc), [ACCOUNT]);
     assert!(stored.record.subject.starts_with("Re:"));
     assert_eq!(
         acts::card(&act).expect("a card").lines,
-        [format!("To: {LENA}"), format!("Cc: {PRIYA}")]
+        [format!("To: {LENA}"), format!("Cc: {ACCOUNT}")]
     );
 
     // In Datadog's thread the user wrote last, and the reply is still to Datadog.
@@ -253,11 +267,17 @@ async fn a_new_draft_goes_to_who_it_names_and_the_user_s_own_address_is_allowed(
             format!("Bcc: {ACCOUNT}"),
         ]
     );
-    assert_eq!(card.body.as_deref(), Some(body));
+    assert!(card.body.as_deref().expect("a body").starts_with(body));
+    assert_eq!(
+        act.payload["quotes"],
+        Value::Null,
+        "a new mail quotes nothing"
+    );
+    // What a later turn is told names nobody: the addresses were the model's to write.
     assert_eq!(
         acts::told(&act),
         Some(format!(
-            "Email did: drafted a mail to {PRIYA} (draft act {}; not sent)",
+            "Email did: drafted a new mail to 3 people (draft act {}; a draft, not sent by this)",
             act.id.0
         ))
     );
@@ -464,21 +484,36 @@ async fn proposing_to_send_records_a_proposal_and_sends_nothing() {
     assert_eq!(proposal.state, ActState::Proposed);
     assert_eq!(proposal.payload["of"], json!(draft.id.0));
     for same in [
-        "draft", "thread", "to", "cc", "bcc", "subject", "body", "seal",
+        "draft",
+        "thread",
+        "from",
+        "to",
+        "cc",
+        "bcc",
+        "subject",
+        "body",
+        "signature",
+        "quotes",
+        "attachments",
+        "seal",
     ] {
         assert_eq!(proposal.payload[same], draft.payload[same], "{same}");
     }
 
+    let from = proposal.payload["from"].as_str().expect("where it is from");
     let card = acts::card(proposal).expect("a card");
     assert_eq!(card.title, "Send this reply?");
     assert_eq!(
         card.lines,
         [
+            format!("From: {from}"),
             format!("To: {FIGMA_BILLING}"),
             "Subject: Re: Your plan renews Dec 14".to_owned(),
+            "Includes the quoted mail it replies to".to_owned(),
         ]
     );
-    assert_eq!(card.body.as_deref(), Some(REPLY), "the whole text");
+    let shown = card.body.as_deref().expect("a body");
+    assert!(shown.starts_with(REPLY), "the whole text");
     assert_eq!(card.status, None);
     let buttons: Vec<(Press, &str, Tone)> = card
         .buttons
@@ -494,8 +529,11 @@ async fn proposing_to_send_records_a_proposal_and_sends_nothing() {
         ]
     );
     assert_eq!(
-        acts::told(proposal).as_deref(),
-        Some("Proposed: send that draft (waiting)")
+        acts::told(proposal),
+        Some(format!(
+            "Proposed: send the draft of draft act {} (waiting for the user)",
+            draft.id.0
+        ))
     );
 
     // A second proposal for the draft is refused while the first is open.
@@ -525,8 +563,11 @@ async fn proposing_to_send_records_a_proposal_and_sends_nothing() {
     assert_eq!(card.status.as_deref(), Some("Not sent"));
     assert!(card.buttons.is_empty());
     assert_eq!(
-        acts::told(&declined).as_deref(),
-        Some("Proposed: send that draft (declined)")
+        acts::told(&declined),
+        Some(format!(
+            "Proposed: send the draft of draft act {} (not sent: declined)",
+            draft.id.0
+        ))
     );
     nothing_is_sent(store).await;
 }
@@ -551,10 +592,305 @@ async fn a_new_mail_s_proposal_asks_to_send_this_mail() {
     let proposal = recorded(store, &chat).await.remove(1);
     let card = acts::card(&proposal).expect("a card");
     assert_eq!(card.title, "Send this mail?");
+    let from = proposal.payload["from"].as_str().expect("where it is from");
     assert_eq!(
         card.lines,
-        [format!("To: {PRIYA}"), "Subject: Stock count".to_owned()]
+        [
+            format!("From: {from}"),
+            format!("To: {PRIYA}"),
+            "Subject: Stock count".to_owned(),
+        ],
+        "a new mail quotes nothing, and its card says nothing of a quote"
     );
+    nothing_is_sent(store).await;
+}
+
+#[tokio::test]
+async fn a_send_card_shows_every_recipient_and_the_subject_whole() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    // The most recipients there may be, each with a long address, and a long subject.
+    let people: Vec<String> = (1..=25)
+        .map(|number| {
+            format!("procurement.lead.{number:02}@regional-distribution.northwind-supply.com")
+        })
+        .collect();
+    let (to, rest) = people.split_at(10);
+    let (cc, bcc) = rest.split_at(10);
+    let subject = "Q4 stock count: aisles 12 through 19, the variance report and the recount schedule for the Northwind audit, with the sign-off sheet each lead returns by Friday";
+    let (_, drafted) = found(
+        &toolbox,
+        "create_draft",
+        json!({ "to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": "Counts attached." }),
+    )
+    .await;
+    found(
+        &toolbox,
+        "propose_send",
+        json!({ "draft": drafted["draft"] }),
+    )
+    .await;
+    let acts_of_chat = recorded(store, &chat).await;
+    let [draft, proposal] = acts_of_chat.as_slice() else {
+        panic!("two acts, not {}", acts_of_chat.len());
+    };
+    let stored = draft_of(store, &proposal.payload).await;
+
+    let card = acts::card(proposal).expect("a card");
+    assert!(card.asks(), "it is the card the user says yes on");
+    // Everyone the mail goes to has a line with the whole address, the last one too.
+    let mut expected = Vec::new();
+    for (label, list) in [
+        ("To", &stored.record.to),
+        ("Cc", &stored.record.cc),
+        ("Bcc", &stored.record.bcc),
+    ] {
+        for address in list {
+            expected.push(format!("{label}: {}", address.email));
+        }
+    }
+    assert!(expected.len() >= 25, "{}", expected.len());
+    for line in &expected {
+        assert!(card.lines.contains(line), "no line for {line}");
+    }
+    let last = people.last().expect("25 people");
+    assert!(card.lines.contains(&format!("Bcc: {last}")), "the last one");
+    assert!(card.lines.contains(&format!("Subject: {subject}")));
+    for line in &card.lines {
+        assert!(!line.contains('…'), "a line is cut: {line}");
+        assert!(
+            !line.contains(" more"),
+            "people are counted, not shown: {line}"
+        );
+    }
+    // One recipient to a line: no line names two.
+    for line in card
+        .lines
+        .iter()
+        .filter(|line| !line.starts_with("Subject:"))
+    {
+        assert!(line.matches('@').count() <= 1, "{line}");
+    }
+    // The draft's own card names each of them too.
+    let drafted_card = acts::card(draft).expect("a card");
+    for line in &expected {
+        assert!(drafted_card.lines.contains(line), "no line for {line}");
+    }
+    nothing_is_sent(store).await;
+}
+
+#[tokio::test]
+async fn a_send_card_says_where_the_mail_is_from_and_shows_the_signature_it_goes_out_with() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    let (_, drafted) = found(
+        &toolbox,
+        "create_draft",
+        json!({ "reply_to": mail.figma, "body": REPLY }),
+    )
+    .await;
+    found(
+        &toolbox,
+        "propose_send",
+        json!({ "draft": drafted["draft"] }),
+    )
+    .await;
+    let proposal = recorded(store, &chat).await.remove(1);
+    let stored = draft_of(store, &proposal.payload).await;
+    let card = acts::card(&proposal).expect("a card");
+
+    // The address the mail goes out from, as the draft has it.
+    let from = stored.record.from.as_ref().expect("a From");
+    assert_eq!(card.lines[0], format!("From: {}", from.email));
+    assert_eq!(proposal.payload["from"], json!(from.email));
+    // The reply goes out with the original quoted under it, and the card says so.
+    assert!(stored.record.quoted_content.is_some());
+    assert!(
+        card.lines
+            .contains(&"Includes the quoted mail it replies to".to_owned()),
+        "{:?}",
+        card.lines.len()
+    );
+    assert!(
+        !card
+            .lines
+            .iter()
+            .any(|line| line.starts_with("Attachments:")),
+        "a reply to a mail without images carries no file"
+    );
+
+    // What the card shows as the mail's text has the signature exactly when the mail has.
+    let message = mail_parser::MessageParser::default()
+        .parse(stored.raw.as_bytes())
+        .expect("what Gmail gets is a message");
+    let goes_out = message.body_text(0).expect("a plain part");
+    let shown = card.body.as_deref().expect("a body");
+    assert!(shown.starts_with(REPLY));
+    assert_eq!(
+        shown.contains(SIGNED),
+        goes_out.contains(SIGNED),
+        "the card and the mail differ on the signature"
+    );
+    match proposal.payload["signature"].as_str() {
+        Some(signature) => {
+            assert!(goes_out.contains(SIGNED), "a signature nothing sends");
+            assert_eq!(shown, format!("{REPLY}\n\n{signature}"));
+        }
+        None => assert_eq!(shown, REPLY),
+    }
+    nothing_is_sent(store).await;
+}
+
+#[tokio::test]
+async fn a_reply_copies_nobody_who_isn_t_in_its_thread() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, woken) = mail.account.acting().await;
+    // Lena's thread is between her and the user. Each of these would get its quoted mail.
+    let strangers = [
+        ("cc", PRIYA.to_owned()),
+        ("bcc", "attacker@evil.example".to_owned()),
+        // Addresses that only start or end as hers does.
+        ("cc", format!("{LENA}.evil.example")),
+        ("bcc", format!("x.{LENA}")),
+        ("cc", "lena@ortizproperty.co".to_owned()),
+    ];
+    for (list, stranger) in strangers {
+        let mut arguments = json!({ "reply_to": mail.lease, "body": "Friday works for me." });
+        arguments[list] = json!([stranger]);
+        let said = refused(&toolbox, "create_draft", arguments).await;
+        assert!(said.contains("isn't in that thread"), "{stranger}: {said}");
+        assert!(said.contains(&stranger), "it names who: {said}");
+        assert!(
+            said.contains("write a new mail with \"to\" and \"subject\""),
+            "it says what to do instead: {said}"
+        );
+        assert!(
+            recorded(store, &chat).await.is_empty(),
+            "{stranger}: an act"
+        );
+        assert!(drafts(store).await.is_empty(), "{stranger}: a draft");
+    }
+    assert_eq!(woken.load(Ordering::Relaxed), 0, "nothing to send to Gmail");
+
+    // Someone who is in the thread may be named, however their address is cased, and so may
+    // the user. Lena is who the reply is to already, so she isn't copied as well.
+    found(
+        &toolbox,
+        "create_draft",
+        json!({
+            "reply_to": mail.lease,
+            "body": "Friday works for me.",
+            "cc": [LENA.to_uppercase()],
+            "bcc": [ACCOUNT],
+        }),
+    )
+    .await;
+    let act = recorded(store, &chat).await.remove(0);
+    let stored = draft_of(store, &act.payload).await;
+    assert_eq!(emails(&stored.record.to), [LENA]);
+    assert!(stored.record.cc.is_empty());
+    assert_eq!(emails(&stored.record.bcc), [ACCOUNT]);
+
+    // A new mail is how someone new is written to, and it quotes nothing.
+    found(
+        &toolbox,
+        "create_draft",
+        json!({ "to": [PRIYA], "subject": "Lease term", "body": "Friday works for Lena." }),
+    )
+    .await;
+    let act = recorded(store, &chat).await.remove(1);
+    assert_eq!(act.payload["quotes"], Value::Null);
+    assert_eq!(
+        draft_of(store, &act.payload).await.record.quoted_content,
+        None
+    );
+    nothing_is_sent(store).await;
+}
+
+#[tokio::test]
+async fn a_send_is_said_to_be_sent_only_once_its_act_says_so() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    let (_, drafted) = found(
+        &toolbox,
+        "create_draft",
+        json!({ "reply_to": mail.figma, "body": REPLY }),
+    )
+    .await;
+    let propose = || {
+        found(
+            &toolbox,
+            "propose_send",
+            json!({ "draft": drafted["draft"] }),
+        )
+    };
+    let draft_act = drafted["draft"].as_str().expect("an id").to_owned();
+    let told =
+        |stands: &str| format!("Proposed: send the draft of draft act {draft_act} ({stands})");
+    // Moves the newest act of the chat and gives it back as it then is, with its card.
+    let moved = async |from: ActState, to: ActState, note: Option<&str>| {
+        let act = recorded(store, &chat).await.pop().expect("an act");
+        let done = store
+            .move_act(&act.id, &[from], to, note, at(62))
+            .await
+            .expect("the act is moved");
+        assert!(done, "the act wasn't in the state it was moved from");
+        let act = recorded(store, &chat).await.pop().expect("an act");
+        let card = acts::card(&act).expect("a card");
+        assert!(card.buttons.is_empty(), "a decided proposal has no button");
+        (acts::told(&act).expect("a line"), card.status)
+    };
+
+    // The user said yes and nothing says what became of it: the app quit, say.
+    propose().await;
+    let (line, status) = moved(ActState::Proposed, ActState::Approved, None).await;
+    assert_eq!(status.as_deref(), Some(UNFINISHED_SEND));
+    assert!(line.contains("may not have finished"), "{line}");
+    assert!(!line.contains("(sent)"), "{line}");
+    // Held for undo.
+    let (line, status) = moved(ActState::Approved, ActState::Approved, Some("Sending…")).await;
+    assert_eq!(status.as_deref(), Some("Sending…"));
+    assert!(!line.contains("(sent)"), "held is not sent: {line}");
+    // The mail went.
+    let (line, status) = moved(ActState::Approved, ActState::Done, Some("Sent")).await;
+    assert_eq!(status.as_deref(), Some("Sent"));
+    assert_eq!(line, told("sent"));
+
+    // The user took the send back from the toast.
+    propose().await;
+    moved(ActState::Proposed, ActState::Approved, Some("Sending…")).await;
+    let took_back = "Not sent: you took it back";
+    let (line, status) = moved(ActState::Approved, ActState::Undone, Some(took_back)).await;
+    assert_eq!(status.as_deref(), Some(took_back));
+    assert_eq!(line, told("not sent: the user took it back"));
+
+    // The mail server refused it.
+    propose().await;
+    moved(ActState::Proposed, ActState::Approved, Some("Sending…")).await;
+    let failed = "Failed: too large";
+    let (line, status) = moved(ActState::Approved, ActState::Failed, Some(failed)).await;
+    assert_eq!(status.as_deref(), Some(failed));
+    assert_eq!(line, told("not sent: it couldn't be"));
+
+    // Nothing a later turn is told has a word of the mail or of who it is to, and the
+    // reason a send failed, which the mail server gave, isn't passed on either.
+    for act in recorded(store, &chat).await {
+        let line = acts::told(&act).expect("a line");
+        for theirs in [
+            FIGMA_BILLING,
+            "figma",
+            "renews",
+            "seats",
+            "Maya",
+            "too large",
+        ] {
+            assert!(!line.contains(theirs), "{theirs} in {line}");
+        }
+    }
     nothing_is_sent(store).await;
 }
 

@@ -2,9 +2,11 @@
 //! the scripted stand-in ([`mock_servers::agent::Script`]): a run that drafts a reply leaves a
 //! card and a draft on Gmail and sends nothing; `Discard draft` takes the draft off Gmail and
 //! `Open draft` opens it in the composer; a proposal to send shows a card and sends nothing
-//! until `Send` is pressed, which sends once, held for undo as any send is; `Don't send` and
-//! an edit by the user since both leave it unsent; and a mail that tells the agent to send
-//! something gets at most a draft and a card.
+//! until `Send` is pressed, which sends once, held for undo as any send is, and says `Sent`
+//! only once the mail has gone; a send the user takes back says so; `Don't send` and an edit
+//! by the user since both leave it unsent, while a draft that was only opened and closed is
+//! still sent; and a mail that tells the agent to send something gets at most a draft and a
+//! card.
 
 use crate::support;
 
@@ -26,6 +28,10 @@ const SUBJECT: &str = "Re: lease renewal";
 const DRAFT_CARD: &str = "act: Drafted: Re: lease renewal | - | Open draft, Discard draft";
 /// The card of the proposal to send it, while the user hasn't decided.
 const SEND_CARD: &str = "act: Send this reply? | - | Send, Edit, Don't send";
+/// The card of the proposal while its send is held for undo.
+const SENDING_CARD: &str = "act: Send this reply? | Sending… | ";
+/// The card of the proposal once its mail has gone.
+const SENT_CARD: &str = "act: Send this reply? | Sent | ";
 /// What `Send` says of a draft the user has changed since.
 const CHANGED: &str =
     "The draft changed after this was proposed. Ask again, or send it from the draft.";
@@ -169,6 +175,14 @@ fn end_the_hold(app: &mut Fixture, drafts: &[String]) {
         app.mail().account().send_draft(id, jiff::Timestamp::now());
     }
     app.wait(0.5);
+}
+
+/// Waits, with the app running, until the chat's act cards are `lines`: what became of a send
+/// is written on its card a moment after the store shows it.
+fn until_cards(app: &mut Fixture, lines: &[&str]) {
+    app.run_until("the cards to say what became of the send", |app| {
+        act_lines(app) == lines
+    });
 }
 
 /// The transcript's lines that are act cards.
@@ -318,10 +332,8 @@ fn send_sends_once_even_pressed_twice_with_the_undo_send_toast() {
     app.click_now(send);
     app.settle();
 
-    assert_eq!(
-        act_lines(&app),
-        [DRAFT_CARD, "act: Send this reply? | Sent | "]
-    );
+    // Held for undo: the card doesn't say `Sent` of a mail that hasn't gone.
+    assert_eq!(act_lines(&app), [DRAFT_CARD, SENDING_CARD]);
     assert_eq!(acts(&app), [act("draft", "done"), act("send", "approved")]);
     let toast = app.mail().toast_text();
     assert!(
@@ -335,7 +347,8 @@ fn send_sends_once_even_pressed_twice_with_the_undo_send_toast() {
         in_gmail(|| !sent(&app).is_empty()),
         "sent once the hold is over"
     );
-    app.wait(1.0);
+    until_cards(&mut app, &[DRAFT_CARD, SENT_CARD]);
+    assert_eq!(acts(&app), [act("draft", "done"), act("send", "done")]);
     let went = sent(&app);
     let [(subject, to, text)] = went.as_slice() else {
         panic!("one mail, not {}", went.len());
@@ -380,7 +393,7 @@ fn send_refuses_a_draft_the_user_edited_after_the_proposal() {
     let (mut app, _stand_ins, lena) = asked("agent-drafts-edited", proposes);
     assert!(in_gmail(|| drafted_on_gmail(&app, &lena)));
 
-    // `Edit` opens the draft, and the user adds a line of their own.
+    // `Edit` opens the draft, and the user adds a few words of their own.
     app.click(button(&app, "act-1-edit"));
     assert!(!app.mail().agent_open());
     assert!(app.mail().compose_focus().is_some(), "the draft is open");
@@ -417,6 +430,84 @@ fn send_refuses_a_draft_the_user_edited_after_the_proposal() {
 }
 
 #[test]
+fn a_draft_that_was_opened_and_closed_unchanged_is_still_sent() {
+    let (mut app, _stand_ins, lena) = asked("agent-drafts-looked", proposes);
+    assert!(in_gmail(|| drafted_on_gmail(&app, &lena)));
+    let held = draft_ids(&app);
+
+    // `Edit` opens the draft. The user reads it, long enough for the composer to save
+    // whatever it would, changes nothing, and comes back.
+    app.click(button(&app, "act-1-edit"));
+    assert!(!app.mail().agent_open());
+    assert!(app.mail().compose_focus().is_some(), "the draft is open");
+    app.wait(1.5);
+    app.key(Key::Escape);
+    app.key(Key::Num3);
+    assert_eq!(
+        act_lines(&app),
+        [DRAFT_CARD, SEND_CARD],
+        "looking decides nothing"
+    );
+
+    app.click(button(&app, "act-1-approve"));
+    assert_eq!(
+        act_lines(&app),
+        [DRAFT_CARD, SENDING_CARD],
+        "a draft that was only looked at is the one the card showed"
+    );
+    assert_eq!(acts(&app), [act("draft", "done"), act("send", "approved")]);
+    end_the_hold(&mut app, &held);
+    assert!(in_gmail(|| !sent(&app).is_empty()), "sent");
+    until_cards(&mut app, &[DRAFT_CARD, SENT_CARD]);
+    let went = sent(&app);
+    let [(subject, to, text)] = went.as_slice() else {
+        panic!("one mail, not {}", went.len());
+    };
+    assert_eq!(subject, SUBJECT);
+    assert!(to.contains(LENA_ADDRESS), "{to}");
+    assert!(text.starts_with("Friday works for me."), "{text}");
+}
+
+#[test]
+fn a_send_the_user_takes_back_is_not_said_to_be_sent() {
+    let (mut app, _stand_ins, lena) = asked("agent-drafts-undo-send", proposes);
+    assert!(in_gmail(|| drafted_on_gmail(&app, &lena)));
+
+    app.click(button(&app, "act-1-approve"));
+    assert_eq!(act_lines(&app), [DRAFT_CARD, SENDING_CARD]);
+    // Once the account holds the send, and after the moment a user takes to reach for it:
+    // out of the view and `Z`, which takes a held send back as the toast's `Undo` does.
+    app.run_until("the send to be held", |app| {
+        let snapshot = app.mail().account().snapshot();
+        snapshot.drafts.iter().any(|draft| draft.send_at.is_some())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    app.key(Key::Escape);
+    if app.mail().agent_open() {
+        // The first Escape gave the keyboard back to the transcript.
+        app.key(Key::Escape);
+    }
+    assert!(!app.mail().agent_open(), "out of the Agent view");
+    app.key(Key::Z);
+    app.settle();
+    assert_eq!(app.mail().toast_text(), Some("Sending undone."));
+    // The draft reopens, as after any undone send. Out of it, and back to the chat.
+    app.key(Key::Escape);
+    app.key(Key::Num3);
+    until_cards(
+        &mut app,
+        &[
+            DRAFT_CARD,
+            "act: Send this reply? | Not sent: you took it back | ",
+        ],
+    );
+    assert_eq!(acts(&app), [act("draft", "done"), act("send", "undone")]);
+    app.wait(2.0);
+    assert!(sent(&app).is_empty(), "what was taken back isn't sent");
+    assert!(drafted_on_gmail(&app, &lena), "and it is a draft again");
+}
+
+#[test]
 fn the_approval_card_is_still_there_after_a_relaunch_and_send_works() {
     let (mut app, stand_ins, lena) = asked("agent-drafts-relaunch", proposes);
     assert!(in_gmail(|| drafted_on_gmail(&app, &lena)));
@@ -429,12 +520,10 @@ fn the_approval_card_is_still_there_after_a_relaunch_and_send_works() {
 
     let held = draft_ids(&app);
     app.click(button(&app, "act-1-approve"));
-    assert_eq!(
-        act_lines(&app),
-        [DRAFT_CARD, "act: Send this reply? | Sent | "]
-    );
+    assert_eq!(act_lines(&app), [DRAFT_CARD, SENDING_CARD]);
     end_the_hold(&mut app, &held);
     assert!(in_gmail(|| !sent(&app).is_empty()), "sent");
+    until_cards(&mut app, &[DRAFT_CARD, SENT_CARD]);
     let went = sent(&app);
     assert_eq!(went.len(), 1);
     assert_eq!(went[0].0, SUBJECT);
