@@ -21,7 +21,8 @@
 //! so that address, when the thread doesn't know it otherwise, is marked with what it is
 //! (`To: billing@lists.figma.com (the address this mail asks replies to go to)`) and not as
 //! new, but only when its domain is the domain of who the mail is from, or one of the two is
-//! under the other ([`related`]). On any other domain it is new as well, and its line ends
+//! under the other, and that domain is somebody's own and not one anyone can have a mailbox
+//! at ([`related`]). On any other domain it is new as well, and its line ends
 //! with both ([`NEW_ASKS_REPLIES`]): where replies go is the one thing the sender of the last
 //! mail alone decides, so an address there that only looks like theirs gets no quieter a line
 //! than any stranger.
@@ -98,6 +99,54 @@ const QUOTED_TO_NEW: &str =
     "Includes the quoted mail it replies to, which the new recipients will get";
 /// What a reply to an address that can't be shown as it is written is answered with.
 const ODD_ADDRESS: &str = "One of that thread's addresses has characters that can't be shown plainly, so Email won't draft a mail to it.";
+/// What it is answered with instead when the only such addresses are where the mail being
+/// answered asks replies to go: the same, and what to do instead. Nothing of the mail is in
+/// it.
+const ODD_REPLY_TO: &str = "One of that thread's addresses has characters that can't be shown plainly, so Email won't draft a mail to it. It is the address that mail asks replies to go to. Give \"to\" and \"subject\" for a new mail to the sender's own address instead.";
+/// Domains at which anyone can have a mailbox, in lower case. Two addresses at one of them, or
+/// under one, say nothing of each other ([`related`]).
+///
+/// The list is not complete and can't be: it names the large providers. A provider it lacks
+/// is taken for a company's own domain, so the list errs toward what [`related`] does for a
+/// domain it does name, which is to mark the address as new to the thread.
+const MAILBOX_PROVIDERS: &[&str] = &[
+    "gmail.com",
+    "googlemail.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "msn.com",
+    "yahoo.com",
+    "ymail.com",
+    "icloud.com",
+    "me.com",
+    "mac.com",
+    "aol.com",
+    "proton.me",
+    "protonmail.com",
+    "pm.me",
+    "gmx.com",
+    "gmx.net",
+    "gmx.de",
+    "web.de",
+    "mail.com",
+    "zoho.com",
+    "yandex.com",
+    "yandex.ru",
+    "mail.ru",
+    "qq.com",
+    "163.com",
+    "126.com",
+    "fastmail.com",
+    "hey.com",
+];
+/// Endings of two labels that many unrelated domains are registered under, in lower case. One
+/// of them is nobody's own domain, so nothing goes with another for being under it
+/// ([`related`]). Like [`MAILBOX_PROVIDERS`] it is not complete, and names the common ones.
+const SHARED_ENDINGS: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "co.in",
+    "co.za", "com.br", "com.mx", "com.cn", "com.sg", "com.hk", "com.tr", "co.kr",
+];
 /// What a draft that couldn't be saved is answered with, and what its card says.
 const NOT_SAVED: &str = "Email couldn't save the draft. Try again.";
 /// What a call outside a run is answered with.
@@ -587,11 +636,43 @@ fn domain(email: &str) -> Option<&str> {
     (!domain.is_empty() && domain.is_ascii()).then_some(domain)
 }
 
+/// Whether the domain `inner` is `outer` with at least one more label in front of it. Both
+/// are in lower case.
+fn under(inner: &str, outer: &str) -> bool {
+    inner
+        .strip_suffix(outer)
+        .is_some_and(|front| front.len() > 1 && front.ends_with('.'))
+}
+
+/// Whether anyone can have a mailbox at `domain`, which is in lower case: it is one of
+/// [`MAILBOX_PROVIDERS`] or under one.
+fn open_to_all(domain: &str) -> bool {
+    MAILBOX_PROVIDERS
+        .iter()
+        .any(|provider| domain == *provider || under(domain, provider))
+}
+
+/// Whether `domain`, which is in lower case, can be somebody's own: it has two labels or more
+/// and isn't one of [`SHARED_ENDINGS`].
+fn own(domain: &str) -> bool {
+    let labels = domain.split('.').filter(|label| !label.is_empty()).count();
+    labels >= 2 && !SHARED_ENDINGS.contains(&domain)
+}
+
 /// Whether the domains of the addresses `one` and `other` go together: they are the same,
 /// whatever their case, or one is under the other (`lists.figma.com` and `figma.com`). A
 /// domain that only starts as the other does (`figma.com.evil.example`) or only ends as it
 /// does (`notfigma.com`) doesn't go with it, and neither does one that isn't ASCII
 /// ([`domain`]).
+///
+/// Sharing a domain says something only when the domain is somebody's own. So nothing goes
+/// with a domain at which anyone can have a mailbox ([`MAILBOX_PROVIDERS`]:
+/// `lena.ortiz@gmail.com` and `lena.0rtiz@gmail.com` are two strangers), and the domain the
+/// two share, which is the shorter of them, must have two labels or more and must not be an
+/// ending that many domains are registered under ([`SHARED_ENDINGS`]: `foo.co.uk` is not
+/// under `co.uk` for this). Neither list is complete. For a domain a list names, the answer
+/// errs toward marking the address as new to the thread; a provider or an ending that
+/// neither names is still taken for a company's own.
 ///
 /// This is what lets where a mail asks replies to go be shown as that alone, and not as new
 /// to the thread: only an address of the sender's own domain is.
@@ -599,17 +680,54 @@ pub(super) fn related(one: &str, other: &str) -> bool {
     let (Some(one), Some(other)) = (domain(one), domain(other)) else {
         return false;
     };
-    // `inner` is `outer` with at least one more label in front of it.
-    let under = |inner: &str, outer: &str| {
-        let Some(cut) = inner.len().checked_sub(outer.len()) else {
-            return false;
-        };
-        let Some((front, back)) = inner.split_at_checked(cut) else {
-            return false;
-        };
-        front.len() > 1 && front.ends_with('.') && back.eq_ignore_ascii_case(outer)
+    // A dot after a domain's last label names the same domain.
+    let folded = |domain: &str| {
+        let lower = domain.to_ascii_lowercase();
+        lower.strip_suffix('.').unwrap_or(&lower).to_owned()
     };
-    one.eq_ignore_ascii_case(other) || under(one, other) || under(other, one)
+    let (one, other) = (folded(one), folded(other));
+    if open_to_all(&one) || open_to_all(&other) {
+        return false;
+    }
+    let shared = if one == other || under(&one, &other) {
+        &other
+    } else if under(&other, &one) {
+        &one
+    } else {
+        return false;
+    };
+    own(shared)
+}
+
+/// What a draft is refused with when one of its addresses doesn't show on a card as it is
+/// written ([`all_show`]), and nothing when they all do. `known` and `named` are as
+/// [`all_show`] takes them, `asks` is where the mail being answered asks replies to go, and
+/// `sender` the address that mail is from.
+///
+/// When every address that doesn't show is one of `asks`, and the sender has an address a new
+/// mail can be given ([`shows`]), the refusal says to write to the sender's own address
+/// instead ([`ODD_REPLY_TO`]). Otherwise it is [`ODD_ADDRESS`]. Neither has anything of the
+/// mail in it.
+pub(super) fn odd(
+    recorded: &Written,
+    known: &[String],
+    named: &[String],
+    asks: &[String],
+    sender: Option<&str>,
+) -> Option<&'static str> {
+    if all_show(recorded, known, named) {
+        return None;
+    }
+    let shown = |email: &String| shows(email, among(known, email) || among(named, email));
+    let from_shows = recorded.from.is_empty() || shown(&recorded.from);
+    let mut everyone = recorded.to.iter().chain(&recorded.cc).chain(&recorded.bcc);
+    let only_asked = everyone.all(|email| shown(email) || among(asks, email));
+    let writable = sender.is_some_and(|sender| shows(sender, false));
+    if from_shows && only_asked && writable {
+        Some(ODD_REPLY_TO)
+    } else {
+        Some(ODD_ADDRESS)
+    }
 }
 
 /// What `act` recorded, when it is an act of this module's whose payload can be read: its
@@ -907,8 +1025,13 @@ async fn create_draft(toolbox: &Toolbox, arguments: &Value) -> Outcome {
     // A reply's recipients are the thread's, which a mail's sender wrote, in whatever script
     // they write. One that wouldn't show on the card as it is written is not drafted to, and
     // neither is one in another script that the thread names only as where replies should go.
-    if !all_show(&recorded, &known, &named) {
-        return Err(ODD_ADDRESS.to_owned());
+    // When that one is only where the mail asks replies to go, the refusal says so.
+    let sender = replied
+        .as_ref()
+        .and_then(|(thread, at)| thread.messages[*at].from.as_ref())
+        .map(|from| from.email.as_str());
+    if let Some(refusal) = odd(&recorded, &known, &named, &asks, sender) {
+        return Err(refusal.to_owned());
     }
     let act = acts::record(toolbox, Kind::Draft, ActState::Doing, recorded.payload()).await?;
     // Saved in a task of its own, so a run that is stopped here can't leave it half written.

@@ -627,6 +627,10 @@ fn outcome(became: Became, outlook: bool) -> (ActState, String) {
 /// mail of this draft that is found sent later ([`settle`]) is then not said to be the one the
 /// card shows. Every other field of the act's payload is written back as it was read.
 ///
+/// The record is taken out of the payload and not written as `false`: a payload with no
+/// record reads as not held, and it is shorter than the one the store has, so the store,
+/// which keeps the payload it had when a new one is over its limit, always takes it.
+///
 /// `Ok(true)` when the act, as the store has it afterwards, doesn't say that Email holds its
 /// mail, or needs no such word: one that is gone, or that something else has ended, whose
 /// payload is left alone. `Ok(false)` when the store kept the record all the same.
@@ -644,9 +648,9 @@ async fn unhold(store: &Store, id: &ActId) -> exo_store::Result<bool> {
     if fields.get("held").and_then(Value::as_bool) != Some(true) {
         return Ok(true);
     }
-    fields.insert("held".to_owned(), Value::Bool(false));
+    fields.remove("held");
     store.set_act_payload(id, &payload).await?;
-    // Read back: the store keeps the payload it had when the new one is too long for it.
+    // Read back: the act may have gone, or been written by another page, in between.
     let held = store
         .act(id)
         .await?
@@ -2143,8 +2147,9 @@ mod tests {
         // But the draft is the user's again, so the act no longer says that Email holds it,
         // and everything else it recorded is as it was.
         assert!(!says_held(&failed), "the hold is off");
+        assert!(failed.payload.get("held").is_none(), "the record is gone");
         let mut before = send.payload.clone();
-        before["held"] = json!(false);
+        before.as_object_mut().expect("an object").remove("held");
         assert_eq!(failed.payload, before);
 
         // The user changes who the draft goes to and what it says, and sends it from the
@@ -2160,8 +2165,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The most bytes the store keeps of an act's payload written as JSON, as
+    /// `exo_store::acts` has it, where it isn't public.
+    const PAYLOAD_LIMIT: usize = 256 * 1024;
+
+    /// What a long reply to Lena says, over and over: plain text that JSON writes as it is.
+    const LONG_REPLY: &str = "Thanks for sending the renewal over. I have read the clauses on \
+        the rent review, the break option and the repairs to the roof, and I would like to go \
+        through each of them with you before I sign. ";
+
     #[tokio::test]
-    async fn a_send_taken_back_then_changed_and_sent_by_hand_is_not_said_to_be_sent_as_shown() {
+    async fn a_send_whose_record_fills_the_store_s_limit_is_still_taken_back() {
+        let (store, dir) = store("hold-at-limit").await;
+        save(&store).await;
+        let at = chat(&store).await;
+        let wrote = act(&store, &at, "draft", None, ActState::Done, None).await;
+        let of = Some(&wrote.id);
+        let pressed = act(&store, &at, "send", of, ActState::Approved, None).await;
+        // The proposal's draft is so long that its payload, once it says that Email held
+        // the mail, is exactly as long as the store takes.
+        let mut long = pressed.payload.clone();
+        long["body"] = json!("");
+        long["held"] = json!(true);
+        let room = PAYLOAD_LIMIT - long.to_string().len();
+        let body: String = LONG_REPLY.chars().cycle().take(room).collect();
+        long["body"] = json!(body);
+        assert_eq!(long.to_string().len(), PAYLOAD_LIMIT);
+        long.as_object_mut().expect("an object").remove("held");
+        store
+            .set_act_payload(&pressed.id, &long)
+            .await
+            .expect("the payload is written");
+        let pressed = store.act(&pressed.id).await.expect("read").expect("there");
+        assert_eq!(pressed.payload, long, "the store took the long draft");
+
+        started(&store, &pressed, noon()).await;
+        let sending = store.act(&pressed.id).await.expect("read").expect("there");
+        assert!(says_held(&sending), "the act says that Email held its mail");
+        assert_eq!(sending.payload.to_string().len(), PAYLOAD_LIMIT);
+        // Writing that the mail isn't held, in place of taking the record out, is a byte
+        // too long: the store would keep the payload that says it is.
+        let mut unheld = sending.payload.clone();
+        unheld["held"] = json!(false);
+        assert!(unheld.to_string().len() > PAYLOAD_LIMIT);
+
+        assert!(unhold(&store, &sending.id).await.expect("it is written"));
+        let back = store.act(&sending.id).await.expect("read").expect("there");
+        assert!(!says_held(&back), "the hold is off");
+        assert_eq!(back.payload, long, "all else is as it was");
+        assert!(back.payload.to_string().len() < PAYLOAD_LIMIT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_send_the_watch_saw_taken_back_no_longer_says_that_email_held_it() {
         let (store, dir) = store("taken-back-changed").await;
         save(&store).await;
         let send = held_send(&store).await;
@@ -2190,14 +2247,8 @@ mod tests {
             told.ends_with("(not sent: the user took it back)"),
             "{told}"
         );
-
-        // The user changes the draft and sends it themself. Whatever looks at the act again
-        // and finds its mail gone doesn't say that the mail the card shows was sent.
-        change(&store).await;
-        let (_, asked) = act_draft::written(&back).expect("a proposal");
-        let settled = settle(&store, &back, Some(true), asked.held, after(600)).await;
-        assert!(settled.expect("the act is written"));
-        says_by_hand(&store, &send.id).await;
+        // A send that was taken back is never looked at again.
+        assert!(!left(&back, after(600)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

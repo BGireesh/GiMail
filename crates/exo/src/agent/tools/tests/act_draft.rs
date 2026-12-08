@@ -1286,6 +1286,87 @@ async fn where_replies_go_on_a_domain_that_isn_t_the_sender_s_is_new_to_the_thre
 }
 
 #[tokio::test]
+async fn where_replies_go_at_a_mailbox_provider_anyone_can_join_is_new_to_the_thread() {
+    let mail = mailbox().await;
+    let store = &mail.account.store;
+    let (toolbox, chat, _) = mail.account.acting().await;
+    let quoted = "Includes the quoted mail it replies to".to_owned();
+    let quoted_to_new =
+        "Includes the quoted mail it replies to, which the new recipients will get".to_owned();
+    // The sender writes from a mailbox at a provider, and the mail asks for replies at another
+    // mailbox there that only looks like theirs: a zero for a letter, and a doubled letter.
+    // Anyone can have an address at such a domain, so sharing it says nothing.
+    let pairs = [
+        ("Lena Ortiz", "lena.ortiz@gmail.com", "lena.0rtiz@gmail.com"),
+        (
+            "Tomas Reyes",
+            "tomas.reyes@outlook.com",
+            "tomas.reyess@outlook.com",
+        ),
+    ];
+    for (number, (name, sender, lookalike)) in pairs.into_iter().enumerate() {
+        let minutes = 7 + i64::try_from(number).expect("a small number");
+        let countersigned = gmail::mime::Email {
+            from: Some(gmail::mime::Mailbox::new(name, sender)),
+            to: vec![gmail::mime::Mailbox::address(ACCOUNT)],
+            reply_to: Some(gmail::mime::Mailbox::address(lookalike)),
+            subject: format!("Deposit refund, form {number}"),
+            text: Some("Reply with the account the deposit should be refunded to.".to_owned()),
+            message_id: Some(format!("deposit-{number}.1@mail.example")),
+            ..gmail::mime::Email::default()
+        };
+        let raw = gmail::wire::encode_base64url(&countersigned.to_rfc822());
+        let thread = mail.account.deliver(minutes, json!({ "raw": raw })).await;
+        mail.account.sync().await;
+
+        // A plain reply goes where the mail asks, as ever.
+        let (_, drafted) = found(
+            &toolbox,
+            "create_draft",
+            json!({ "reply_to": thread, "body": "Thanks, I'll send it over." }),
+        )
+        .await;
+        found(
+            &toolbox,
+            "propose_send",
+            json!({ "draft": drafted["draft"] }),
+        )
+        .await;
+        let mut acts_of_chat = recorded(store, &chat).await;
+        let proposal = acts_of_chat.pop().expect("the proposal");
+        let draft = acts_of_chat.pop().expect("the draft");
+        assert_eq!(
+            emails(&draft_of(store, &draft.payload).await.record.to),
+            [lookalike]
+        );
+
+        // Both cards say that the address is new to the thread and what it is, on one line,
+        // and neither gives it the line of an address the sender's domain vouches for.
+        let marked = format!("To: {lookalike}{NEW_ASKS_REPLIES}");
+        let soft = format!("To: {lookalike}{ASKS_REPLIES}");
+        for act in [&draft, &proposal] {
+            assert_eq!(act.payload["new"], json!([lookalike]), "{lookalike}");
+            assert_eq!(act.payload["reply_to"], json!([lookalike]), "{lookalike}");
+            let card = acts::card(act).expect("a card");
+            assert!(card.lines.contains(&marked), "{lookalike}: no {marked}");
+            assert!(!card.lines.contains(&soft), "{lookalike}");
+            let marks = card
+                .lines
+                .iter()
+                .filter(|line| line.contains("new to this thread"))
+                .count();
+            assert_eq!(marks, 1, "{lookalike}");
+        }
+        // The card that asks says who would get the quoted mail.
+        let asked = acts::card(&proposal).expect("a card");
+        assert!(asked.asks());
+        assert!(asked.lines.contains(&quoted_to_new), "{lookalike}");
+        assert!(!asked.lines.contains(&quoted), "{lookalike}");
+    }
+    nothing_is_sent(store).await;
+}
+
+#[tokio::test]
 async fn where_replies_go_under_or_over_the_sender_s_domain_is_not_new() {
     let mail = mailbox().await;
     let store = &mail.account.store;
@@ -1484,6 +1565,156 @@ fn only_a_domain_that_is_the_sender_s_or_under_or_over_it_goes_with_it() {
     // What is before the last `@` is not the domain, in whatever script it is.
     assert!(related("x@evil.com@ortizproperty.com", LENA));
     assert!(related("l\u{435}na@ortizproperty.com", LENA));
+}
+
+#[test]
+fn a_domain_anyone_can_have_an_address_at_goes_with_none() {
+    use crate::agent::tools::act_draft::related;
+
+    let apart = [
+        // Two mailboxes at one provider, whatever the case of its name, with a dot after it,
+        // or under it.
+        ("lena.ortiz@gmail.com", "lena.0rtiz@gmail.com"),
+        ("lena.ortiz@GMAIL.com", "lena.0rtiz@gmail.com"),
+        ("lena.ortiz@GMAIL.com", "lena.0rtiz@Gmail.COM"),
+        ("lena.ortiz@gmail.com.", "lena.0rtiz@gmail.com"),
+        ("lena.ortiz@gmail.com", "lena.ortiz@mail.gmail.com"),
+        ("a@x.gmail.com", "b@x.gmail.com"),
+        ("tomas.reyes@outlook.com", "tomas.reyess@outlook.com"),
+        ("wei@qq.com", "we1@qq.com"),
+        ("jo@proton.me", "j0@pm.me"),
+        // An ending that many companies' domains share is nobody's own, as a domain and as
+        // what another is under.
+        ("x@foo.co.uk", "y@co.uk"),
+        ("x@co.uk", "y@co.uk"),
+        ("x@CO.UK", "y@Foo.Co.Uk"),
+        ("a@foo.co.uk", "b@bar.co.uk"),
+        ("a@harborline.com.au", "b@com.au"),
+        // And so is one with a single label.
+        ("x@figma.com", "y@com"),
+        ("x@com", "y@com"),
+        ("x@localhost", "y@localhost"),
+        ("x@uk", "y@co.uk"),
+    ];
+    for (sender, asked) in apart {
+        assert!(!related(sender, asked), "{sender} and {asked}");
+        assert!(!related(asked, sender), "{asked} and {sender}");
+    }
+
+    // A company's own domain still goes with itself and with what is under it, and one that
+    // only has a provider's name in it is no provider's.
+    assert!(related(LENA, "office@ortizproperty.com"));
+    assert!(related(FIGMA_BILLING, "billing@lists.figma.com"));
+    assert!(related(
+        "notices@mail.harborline.co.uk",
+        "claims@harborline.co.uk"
+    ));
+    assert!(related(
+        "claims@harborline.co.uk",
+        "claims@HARBORLINE.co.uk"
+    ));
+    assert!(related("a@notgmail.com", "b@notgmail.com"));
+    assert!(related("a@gmail.com.example", "b@gmail.com.example"));
+    assert!(related("a@figma.com.", "b@figma.com"));
+}
+
+#[test]
+fn a_reply_refused_for_where_replies_go_says_to_write_to_the_sender() {
+    use crate::agent::tools::act_draft::{Written, odd};
+
+    /// What a reply to an address that can't be shown as it is written is answered with.
+    const ODD_ADDRESS: &str = "One of that thread's addresses has characters that can't be shown plainly, so Email won't draft a mail to it.";
+    /// What it is answered with when that address is only where the mail asks replies to go.
+    const ODD_REPLY_TO: &str = "One of that thread's addresses has characters that can't be shown plainly, so Email won't draft a mail to it. It is the address that mail asks replies to go to. Give \"to\" and \"subject\" for a new mail to the sender's own address instead.";
+
+    // Lena's address with a Cyrillic letter where hers has an e, and one with a long s.
+    let cyrillic = "l\u{435}na@ortizproperty.com".to_owned();
+    let long_s = "lea\u{17f}e@ortizproperty.com".to_owned();
+    let known = vec![ACCOUNT.to_owned(), LENA.to_owned()];
+    let named = vec![LENA.to_owned(), ACCOUNT.to_owned()];
+    let reply = |to: &str, cc: &[&str]| Written {
+        draft: "draft-1".to_owned(),
+        thread: Some("thread-1".to_owned()),
+        of: None,
+        from: ACCOUNT.to_owned(),
+        to: vec![to.to_owned()],
+        cc: cc.iter().map(|&email| email.to_owned()).collect(),
+        bcc: Vec::new(),
+        new: Vec::new(),
+        reply_to: Vec::new(),
+        held: false,
+        subject: "Re: Lease renewal".to_owned(),
+        body: "Friday works for me.".to_owned(),
+        signature: None,
+        quotes: Some("reply".to_owned()),
+        attachments: 0,
+        seal: String::new(),
+        rfc822: None,
+    };
+
+    // A reply whose every address shows is not refused.
+    let asks = vec![cyrillic.clone()];
+    assert_eq!(
+        odd(&reply(LENA, &[]), &known, &named, &asks, Some(LENA)),
+        None
+    );
+
+    // One that goes where the mail asks, in another script: the refusal says what to do.
+    let refused = odd(&reply(&cyrillic, &[]), &known, &named, &asks, Some(LENA));
+    assert_eq!(refused, Some(ODD_REPLY_TO));
+    // Nothing of the mail is in it: no address and no name.
+    let said = refused.expect("a refusal");
+    assert!(said.starts_with(ODD_ADDRESS));
+    assert!(said.is_ascii());
+    assert!(!said.contains('@') && !said.contains("ortizproperty"));
+
+    // An odd address that isn't where the mail asks replies to go gets the plain refusal,
+    // alone or beside one that is, and so does any when the mail asks for nothing.
+    let plain = Some(ODD_ADDRESS);
+    assert_eq!(
+        odd(
+            &reply(LENA, &[long_s.as_str()]),
+            &known,
+            &named,
+            &asks,
+            Some(LENA)
+        ),
+        plain
+    );
+    assert_eq!(
+        odd(
+            &reply(&cyrillic, &[long_s.as_str()]),
+            &known,
+            &named,
+            &asks,
+            Some(LENA)
+        ),
+        plain
+    );
+    assert_eq!(
+        odd(&reply(&cyrillic, &[]), &known, &named, &[], Some(LENA)),
+        plain
+    );
+    // And so does one whose sender has no address to write to instead, or one that a new
+    // mail couldn't be given.
+    assert_eq!(
+        odd(&reply(&cyrillic, &[]), &known, &named, &asks, None),
+        plain
+    );
+    assert_eq!(
+        odd(
+            &reply(&cyrillic, &[]),
+            &known,
+            &named,
+            &asks,
+            Some("zoë@müller-logistik.de")
+        ),
+        plain
+    );
+    // The address the mail is from that doesn't show is not where replies go.
+    let mut from_odd = reply(&cyrillic, &[]);
+    from_odd.from = long_s;
+    assert_eq!(odd(&from_odd, &known, &named, &asks, Some(LENA)), plain);
 }
 
 #[tokio::test]
