@@ -3481,9 +3481,12 @@ fn step_lines_of_tools_that_act_say_how_many_threads() {
     );
 }
 
-/// The mail tools that act.
-mod act_mail;
-/// The draft tools.
-mod act_draft;
 /// The calendar proposals.
-mod act_calendar;
+#[path = "tests/act_calendar.rs"]
+mod calendar_acts;
+/// The draft tools.
+#[path = "tests/act_draft.rs"]
+mod draft_acts;
+/// The mail tools that act.
+#[path = "tests/act_mail.rs"]
+mod mail_acts;
