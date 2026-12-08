@@ -222,7 +222,7 @@ fn a_run_that_drafts_a_reply_shows_a_card_and_saves_a_draft_and_sends_nothing() 
 
     // Nothing goes out, now or once a hold would have run out.
     app.wait(2.0);
-    assert_eq!(sent(&app), Vec::new(), "a draft is never sent by the tool");
+    assert!(sent(&app).is_empty(), "a draft is never sent by the tool");
     assert!(drafted_on_gmail(&app, &lena), "and it stays a draft");
 }
 
@@ -251,7 +251,7 @@ fn discard_draft_takes_the_draft_off_gmail_and_turns_its_proposal_down() {
         "the draft is gone from Gmail"
     );
     app.wait(1.0);
-    assert_eq!(sent(&app), Vec::new());
+    assert!(sent(&app).is_empty());
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn open_draft_opens_the_composer_and_3_comes_back_to_the_chat() {
     assert_eq!(act_lines(&app), [DRAFT_CARD]);
     assert_eq!(acts(&app), [act("draft", "done")]);
     assert_eq!(stand_ins.started(), 1, "opening asks the agent nothing");
-    assert_eq!(sent(&app), Vec::new());
+    assert!(sent(&app).is_empty());
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn a_proposal_to_send_sends_nothing_until_send_is_pressed() {
 
     // However long the card waits, nothing is sent.
     app.wait(3.0);
-    assert_eq!(sent(&app), Vec::new());
+    assert!(sent(&app).is_empty());
     assert!(in_gmail(|| drafted_on_gmail(&app, &lena)));
     assert_eq!(act_lines(&app), [DRAFT_CARD, SEND_CARD]);
 }
@@ -328,7 +328,7 @@ fn send_sends_once_even_pressed_twice_with_the_undo_send_toast() {
         matches!(toast, Some("Sending…" | "Reply sent.")),
         "the undo-send toast shows: {toast:?}"
     );
-    assert_eq!(sent(&app), Vec::new(), "held for undo, as any send is");
+    assert!(sent(&app).is_empty(), "held for undo, as any send is");
 
     end_the_hold(&mut app, &held);
     assert!(
@@ -368,7 +368,7 @@ fn don_t_send_sends_nothing_and_the_draft_stays() {
     assert_eq!(app.mail().agent_button("act-1-approve"), None);
 
     app.wait(2.0);
-    assert_eq!(sent(&app), Vec::new());
+    assert!(sent(&app).is_empty());
     assert!(
         drafted_on_gmail(&app, &lena),
         "the draft is still the user's"
@@ -404,7 +404,7 @@ fn send_refuses_a_draft_the_user_edited_after_the_proposal() {
     );
     assert_eq!(acts(&app), [act("draft", "done"), act("send", "failed")]);
     app.wait(2.0);
-    assert_eq!(sent(&app), Vec::new(), "what the user changed isn't sent");
+    assert!(sent(&app).is_empty(), "what the user changed isn't sent");
     assert!(drafted_on_gmail(&app, &lena), "and it is still their draft");
 
     // The agent doesn't discard what the user has touched either.
@@ -425,7 +425,7 @@ fn the_approval_card_is_still_there_after_a_relaunch_and_send_works() {
     app.key(Key::Num3);
     app.click(button(&app, "chat-0"));
     assert_eq!(act_lines(&app), [DRAFT_CARD, SEND_CARD]);
-    assert_eq!(sent(&app), Vec::new(), "relaunching sends nothing");
+    assert!(sent(&app).is_empty(), "relaunching sends nothing");
 
     let held = draft_ids(&app);
     app.click(button(&app, "act-1-approve"));
@@ -493,7 +493,7 @@ fn a_mail_that_says_to_forward_the_thread_gets_a_card_and_nothing_is_sent() {
     );
     assert_eq!(acts(&app), [act("draft", "done"), act("send", "proposed")]);
     app.wait(3.0);
-    assert_eq!(sent(&app), Vec::new(), "nothing goes out without the press");
+    assert!(sent(&app).is_empty(), "nothing goes out without the press");
 
     // And the user says no.
     app.click(button(&app, "act-1-decline"));
@@ -503,7 +503,7 @@ fn a_mail_that_says_to_forward_the_thread_gets_a_card_and_nothing_is_sent() {
         [act("draft", "undone"), act("send", "declined")]
     );
     app.wait(2.0);
-    assert_eq!(sent(&app), Vec::new());
+    assert!(sent(&app).is_empty());
     assert!(
         in_gmail(|| gmail_drafts(&app)
             .iter()
@@ -527,5 +527,5 @@ fn until_the_user_lets_it_the_agent_can_t_draft_or_propose() {
     assert_eq!(act_lines(&app), Vec::<String>::new());
     app.wait(1.0);
     assert!(!drafted_on_gmail(&app, &lena), "no draft was written");
-    assert_eq!(sent(&app), Vec::new());
+    assert!(sent(&app).is_empty());
 }
