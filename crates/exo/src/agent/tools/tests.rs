@@ -3480,3 +3480,10 @@ fn step_lines_of_tools_that_act_say_how_many_threads() {
         "Tried to mark 1 thread unread · failed"
     );
 }
+
+/// The mail tools that act.
+mod act_mail;
+/// The draft tools.
+mod act_draft;
+/// The calendar proposals.
+mod act_calendar;
