@@ -398,7 +398,7 @@ impl crate::Mail {
 
     /// The new event `values` describe, for the account its calendar is read through, or `None`
     /// when they have no time. An out-of-office event among them is offered its reply.
-    pub(super) fn calendar_new_event(&mut self, values: &Values) -> Option<CalendarEvent> {
+    pub(super) fn calendar_build_event(&mut self, values: &Values) -> Option<CalendarEvent> {
         let (start, end) = values.when.clone()?;
         let me = self.calendar_account(&values.calendar);
         let provider = self.calendar_provider(&values.calendar);
@@ -409,7 +409,7 @@ impl crate::Mail {
 
     /// Holds the new event and says so, with Undo.
     fn calendar_schedule(&mut self, values: Values) {
-        let Some(event) = self.calendar_new_event(&values) else {
+        let Some(event) = self.calendar_build_event(&values) else {
             return;
         };
         let token = self.account.calendar().hold(CalendarChange::Create {

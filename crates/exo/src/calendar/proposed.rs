@@ -451,7 +451,7 @@ impl crate::Mail {
     /// are sent their invitations, as they are for any new event.
     pub(crate) fn calendar_create_proposed(&mut self, new: &NewEvent) {
         let values = new.values();
-        let Some(event) = self.calendar_new_event(&values) else {
+        let Some(event) = self.calendar_build_event(&values) else {
             return;
         };
         self.account.calendar().queue(CalendarChange::Create {
