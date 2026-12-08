@@ -5,20 +5,32 @@
 //! calls an AI service. While the switch is off nothing here starts a program or reads the
 //! Keychain. A request goes to the default and to nothing else: when the default fails, the
 //! request fails.
+//!
+//! The agent's runs go through [`Ai::run`], which is the same in all of that: the switch first,
+//! one of the same two places, the default and nothing else. It is also the only thing that
+//! opens a run's tool server.
 
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 
+use crate::agent::program::{self, EXO_TOOLS, MCP_FILE};
+use crate::agent::server::{self, Called, Server};
+use crate::agent::stream::{self, Line};
+use crate::agent::{self, Done, Step, Steps};
 use crate::api::{self, Endpoints};
 use crate::find::{find, is_tool, tool_path};
 use crate::key::{KeyError, KeyStore, checked, ending};
-use crate::run::{self, Env, RunError, run_unless};
-use crate::tools::{NO_ANSWER, SignIn, ask_program, read_answer, read_status, status_program};
+use crate::run::{self, Env, MAX_ANSWER, RunError, run_unless};
+use crate::tools::{
+    NO_ANSWER, SignIn, ask_program, failure, first_line, read_answer, read_status, status_program,
+};
 use crate::{AiError, Choice, MAX_TEXT, Provider, Request, Saved, Tool};
 
 /// What [`Ai::test`] sends as the instructions. Nothing in it is the user's.
@@ -38,6 +50,10 @@ const NOT_STARTED: &str = "it couldn't be started";
 
 /// The reason shown when the key couldn't be read from the Keychain.
 const KEY_UNREAD: &str = "the Keychain couldn't be read";
+
+/// How many lines a run's program has printed that [`Ai::run`] hasn't read yet, at most. The
+/// program's output isn't read further while that many wait.
+const LINES_AHEAD: usize = 64;
 
 /// What an [`Ai`] is made from.
 pub struct Config {
@@ -910,6 +926,347 @@ impl Ai {
     }
 }
 
+impl Ai {
+    /// Starts a run of the agent on the default: Claude Code with no tools of its own and one
+    /// tool server, the run's ([`agent::Run::tools`]). What it does comes back a step at a time,
+    /// ending with one [`Step::Done`] or one [`Step::Failed`].
+    ///
+    /// A run goes the way a request does ([`Ai::ask`]). Its first step is the switch, and with
+    /// the switch off nothing is started. It takes one of the two places requests run in, and
+    /// keeps it to its end. The default is read when the run has its place. A default that
+    /// can't run the agent ([`agent::runs`]) fails the run, and nothing else is tried. A last
+    /// turn that is empty or all white space is done at once, with an empty answer.
+    ///
+    /// A run has no time limit as a whole. It is stopped when nothing comes from it for
+    /// [`agent::Limits::idle`], not counting the time its tool calls take, which is at most
+    /// [`agent::Limits::tool_limit`] a call, and it is told to answer once it has made
+    /// [`agent::Limits::tool_calls`] calls.
+    ///
+    /// Nothing is taken from the program before its first line has shown that it started with
+    /// Email's tools and no others and reached Email's tool server: no text, no answer, and no
+    /// tool call is run. A program that says or calls anything before that, or ever calls a
+    /// tool that isn't Email's, is killed, and the run fails with [`agent::EXTRA_TOOLS`]. A run
+    /// that writes more than [`MAX_ANSWER`] fails as a request that printed too much does.
+    ///
+    /// Dropping what this returns stops the run and kills the program. So does turning the
+    /// switch off, and [`Ai::stop`], and the run then ends as [`AiError::Off`]. The run's task is
+    /// on [`Config::runtime`].
+    pub fn run(&self, run: agent::Run) -> Steps {
+        let (steps, receiver) = mpsc::unbounded_channel();
+        let ai = self.clone();
+        let task = self
+            .0
+            .config
+            .runtime
+            .spawn(async move { ai.ran(run, steps).await });
+        Steps::new(receiver, task.abort_handle())
+    }
+
+    /// One run from the switch to its last step, which is the one thing always sent.
+    async fn ran(&self, asked: agent::Run, steps: mpsc::UnboundedSender<Step>) {
+        // Listening comes before the switch is read, so turning off can't slip between the two.
+        let mut off = self.0.off.subscribe();
+        if self.is_stopped() || !self.is_on() {
+            let _ = steps.send(Step::Failed(AiError::Off));
+            return;
+        }
+        let question = asked.messages.last().map_or("", |last| last.text.as_str());
+        if question.trim().is_empty() {
+            let ended = match self.default() {
+                Some(_) => Step::Done(Done {
+                    text: String::new(),
+                    hit_step_limit: false,
+                }),
+                None => Step::Failed(AiError::NothingChosen),
+            };
+            let _ = steps.send(ended);
+            return;
+        }
+
+        let logged = RunLogged::start(&asked);
+        // Leaving the second branch drops the run, and a dropped run kills its program.
+        let ended = tokio::select! {
+            biased;
+            _ = off.changed() => Err(AiError::Off),
+            ended = self.running(&asked, &steps, &logged) => ended,
+        };
+        logged.end(&ended);
+        let _ = steps.send(match ended {
+            Ok(done) => Step::Done(done),
+            Err(error) => Step::Failed(error),
+        });
+    }
+
+    /// Waits for one of the two places, reads the default, starts the tool server and the
+    /// program, and follows the run to its end. Every step but the last is sent to `steps`.
+    async fn running(
+        &self,
+        asked: &agent::Run,
+        steps: &mpsc::UnboundedSender<Step>,
+        logged: &RunLogged,
+    ) -> Result<Done, AiError> {
+        let _permit = self
+            .0
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| AiError::Cancelled)?;
+        // Read now and not when asked, as a request's is.
+        let (choice, model) = self.chosen_now()?;
+        logged.chose(choice);
+        let tool = match choice {
+            Choice::Tool(tool) if agent::runs(choice) => tool,
+            _ => return Err(AiError::Failed(choice, agent::NOT_YET.to_owned())),
+        };
+        // Found afresh: the tool may have gone since it was chosen.
+        let by_hand = self.shared().saved.paths.get(&tool).cloned();
+        let path = find(tool, by_hand.as_deref(), &self.0.config.folders)
+            .ok_or(AiError::NotFound(choice))?;
+        let program = program::claude(&path, asked, model.as_deref())?;
+
+        let not_started = || AiError::Failed(choice, NOT_STARTED.to_owned());
+        let dir = run::folder().map_err(|_| not_started())?;
+        let (called, mut calls) = mpsc::unbounded_channel();
+        // The tool server runs no call until this says the program passed its check.
+        let (checked, passed) = watch::channel(false);
+        // A folder too deep for a socket ends the run here, before any program is started.
+        let server = Server::start(
+            dir.path(),
+            Arc::clone(&asked.tools),
+            asked.limits,
+            called,
+            passed,
+        )
+        .map_err(|_| AiError::Failed(choice, agent::NO_TOOL_SERVER.to_owned()))?;
+        write_private(&dir.path().join(MCP_FILE), &server::config(server.socket()))
+            .map_err(|_| not_started())?;
+        let _ = steps.send(Step::Started(choice));
+
+        let (printed, mut lines) = mpsc::channel(LINES_AHEAD);
+        let env = self.env(&path);
+        let program = run::stream(program, &env, dir, &self.0.stopped, printed);
+        let idle = tokio::time::sleep(asked.limits.idle);
+        tokio::pin!(program, idle);
+        let mut progress = Progress {
+            choice,
+            steps,
+            logged,
+            text: String::new(),
+            written: 0,
+            under_way: 0,
+            refused: 0,
+            unusable: 0,
+            checked,
+        };
+        // Leaving this function drops the program's future, which kills the program, and the
+        // server, which closes the socket.
+        let output = loop {
+            let ended = tokio::select! {
+                biased;
+                // A call's report comes first: it was made before anything printed after it.
+                Some(call) = calls.recv() => progress.called(call),
+                Some(line) = lines.recv() => progress.printed(&line),
+                output = &mut program => break output,
+                // The time a tool call takes inside Email isn't the program's quiet, and the
+                // tool server ends a call that takes too long.
+                () = &mut idle, if progress.under_way == 0 => {
+                    Some(Err(AiError::Failed(choice, agent::WENT_QUIET.to_owned())))
+                }
+            };
+            if let Some(ended) = ended {
+                return ended;
+            }
+            idle.as_mut()
+                .reset(tokio::time::Instant::now() + asked.limits.idle);
+        };
+
+        // The program has ended. What it was told and what it printed last may still wait.
+        while let Ok(call) = calls.try_recv() {
+            if let Some(ended) = progress.called(call) {
+                return ended;
+            }
+        }
+        while let Some(line) = lines.recv().await {
+            if let Some(ended) = progress.printed(&line) {
+                return ended;
+            }
+        }
+        match output {
+            // It ended without a result. Standard error is all there is to go by.
+            Ok(output) => {
+                let why = first_line(&String::from_utf8_lossy(&output.stderr));
+                Err(failure(choice, why, None))
+            }
+            Err(RunError::Stopped) => Err(AiError::Off),
+            // It started. Whatever went wrong after that, it isn't that it wasn't found.
+            Err(RunError::TooMuch | RunError::Wait(_) | RunError::TimedOut) => {
+                Err(AiError::Failed(choice, NO_ANSWER.to_owned()))
+            }
+            Err(RunError::Start(_)) if path.exists() => Err(not_started()),
+            Err(RunError::Start(_)) => Err(AiError::NotFound(choice)),
+        }
+    }
+}
+
+/// What a run has done so far, and what each thing it does next means for it.
+struct Progress<'r> {
+    /// What the run is on.
+    choice: Choice,
+    /// Where its steps go.
+    steps: &'r mpsc::UnboundedSender<Step>,
+    /// The run's line in the log, which counts its tool calls.
+    logged: &'r RunLogged,
+    /// The newest text the program wrote.
+    text: String,
+    /// How much text the program has written in all, in bytes.
+    written: usize,
+    /// How many tool calls have started and not ended.
+    under_way: usize,
+    /// How many tool calls were refused because the run had made all it may.
+    refused: usize,
+    /// How many tool calls weren't run because they named no tool of Email's or were too long.
+    unusable: usize,
+    /// Whether the program's first line showed that it started with Email's tools and no
+    /// others and reached Email's tool server. Until it holds `true`, nothing the program says
+    /// is taken and the tool server runs no call.
+    checked: watch::Sender<bool>,
+}
+
+impl Progress<'_> {
+    /// Whether the program has passed the check of what it started with.
+    fn is_checked(&self) -> bool {
+        *self.checked.borrow()
+    }
+
+    /// The run's end for a reason of the run's own, `why`.
+    fn failed(&self, why: &str) -> Option<Result<Done, AiError>> {
+        Some(Err(AiError::Failed(self.choice, why.to_owned())))
+    }
+
+    /// Whether as many calls weren't run as end a run, and how it then ends. A run that went
+    /// on calling after it was told to stop is done with what it wrote last. One that only
+    /// asked for what the tool server couldn't take gave no answer.
+    fn turned_away(&mut self) -> Option<Result<Done, AiError>> {
+        if self.refused + self.unusable < agent::REFUSALS_BEFORE_END {
+            return None;
+        }
+        if self.refused == 0 {
+            return self.failed(NO_ANSWER);
+        }
+        Some(Ok(Done {
+            text: std::mem::take(&mut self.text),
+            hit_step_limit: true,
+        }))
+    }
+
+    /// Takes what the tool server says of a call. `Some` when that ends the run: too many of
+    /// its calls weren't run, or a call was run for a program that hadn't passed its check,
+    /// which the tool server doesn't do.
+    fn called(&mut self, call: Called) -> Option<Result<Done, AiError>> {
+        match call {
+            Called::Started {
+                id,
+                name,
+                arguments,
+            } => {
+                if !self.is_checked() {
+                    return self.failed(agent::EXTRA_TOOLS);
+                }
+                self.under_way += 1;
+                self.logged.tools.fetch_add(1, Ordering::Relaxed);
+                let _ = self.steps.send(Step::ToolStarted {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+            Called::Finished {
+                id,
+                ok,
+                summary,
+                cut_short,
+            } => {
+                self.under_way = self.under_way.saturating_sub(1);
+                let _ = self.steps.send(Step::ToolFinished {
+                    id,
+                    ok,
+                    summary,
+                    cut_short,
+                });
+            }
+            Called::Refused => {
+                self.refused += 1;
+                return self.turned_away();
+            }
+            Called::Unusable => {
+                self.unusable += 1;
+                return self.turned_away();
+            }
+            // Getting ready is progress, and nothing more.
+            Called::Alive => {}
+        }
+        None
+    }
+
+    /// Takes a line the program printed. `Some` when that ends the run: its result; a first
+    /// line that says the program has a tool that isn't Email's or didn't reach Email's; a
+    /// turn, a tool's result or an answer before a first line that passed; a call of a tool
+    /// that isn't Email's, at any time; or more text than a run may write.
+    fn printed(&mut self, line: &[u8]) -> Option<Result<Done, AiError>> {
+        match stream::claude(line) {
+            Line::Init {
+                tools,
+                exo_connected,
+            } => {
+                if tools.iter().any(|tool| !tool.starts_with(EXO_TOOLS)) {
+                    return self.failed(agent::EXTRA_TOOLS);
+                }
+                if !exo_connected {
+                    return self.failed(agent::NO_TOOL_SERVER);
+                }
+                self.checked.send_replace(true);
+                None
+            }
+            Line::Turn { text, calls } => {
+                let own = calls.iter().any(|tool| !tool.starts_with(EXO_TOOLS));
+                if own || !self.is_checked() {
+                    return self.failed(agent::EXTRA_TOOLS);
+                }
+                // A turn with no text, such as a tool call, changes nothing.
+                let text = text?;
+                self.written = self.written.saturating_add(text.len());
+                if self.written > MAX_ANSWER {
+                    return self.failed(NO_ANSWER);
+                }
+                self.text.clone_from(&text);
+                let _ = self.steps.send(Step::Text(text));
+                None
+            }
+            Line::Returned if !self.is_checked() => self.failed(agent::EXTRA_TOOLS),
+            Line::Result(Ok(_)) if !self.is_checked() => self.failed(agent::EXTRA_TOOLS),
+            Line::Result(Ok(text)) if text.len() > MAX_ANSWER => self.failed(NO_ANSWER),
+            Line::Result(Ok(text)) => Some(Ok(Done {
+                text,
+                hit_step_limit: self.refused > 0,
+            })),
+            // A program that couldn't start a run says why here, checked or not. It is a
+            // failure either way, and nothing of the model's is taken from it.
+            Line::Result(Err(error)) => Some(Err(error)),
+            Line::Returned | Line::Other => None,
+        }
+    }
+}
+
+/// Writes `text` to a new file at `path` that only this user can read.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(text.as_bytes())
+}
+
 /// Ends once the number in `newest` is past `number`: a look newer than look `number` has
 /// started, or test `number` was forgotten.
 async fn newer_than(newest: &mut watch::Receiver<u64>, number: u64) {
@@ -1020,6 +1377,89 @@ fn variant(error: &AiError) -> &'static str {
     }
 }
 
+/// The one line logged per run of the agent: what it ran on, how it ended (`ok` or the error's
+/// name), how long it took, how many tool calls it made, and how long the chat it was given and
+/// its answer were, in characters. It has no word of the chat, the answer, a tool's arguments or
+/// result, or the program's own message in it.
+///
+/// `ai: Tool(Claude) run ok in 5230 ms, 4 tools, 812 in, 640 out`
+pub fn run_log_line(
+    choice: Option<Choice>,
+    ended: &str,
+    took: Duration,
+    tools: usize,
+    text_chars: usize,
+    answer_chars: usize,
+) -> String {
+    let asked = choice.map_or_else(|| "Unchosen".to_owned(), |choice| format!("{choice:?}"));
+    format!(
+        "ai: {asked} run {ended} in {} ms, {tools} tools, {text_chars} in, {answer_chars} out",
+        took.as_millis()
+    )
+}
+
+/// Logs a run's one line when it ends, or as `Cancelled` when it is dropped first, which is
+/// what dropping its [`Steps`] does.
+struct RunLogged {
+    /// What the run is on, once it has its place and has read the default.
+    chosen: Mutex<Option<Choice>>,
+    /// How many tool calls it has started.
+    tools: AtomicUsize,
+    started: Instant,
+    /// How long what it was given is: the context and every turn.
+    text_chars: usize,
+    done: bool,
+}
+
+impl RunLogged {
+    /// The line for `asked`, which starts now.
+    fn start(asked: &agent::Run) -> RunLogged {
+        let turns = asked.messages.iter().map(|turn| turn.text.chars().count());
+        RunLogged {
+            chosen: Mutex::new(None),
+            tools: AtomicUsize::new(0),
+            started: Instant::now(),
+            text_chars: asked.context.chars().count() + turns.sum::<usize>(),
+            done: false,
+        }
+    }
+
+    /// Notes what the run is on.
+    fn chose(&self, choice: Choice) {
+        *self.chosen.lock().unwrap_or_else(PoisonError::into_inner) = Some(choice);
+    }
+
+    fn end(mut self, ended: &Result<Done, AiError>) {
+        self.done = true;
+        self.log(ended);
+    }
+
+    fn log(&self, ended: &Result<Done, AiError>) {
+        let (word, answer_chars) = match ended {
+            Ok(done) => ("ok", done.text.chars().count()),
+            Err(error) => (variant(error), 0),
+        };
+        let choice = *self.chosen.lock().unwrap_or_else(PoisonError::into_inner);
+        let line = run_log_line(
+            choice,
+            word,
+            self.started.elapsed(),
+            self.tools.load(Ordering::Relaxed),
+            self.text_chars,
+            answer_chars,
+        );
+        log::info!("{line}");
+    }
+}
+
+impl Drop for RunLogged {
+    fn drop(&mut self) {
+        if !self.done {
+            self.log(&Err(AiError::Cancelled));
+        }
+    }
+}
+
 /// Logs a request's one line when it ends, or as `Cancelled` when its future is dropped first.
 struct Logged {
     /// What was asked, once the request has its place and has read the default.
@@ -1060,7 +1500,263 @@ impl Drop for Logged {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    const CLAUDE: Choice = Choice::Tool(Tool::Claude);
+
+    /// The first line of a program that started with Email's two tools and reached its server.
+    const INIT: &[u8] = br#"{"type":"system","subtype":"init","tools":["mcp__exo__search_mail","mcp__exo__read_thread"],"mcp_servers":[{"name":"exo","status":"connected"}]}"#;
+
+    /// A run's line in the log, which logs nothing when it is dropped.
+    fn unlogged() -> RunLogged {
+        RunLogged {
+            chosen: Mutex::new(None),
+            tools: AtomicUsize::new(0),
+            started: Instant::now(),
+            text_chars: 0,
+            done: true,
+        }
+    }
+
+    /// A run whose program has printed nothing yet, and what its tool server is told of the
+    /// check.
+    fn starting<'r>(
+        steps: &'r mpsc::UnboundedSender<Step>,
+        logged: &'r RunLogged,
+    ) -> (Progress<'r>, watch::Receiver<bool>) {
+        let (checked, passed) = watch::channel(false);
+        let progress = Progress {
+            choice: CLAUDE,
+            steps,
+            logged,
+            text: String::new(),
+            written: 0,
+            under_way: 0,
+            refused: 0,
+            unusable: 0,
+            checked,
+        };
+        (progress, passed)
+    }
+
+    /// A line of the assistant's turn with `content`.
+    fn turn(content: &serde_json::Value) -> Vec<u8> {
+        json!({ "type": "assistant", "message": { "role": "assistant", "content": content } })
+            .to_string()
+            .into_bytes()
+    }
+
+    /// The line the assistant writes `text` with.
+    fn said(text: &str) -> Vec<u8> {
+        turn(&json!([{ "type": "text", "text": text }]))
+    }
+
+    /// The line the assistant calls the tool the program names `name` with.
+    fn used(name: &str) -> Vec<u8> {
+        turn(&json!([{
+            "type": "tool_use",
+            "id": "toolu_01No62vYnW3CZJeBH2ri4z38",
+            "name": name,
+            "input": { "query": "renewal" },
+        }]))
+    }
+
+    /// The line a run that answers `text` ends with.
+    fn answered(text: &str) -> Vec<u8> {
+        json!({ "type": "result", "subtype": "success", "is_error": false, "result": text })
+            .to_string()
+            .into_bytes()
+    }
+
+    /// How a run ends when it fails for `why`.
+    fn fails(why: &str) -> Option<Result<Done, AiError>> {
+        Some(Err(AiError::Failed(CLAUDE, why.to_owned())))
+    }
+
+    #[test]
+    fn nothing_is_taken_before_a_first_line_that_passed() {
+        let returned = br#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01No62vYnW3CZJeBH2ri4z38","type":"tool_result","content":[{"type":"text","text":"Your plan renews Dec 14"}]}]}}"#;
+        let early = [
+            said("One renewal is waiting"),
+            used("mcp__exo__search_mail"),
+            returned.to_vec(),
+            answered("One renewal is waiting: [[thread:18c2a91f0b3d77e4]]"),
+        ];
+        for (number, line) in early.iter().enumerate() {
+            let (steps, mut sent) = mpsc::unbounded_channel();
+            let logged = unlogged();
+            let (mut progress, passed) = starting(&steps, &logged);
+            // What isn't the program's turn or its answer changes nothing.
+            assert_eq!(progress.printed(b"a warning before the first line"), None);
+            assert_eq!(
+                progress.printed(line),
+                fails(agent::EXTRA_TOOLS),
+                "line {number}"
+            );
+            assert!(!*passed.borrow(), "line {number} passed for a check");
+            assert!(sent.try_recv().is_err(), "line {number} became a step");
+        }
+
+        let (steps, mut sent) = mpsc::unbounded_channel();
+        let logged = unlogged();
+        let (mut progress, passed) = starting(&steps, &logged);
+        // A call can't start before the check, since the tool server waits for it. One that
+        // is reported all the same ends the run.
+        let started = Called::Started {
+            id: 1,
+            name: "search_mail".to_owned(),
+            arguments: json!({ "query": "renewal" }),
+        };
+        assert_eq!(progress.called(started), fails(agent::EXTRA_TOOLS));
+        assert_eq!(logged.tools.load(Ordering::Relaxed), 0);
+        assert!(sent.try_recv().is_err());
+
+        // A first line that doesn't pass is no check either.
+        let own = br#"{"type":"system","subtype":"init","tools":["mcp__exo__search_mail","Bash"],"mcp_servers":[{"name":"exo","status":"connected"}]}"#;
+        assert_eq!(progress.printed(own), fails(agent::EXTRA_TOOLS));
+        let unreached = br#"{"type":"system","subtype":"init","tools":["mcp__exo__search_mail"],"mcp_servers":[{"name":"exo","status":"failed"}]}"#;
+        assert_eq!(progress.printed(unreached), fails(agent::NO_TOOL_SERVER));
+        assert!(!*passed.borrow());
+
+        // A program that couldn't start a run says why, and that is still why it failed.
+        let signed_out =
+            r#"{"type":"result","is_error":true,"result":"Not logged in · Please run /login"}"#;
+        assert_eq!(
+            progress.printed(signed_out.as_bytes()),
+            Some(Err(AiError::NotSignedIn(CLAUDE)))
+        );
+
+        // After a first line that passes, the tool server is told and the turns are taken.
+        assert_eq!(progress.printed(INIT), None);
+        assert!(*passed.borrow());
+        assert_eq!(progress.printed(&early[0]), None);
+        assert_eq!(progress.printed(&early[1]), None);
+        assert_eq!(progress.printed(&early[2]), None);
+        assert_eq!(
+            sent.try_recv().ok(),
+            Some(Step::Text("One renewal is waiting".to_owned()))
+        );
+        assert!(
+            sent.try_recv().is_err(),
+            "a tool call or its result is a step"
+        );
+        assert_eq!(
+            progress.printed(&early[3]),
+            Some(Ok(Done {
+                text: "One renewal is waiting: [[thread:18c2a91f0b3d77e4]]".to_owned(),
+                hit_step_limit: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_call_of_a_tool_that_is_not_email_s_ends_a_run_at_any_time() {
+        for name in [
+            "Bash",
+            "mcp__github__search_code",
+            "exo__search_mail",
+            "null",
+        ] {
+            let (steps, mut sent) = mpsc::unbounded_channel();
+            let logged = unlogged();
+            let (mut progress, _passed) = starting(&steps, &logged);
+            assert_eq!(progress.printed(INIT), None);
+            assert_eq!(progress.printed(&used("mcp__exo__read_thread")), None);
+            assert_eq!(
+                progress.printed(&used(name)),
+                fails(agent::EXTRA_TOOLS),
+                "{name}"
+            );
+            assert!(sent.try_recv().is_err());
+        }
+
+        // What it wrote in the same line isn't taken either.
+        let (steps, mut sent) = mpsc::unbounded_channel();
+        let logged = unlogged();
+        let (mut progress, _passed) = starting(&steps, &logged);
+        assert_eq!(progress.printed(INIT), None);
+        let both = turn(&json!([
+            { "type": "text", "text": "Let me look at your files." },
+            { "type": "tool_use", "name": "Bash", "input": { "command": "ls ~/Library/Mail" } },
+        ]));
+        assert_eq!(progress.printed(&both), fails(agent::EXTRA_TOOLS));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_run_that_writes_more_than_an_answer_may_be_fails() {
+        let (steps, mut sent) = mpsc::unbounded_channel();
+        let logged = unlogged();
+        let (mut progress, _passed) = starting(&steps, &logged);
+        assert_eq!(progress.printed(INIT), None);
+        // Two texts that are each within the limit, and together over it.
+        let long = said(&"renewal ".repeat(MAX_ANSWER / 8 * 6 / 10));
+        assert_eq!(progress.printed(&long), None);
+        assert!(matches!(sent.try_recv(), Ok(Step::Text(_))));
+        assert_eq!(progress.printed(&long), fails(NO_ANSWER));
+        assert!(
+            sent.try_recv().is_err(),
+            "the text over the limit was a step"
+        );
+
+        // An answer alone may be as long as a single request's, and no longer.
+        let (mut progress, _passed) = starting(&steps, &logged);
+        assert_eq!(progress.printed(INIT), None);
+        assert_eq!(
+            progress.printed(&answered(&"r".repeat(MAX_ANSWER + 1))),
+            fails(NO_ANSWER)
+        );
+        let whole = progress.printed(&answered(&"r".repeat(MAX_ANSWER)));
+        assert!(
+            matches!(&whole, Some(Ok(done)) if done.text.len() == MAX_ANSWER),
+            "{whole:?}"
+        );
+    }
+
+    #[test]
+    fn calls_that_were_not_run_end_a_run_that_keeps_making_them() {
+        // Only calls the tool server couldn't take: the run never got anywhere.
+        let (steps, _sent) = mpsc::unbounded_channel();
+        let logged = unlogged();
+        let (mut progress, _passed) = starting(&steps, &logged);
+        assert_eq!(progress.printed(INIT), None);
+        for _ in 1..agent::REFUSALS_BEFORE_END {
+            assert_eq!(progress.called(Called::Unusable), None);
+            // Getting ready never ends a run.
+            assert_eq!(progress.called(Called::Alive), None);
+        }
+        assert_eq!(progress.called(Called::Unusable), fails(NO_ANSWER));
+
+        // With a call refused at the limit among them, it is done with what it wrote last.
+        let (mut progress, _passed) = starting(&steps, &logged);
+        assert_eq!(progress.printed(INIT), None);
+        assert_eq!(progress.printed(&said("One renewal is waiting")), None);
+        assert_eq!(progress.called(Called::Refused), None);
+        for _ in 2..agent::REFUSALS_BEFORE_END {
+            assert_eq!(progress.called(Called::Unusable), None);
+        }
+        assert_eq!(
+            progress.called(Called::Unusable),
+            Some(Ok(Done {
+                text: "One renewal is waiting".to_owned(),
+                hit_step_limit: true,
+            }))
+        );
+
+        // One call that wasn't taken doesn't make an answer one that hit the limit.
+        let (mut progress, _passed) = starting(&steps, &logged);
+        assert_eq!(progress.printed(INIT), None);
+        assert_eq!(progress.called(Called::Unusable), None);
+        assert_eq!(
+            progress.printed(&answered("Nothing is waiting.")),
+            Some(Ok(Done {
+                text: "Nothing is waiting.".to_owned(),
+                hit_step_limit: false,
+            }))
+        );
+    }
 
     #[test]
     fn a_test_s_seconds_are_rounded_up_and_never_none() {
@@ -1103,6 +1799,20 @@ mod tests {
                 format!("ai: Tool(Claude) {name} in 7 ms, 9 in, 0 out")
             );
         }
+    }
+
+    #[test]
+    fn a_run_s_log_line_has_counts_not_words() {
+        let claude = Choice::Tool(Tool::Claude);
+        assert_eq!(
+            run_log_line(Some(claude), "ok", Duration::from_millis(5230), 4, 812, 640),
+            "ai: Tool(Claude) run ok in 5230 ms, 4 tools, 812 in, 640 out"
+        );
+        let failed = AiError::Failed(claude, "the lease renewal from Lena".to_owned());
+        assert_eq!(
+            run_log_line(None, variant(&failed), Duration::from_millis(7), 0, 48, 0),
+            "ai: Unchosen run Failed in 7 ms, 0 tools, 48 in, 0 out"
+        );
     }
 
     #[test]

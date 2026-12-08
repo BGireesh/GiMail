@@ -6,16 +6,23 @@
 //! no test starts a tool that is really installed. Each script says at its top what it is given
 //! and how it must answer. API keys are kept in memory and the providers are the mock's, whose
 //! count of requests [`Fixture::ai_requests`] reads.
+//!
+//! A run of the agent is played by a third script, `claude-agent`, which is
+//! [`mock_servers::agent::CLAUDE_AGENT`]: `claude` becomes it when it is given `--mcp-config`. A
+//! test says what it does with [`StandIns::plays`] and reads what it was given with
+//! [`StandIns::agent_stdin`], [`StandIns::agent_args`], [`StandIns::agent_tools`] and
+//! [`StandIns::agent_results`].
 
 use std::{
     os::unix::fs::PermissionsExt as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use exo_ai::{Choice, Tool};
+use mock_servers::agent::{CLAUDE_AGENT, Script};
 
 use super::Fixture;
 
@@ -45,46 +52,24 @@ impl Fixture {
 
     /// [`Fixture::with_ai`], with a request given up on after `ask_limit`.
     pub fn with_ai_limit(&mut self, tool: Tool, ask_limit: Duration) -> StandIns {
-        let dir = self.folder("ai");
-        let (bin, home, state) = (dir.join("bin"), dir.join("home"), dir.join("state"));
-        for folder in [&bin, &home, &state] {
-            std::fs::create_dir_all(folder).expect("a folder");
-        }
-        for (stood_in, script) in [(Tool::Claude, CLAUDE), (Tool::Codex, CODEX)] {
-            let path = bin.join(stood_in.program());
-            std::fs::write(&path, script).expect("the stand-in is written");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("the stand-in may be run");
-        }
-        let ctx = self.harness.ctx.clone();
-        let ai = exo_ai::Ai::load(exo_ai::Config {
-            state,
-            home: home.clone(),
-            user: "maya".to_owned(),
-            folders: vec![bin],
-            keys: Arc::new(exo_ai::MemoryKeys::default()),
-            endpoints: exo_ai::Endpoints::mock(self.mock_url().as_str()),
-            runtime: self.runtime.handle().clone(),
-            status_limit: exo_ai::tools::STATUS_LIMIT,
+        let stand_ins = stand_ins(
+            &self.folder("ai"),
+            &self.mock_url(),
+            self.runtime.handle().clone(),
+            self.harness.ctx.clone(),
+            tool,
             ask_limit,
-            changed: Arc::new(move || ctx.request_repaint()),
-        });
-        // Chosen before the switch, so turning on picks nothing itself.
-        ai.set_default(Choice::Tool(tool));
-        ai.set_on(true);
-        // Turning on asks each stand-in whether it is signed in.
-        let started = Instant::now();
-        while ai.is_looking() {
-            assert!(
-                started.elapsed() < PATIENCE,
-                "the stand-ins' sign-in checks never ended"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(ai.default(), Some(Choice::Tool(tool)));
-        self.harness.state_mut().set_ai(ai.clone());
+        );
+        self.harness.state_mut().set_ai(stand_ins.ai.clone());
         self.settle();
-        StandIns { ai, tool, home }
+        stand_ins
+    }
+
+    /// Gives the app `stand_ins`' AI again, as a relaunch needs: the app that comes back has
+    /// none until it is given.
+    pub fn with_ai_again(&mut self, stand_ins: &StandIns) {
+        self.harness.state_mut().set_ai(stand_ins.ai.clone());
+        self.settle();
     }
 
     /// How many requests the mock's AI providers have had (`/__mock/ai/requests`), refused ones
@@ -103,6 +88,60 @@ impl Fixture {
             .map(|counted| seen[counted].as_u64().expect("a count"))
             .sum()
     }
+}
+
+/// AI that is on, with stand-ins for both tools signed in and `tool` the default, for an app
+/// that is given it with [`exo::App::set_ai`]. The stand-ins live in `dir`, the providers are
+/// `mock`'s, and `ctx` is repainted when the AI's settings change.
+pub fn stand_ins(
+    dir: &Path,
+    mock: &url::Url,
+    runtime: tokio::runtime::Handle,
+    ctx: egui::Context,
+    tool: Tool,
+    ask_limit: Duration,
+) -> StandIns {
+    let (bin, home, state) = (dir.join("bin"), dir.join("home"), dir.join("state"));
+    for folder in [&bin, &home, &state] {
+        std::fs::create_dir_all(folder).expect("a folder");
+    }
+    for (stood_in, script) in [(Tool::Claude, CLAUDE), (Tool::Codex, CODEX)] {
+        let path = bin.join(stood_in.program());
+        std::fs::write(&path, script).expect("the stand-in is written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("the stand-in may be run");
+    }
+    // What `claude` becomes for a run of the agent.
+    let agent = bin.join("claude-agent");
+    std::fs::write(&agent, format!("#!/bin/sh\n{CLAUDE_AGENT}")).expect("the stand-in is written");
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
+        .expect("the stand-in may be run");
+    let ai = exo_ai::Ai::load(exo_ai::Config {
+        state,
+        home: home.clone(),
+        user: "maya".to_owned(),
+        folders: vec![bin],
+        keys: Arc::new(exo_ai::MemoryKeys::default()),
+        endpoints: exo_ai::Endpoints::mock(mock.as_str()),
+        runtime,
+        status_limit: exo_ai::tools::STATUS_LIMIT,
+        ask_limit,
+        changed: Arc::new(move || ctx.request_repaint()),
+    });
+    // Chosen before the switch, so turning on picks nothing itself.
+    ai.set_default(Choice::Tool(tool));
+    ai.set_on(true);
+    // Turning on asks each stand-in whether it is signed in.
+    let started = Instant::now();
+    while ai.is_looking() {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the stand-ins' sign-in checks never ended"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ai.default(), Some(Choice::Tool(tool)));
+    StandIns { ai, tool, home }
 }
 
 impl StandIns {
@@ -152,6 +191,55 @@ impl StandIns {
             Tool::Codex => format!("ERROR: {said}\n"),
         };
         self.answer_with(Some(("fail", &written)));
+    }
+
+    /// From now on a run of the agent plays `script`.
+    pub fn plays(&self, script: &Script) {
+        script.write(&self.home);
+    }
+
+    /// What the last run of the agent was given on standard input.
+    pub fn agent_stdin(&self) -> String {
+        std::fs::read_to_string(self.home.join("agent-stdin")).expect("a run reached the stand-in")
+    }
+
+    /// The arguments the last run of the agent was started with.
+    pub fn agent_args(&self) -> Vec<String> {
+        std::fs::read_to_string(self.home.join("agent-args"))
+            .expect("a run reached the stand-in")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The names of the tools the tool server listed for the last run of the agent.
+    pub fn agent_tools(&self) -> Vec<String> {
+        let listed = std::fs::read_to_string(self.home.join("agent-tools"))
+            .expect("the tool server listed its tools");
+        let listed: serde_json::Value = serde_json::from_str(listed.trim()).expect("a reply");
+        listed["result"]["tools"]
+            .as_array()
+            .expect("the tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name").to_owned())
+            .collect()
+    }
+
+    /// What the tool server said to each call the last run of the agent made: the text of each
+    /// result, which is JSON, read.
+    pub fn agent_results(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.home.join("agent-results"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let reply: serde_json::Value = serde_json::from_str(line).expect("a reply");
+                let text = reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("the result's text");
+                serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!(text))
+            })
+            .collect()
     }
 
     /// Leaves only `file` of the files that say how to answer, or none of them.

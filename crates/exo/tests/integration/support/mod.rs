@@ -7,6 +7,7 @@
 )]
 
 pub mod ai;
+pub mod device;
 pub mod logged;
 
 use std::{

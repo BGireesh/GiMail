@@ -6,6 +6,7 @@
 //! folder ([`Saved`]), and holds the types every part of it shares: which tool or key is asked
 //! ([`Choice`]), what is asked ([`Request`]) and how asking fails ([`AiError`]).
 
+pub mod agent;
 pub mod ai;
 pub mod api;
 pub mod find;

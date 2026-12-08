@@ -7,8 +7,8 @@ use exo_store::ListId;
 use exo_ui::motion::{self, CubicBezier};
 
 use crate::{
-    Mail, accounts, body, brands, bulk, calendar, chrome, commands::Action, folders, page_menu,
-    people, quick_tips, settings, shell, status_bar, thread::ThreadView,
+    Mail, accounts, agent, body, brands, bulk, calendar, chrome, commands::Action, folders,
+    page_menu, people, quick_tips, settings, shell, status_bar, thread::ThreadView,
 };
 
 /// How high toasts sit at Inbox Zero, unless the streak animation hides the chrome.
@@ -100,12 +100,16 @@ impl Mail {
             ctx.input_mut(|input| input.smooth_scroll_delta = wheel);
         }
         self.show_compose_popout(ui, columns.content, rem, window.width(), now);
-        self.calendar_show_week(
-            ui,
-            Rect::from_min_max(pos2(columns.rail.right(), page.top()), page.max),
-        );
+        // The week view and the Agent view cover the page right of the rail. One is up at most.
+        let beside_rail = Rect::from_min_max(pos2(columns.rail.right(), page.top()), page.max);
+        self.calendar_show_week(ui, beside_rail);
+        self.agent_show(ui, beside_rail);
         self.calendar_show_details(ui, main, page);
-        self.calendar_show_form(ui, main);
+        // The event form is part of the page, so its card isn't drawn over the Agent view. The
+        // calendar's prompt and its settings are, and have the keyboard there.
+        if !self.agent_open() {
+            self.calendar_show_form(ui, main);
+        }
         self.calendar_show_prompt(ui, page);
 
         let title = self.tab_title();
@@ -257,34 +261,51 @@ impl Mail {
         self.was_zero = zero;
     }
 
-    /// Paints the left navigation rail (Mail, Calendar, and back area).
+    /// Paints the left navigation rail (Mail, Calendar, Agent, and back area).
     fn show_rail(&mut self, ui: &mut egui::Ui, rail: Rect, zero: bool, now: f64) {
-        // The rail's Calendar opens the week view, its Mail closes it, and the rest of it goes
-        // back.
+        // The rail's Calendar opens the week view and its Agent the Agent view, its Mail closes
+        // whichever is up, and the rest of it goes back.
         let back = self.can_go_back();
-        match shell::rail(ui, rail, zero, self.calendar_week().is_some(), back) {
-            // Each switches only to the other app, with the hint at its key.
-            Some(shell::RailAction::Calendar) if self.calendar_week().is_none() => {
+        let app = if self.agent_open() {
+            shell::RailApp::Agent
+        } else if self.calendar_week().is_some() {
+            shell::RailApp::Calendar
+        } else {
+            shell::RailApp::Mail
+        };
+        // Each switches only to another app, with the hint at its key.
+        let (switched, key, name) = match shell::rail(ui, rail, zero, app, back) {
+            Some(shell::RailAction::Calendar) if app != shell::RailApp::Calendar => {
+                // Mail's and Calendar's rows close the Agent view first.
+                self.run(Action::Agent(agent::Action::Close), now);
                 self.run(Action::Calendar(calendar::Action::OpenWeek), now);
-                self.commands.hint(
-                    Hint::new()
-                        .text("Next time, hit")
-                        .keys(["2"])
-                        .text("to go to Calendar instantly!"),
-                );
+                (true, "2", "Calendar")
             }
-            Some(shell::RailAction::Mail) if self.calendar_week().is_some() => {
+            Some(shell::RailAction::Mail) if app != shell::RailApp::Mail => {
+                self.run(Action::Agent(agent::Action::Close), now);
                 self.run(Action::Calendar(calendar::Action::CloseWeek), now);
-                self.commands.hint(
-                    Hint::new()
-                        .text("Next time, hit")
-                        .keys(["1"])
-                        .text("to go to Mail instantly!"),
-                );
+                (true, "1", "Mail")
             }
-            Some(shell::RailAction::Calendar | shell::RailAction::Mail) => {}
-            Some(shell::RailAction::Back) => self.go_back(now),
-            None => {}
+            Some(shell::RailAction::Agent) if app != shell::RailApp::Agent => {
+                self.run(Action::Agent(agent::Action::Open), now);
+                (true, "3", "Agent")
+            }
+            Some(shell::RailAction::Back) => {
+                self.go_back(now);
+                (false, "", "")
+            }
+            Some(
+                shell::RailAction::Calendar | shell::RailAction::Mail | shell::RailAction::Agent,
+            )
+            | None => (false, "", ""),
+        };
+        if switched {
+            self.commands.hint(
+                Hint::new()
+                    .text("Next time, hit")
+                    .keys([key])
+                    .text(format!("to go to {name} instantly!")),
+            );
         }
     }
 

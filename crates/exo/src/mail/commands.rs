@@ -5,7 +5,7 @@ use exo_store::ListId;
 
 use super::copy_print::copy_rows;
 use crate::{
-    Mail, accounts, achievements, actionable, attachment_files, backdrop, bulk, calendar,
+    Mail, accounts, achievements, actionable, agent, attachment_files, backdrop, bulk, calendar,
     commands::{self, Action},
     compose, filter, first_run, google_apps, links, notes, notice, open_links, out_of_office,
     raw_source, rsvp, search, settings, snippets, splits,
@@ -16,22 +16,11 @@ impl Mail {
     /// Resolves which focus region currently owns keyboard input, in strict top-to-bottom overlay
     /// priority order.
     pub(super) fn resolve_region(&self) -> Region {
-        // The pickers' alert first, because signing another account out asks over the Accounts
-        // dialog.
-        if let Some(region) = self.first_run_region() {
+        if let Some(region) = self.region_over_agent() {
             region
-        } else if let Some(region) = self.pickers.region() {
+        } else if let Some(region) = self.agent_region() {
+            // The Agent view covers the page, so nothing under it has the keyboard.
             region
-        } else if self.previewing() {
-            Region::AttachmentPreview
-        } else if self.touch_bar_tip.is_some() || self.notice().is_some() {
-            Region::Alert
-        } else if let Some(region) = self.out_of_office.region() {
-            region
-        } else if self.settings.dialog_open() {
-            self.settings.dialog_region()
-        } else if self.raw_source_open_now() {
-            Region::ThreadSourceViewer
         } else if let Some(region) = self.calendar_region() {
             region
         } else if self.bulk_dialogs.is_open()
@@ -59,6 +48,32 @@ impl Mail {
             Region::ThreadListHeader
         } else {
             Region::ThreadList
+        }
+    }
+
+    /// The region of whatever is drawn over the Agent view and has the keyboard, if anything
+    /// is: the first run's setup, a picker, an attachment's preview, an alert, a dialog, a
+    /// message's source, or the calendar's prompt or settings.
+    fn region_over_agent(&self) -> Option<Region> {
+        // The pickers' alert first, because signing another account out asks over the Accounts
+        // dialog.
+        if let Some(region) = self.first_run_region() {
+            Some(region)
+        } else if let Some(region) = self.pickers.region() {
+            Some(region)
+        } else if self.previewing() {
+            Some(Region::AttachmentPreview)
+        } else if self.touch_bar_tip.is_some() || self.notice().is_some() {
+            Some(Region::Alert)
+        } else if let Some(region) = self.out_of_office.region() {
+            Some(region)
+        } else if self.settings.dialog_open() {
+            Some(self.settings.dialog_region())
+        } else if self.raw_source_open_now() {
+            Some(Region::ThreadSourceViewer)
+        } else {
+            // The calendar's prompt and its settings are drawn over the Agent view.
+            self.calendar_region_over_agent()
         }
     }
 
@@ -94,6 +109,13 @@ impl Mail {
         let actionable_count = self.register_mail_and_navigation_commands(region, in_folder);
         self.register_calendar_compose_and_snippet_commands(in_folder, actionable_count);
         self.register_overlay_commands(ctx, in_folder, region);
+        // Last, so in the Agent view its keys win.
+        let composing = self.compose.focused().is_some();
+        // The view's prompt has an alert's keys only while nothing of the app's is over it:
+        // an alert that is has the same keys, and Enter must answer one of the two.
+        let prompt = self.agent_asking() && self.region_over_agent().is_none();
+        let keys = self.agent_keys(composing, prompt);
+        agent::register(&mut self.commands, keys);
     }
 
     fn register_settings_commands(&mut self, ctx: &egui::Context) {
@@ -370,8 +392,12 @@ impl Mail {
 #[cfg(test)]
 mod tests {
     use exo_commands::Region;
+    use exo_store::ListId;
 
-    use crate::{Clock, Mail, account, assets_dir, commands::Action, notice, settings};
+    use crate::{
+        Clock, Mail, account, agent, assets_dir, calendar, commands::Action, compose, notice,
+        search, settings,
+    };
 
     fn test_mail(tag: &str) -> (Mail, std::path::PathBuf) {
         let ctx = egui::Context::default();
@@ -431,6 +457,247 @@ mod tests {
         // First-run setup takes top priority over notices.
         mail.open_account_setup();
         assert_eq!(mail.resolve_region(), Region::AccountSetup);
+
+        mail.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gives `mail` AI that is on, with a `claude` in `dir` chosen that says it is signed in,
+    /// as `exo-ai`'s stand-ins do, and is never asked anything else: nothing is in the agent's
+    /// way.
+    fn with_claude_chosen(mail: &mut Mail, dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = dir.join("agent-home");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).expect("a folder");
+        let claude = bin.join(exo_ai::Tool::Claude.program());
+        let signed_in =
+            "#!/bin/sh\nif [ \"$1\" = auth ]; then\necho '{\"loggedIn\":true}'\nfi\nexit 0\n";
+        std::fs::write(&claude, signed_in).expect("the program is written");
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))
+            .expect("the program may be run");
+        let ai = exo_ai::Ai::load(exo_ai::Config {
+            state: dir.join("agent-state"),
+            home,
+            user: "maya".to_owned(),
+            folders: vec![bin],
+            keys: std::sync::Arc::new(exo_ai::MemoryKeys::default()),
+            endpoints: exo_ai::Endpoints::mock("http://127.0.0.1:1"),
+            runtime: mail.account.runtime().handle().clone(),
+            status_limit: std::time::Duration::from_secs(1),
+            ask_limit: std::time::Duration::from_secs(1),
+            changed: std::sync::Arc::new(|| {}),
+        });
+        ai.set_default(exo_ai::Choice::Tool(exo_ai::Tool::Claude));
+        ai.set_on(true);
+        mail.set_ai(Some(ai));
+        assert_eq!(mail.agent_gate(), None, "nothing is in the agent's way");
+    }
+
+    #[test]
+    fn while_the_agent_cannot_run_the_view_has_the_keyboard_and_no_box_does() {
+        let (mut mail, dir) = test_mail("agent-gated");
+        mail.welcome = None;
+        mail.first_run = crate::first_run::State::default();
+
+        // No AI settings on this Mac: the view says so, and has no box. The keyboard is the
+        // view's, where `1`, `2` and Escape are bound, and not a box's that isn't drawn.
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        assert!(mail.agent_gate().is_some());
+        assert_eq!(mail.resolve_region(), Region::Agent);
+        mail.run(Action::Agent(agent::Action::FocusInput), 0.0);
+        assert_eq!(mail.resolve_region(), Region::Agent, "there is no box");
+
+        // Once the agent can run, the box has it.
+        with_claude_chosen(&mut mail, &dir);
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+
+        mail.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_agent_view_has_the_keyboard_over_the_page_and_under_a_dialog() {
+        let (mut mail, dir) = test_mail("agent");
+        mail.welcome = None;
+        mail.first_run = crate::first_run::State::default();
+        with_claude_chosen(&mut mail, &dir);
+
+        // Opening it puts the keyboard in its input box, over a conversation open in Mail.
+        mail.open_thread("t1".into());
+        assert_eq!(mail.resolve_region(), Region::ThreadMessages);
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        assert!(mail.agent_open());
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+
+        // Escape in the box gives the keyboard to the view, and Enter or `/` takes it back.
+        mail.run(Action::Agent(agent::Action::LeaveInput), 0.0);
+        assert_eq!(mail.resolve_region(), Region::Agent);
+        mail.run(Action::Agent(agent::Action::FocusInput), 0.0);
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+
+        // Closing it leaves the conversation as it was.
+        mail.run(Action::Agent(agent::Action::Close), 0.0);
+        assert!(!mail.agent_open());
+        assert_eq!(mail.resolve_region(), Region::ThreadMessages);
+
+        // The week view opening in its place closes it, and it closes the week view when it
+        // opens.
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        mail.run(Action::Calendar(crate::calendar::Action::OpenWeek), 0.0);
+        assert!(!mail.agent_open());
+        assert_eq!(mail.resolve_region(), Region::SeeYourWeek);
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        assert_eq!(mail.calendar_week(), None);
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+
+        // Calendar Settings is drawn over it and has the keyboard, as it has over the week, and
+        // gives the keyboard back to the box.
+        mail.run(Action::Calendar(calendar::Action::OpenSettings), 0.0);
+        assert!(
+            mail.agent_open(),
+            "the view is still up under Calendar Settings"
+        );
+        assert_eq!(mail.resolve_region(), Region::Dialog);
+        mail.run(Action::Calendar(calendar::Action::CloseSettings), 0.0);
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+
+        // A settings dialog over it wins, and an alert over that.
+        mail.run(
+            Action::Settings(settings::Action::Open(settings::Dialog::Theme)),
+            0.0,
+        );
+        assert!(mail.agent_open(), "the view is still up under the dialog");
+        assert_eq!(mail.resolve_region(), mail.settings.dialog_region());
+        mail.notice = Some(notice::Notice::VersionInfo);
+        assert_eq!(mail.resolve_region(), Region::Alert);
+
+        mail.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_calendars_prompt_has_the_keyboard_over_the_agent_view_and_its_form_waits_under_it() {
+        let (mut mail, dir) = test_mail("agent-calendar");
+        mail.welcome = None;
+        mail.first_run = crate::first_run::State::default();
+        with_claude_chosen(&mut mail, &dir);
+
+        // A new event's form in the right pane has the keyboard.
+        mail.run(Action::Calendar(calendar::Action::Create), 0.0);
+        assert_eq!(mail.calendar_form(), Some(true));
+        assert_eq!(mail.resolve_region(), Region::CalendarCreate);
+
+        // The view covers the pane, so its box has the keyboard, and the form is kept under it.
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+        assert_eq!(mail.calendar_form(), Some(true));
+
+        // Saved without a title, the event asks for one in an alert over the view, and the
+        // alert has the keyboard.
+        mail.run(Action::Calendar(calendar::Action::Save), 0.0);
+        assert_eq!(mail.calendar_prompt(), Some("Almost there…"));
+        assert!(mail.agent_open(), "the view is still up under the alert");
+        assert_eq!(mail.resolve_region(), Region::Alert);
+        // Its OK gives the keyboard back to the box and closes nothing else.
+        mail.run(Action::Calendar(calendar::Action::Prompt(0)), 0.0);
+        assert_eq!(mail.calendar_prompt(), None);
+        assert!(mail.agent_open());
+        assert_eq!(mail.resolve_region(), Region::AgentInput);
+
+        // With the view closed the form is as it was, with the keyboard.
+        mail.run(Action::Agent(agent::Action::Close), 0.0);
+        assert_eq!(mail.calendar_form(), Some(true));
+        assert_eq!(mail.resolve_region(), Region::CalendarCreate);
+
+        mail.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_agent_view_is_busy_while_what_it_shows_is_still_to_read() {
+        /// Runs the view's reads, without drawing, until none is due or under way.
+        fn read(mail: &mut Mail) {
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while mail.agent_busy() {
+                mail.agent_tick();
+                mail.drain_ui_tasks();
+                assert!(
+                    std::time::Instant::now() < give_up,
+                    "gave up waiting for the view's reads"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        let (mut mail, dir) = test_mail("agent-busy");
+        mail.welcome = None;
+        mail.first_run = crate::first_run::State::default();
+        assert!(!mail.agent_busy(), "the view is closed");
+
+        // While the agent can't run nothing is read, so there is nothing to wait for.
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        assert!(mail.agent_gate().is_some(), "no AI settings on this Mac");
+        assert!(!mail.agent_busy(), "nothing is read behind a gate");
+
+        // Claude Code chosen and AI on: the list of chats is to be read.
+        with_claude_chosen(&mut mail, &dir);
+        assert!(mail.agent_busy(), "the list of chats is still to read");
+        read(&mut mail);
+        assert!(mail.agent_chats().is_empty(), "maya has no chats yet");
+
+        // A chat shown is read before the view is idle again. The store doesn't have this one,
+        // so it ends as a new chat.
+        let chat = exo_store::ChatId("4f8a1c2b9d3e7a60".to_owned());
+        mail.run(Action::Agent(agent::Action::Show(chat.clone())), 0.0);
+        assert!(mail.agent_busy(), "the chat is still to read");
+        read(&mut mail);
+        assert_eq!(mail.agent_title(), None);
+
+        // With the view closed nothing is read, and a chat left unread isn't waited for.
+        mail.run(Action::Agent(agent::Action::Show(chat)), 0.0);
+        mail.run(Action::Agent(agent::Action::Close), 0.0);
+        assert!(!mail.agent_busy(), "the view is closed again");
+
+        mail.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn going_somewhere_on_the_page_closes_the_agent_view_first() {
+        let (mut mail, dir) = test_mail("agent-leaves");
+        mail.welcome = None;
+        mail.first_run = crate::first_run::State::default();
+
+        // A list, search, a new message, the right pane's day and a new event are all on the
+        // page the view covers.
+        for action in [
+            Action::Go(ListId::Sent),
+            Action::Search(search::Action::Toggle),
+            Action::Compose(compose::Action::New),
+            Action::Calendar(calendar::Action::OpenDay),
+            Action::Calendar(calendar::Action::Create),
+        ] {
+            mail.run(Action::Agent(agent::Action::Open), 0.0);
+            assert!(mail.agent_open());
+            mail.run(action.clone(), 0.0);
+            assert!(!mail.agent_open(), "{action:?}");
+        }
+        assert_eq!(mail.list, ListId::Sent, "and it went there");
+        assert_eq!(mail.calendar_form(), Some(true), "and the form opened");
+
+        // What is drawn over the view, or changes nothing on the page, leaves it up.
+        mail.run(Action::Agent(agent::Action::Open), 0.0);
+        for action in [
+            Action::Calendar(calendar::Action::OpenSettings),
+            Action::Calendar(calendar::Action::CloseSettings),
+            Action::Calendar(calendar::Action::ToggleWeekends),
+            Action::Agent(agent::Action::NewChat),
+        ] {
+            mail.run(action.clone(), 0.0);
+            assert!(mail.agent_open(), "{action:?}");
+        }
 
         mail.discard();
         let _ = std::fs::remove_dir_all(&dir);

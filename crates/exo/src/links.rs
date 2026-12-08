@@ -6,12 +6,14 @@
 //! A path is the account (`/{email}`, its home), then a split (`/inbox/{slug}`, Other's
 //! `/inbox/other`), a label or folder (`/label/{slug}`), search (`/search/{query}`) or See Your
 //! Week (`/calendar/week/{YYYY-MM-DD}`); then the conversation open (`/thread/{id}`), and a list's
-//! filter (`?filters=unread`). Any other path, which no Exo link has, opens the account's home.
+//! filter (`?filters=unread`). The Agent view is `/agent`, or `/agent/{chat}` on one of its chats,
+//! and an event is `/calendar/event/{key}?day=YYYY-MM-DD`. Any other path, which no Exo link has,
+//! opens the account's home.
 
 use std::sync::LazyLock;
 
 use exo_commands::{Command, Commands, Hint};
-use exo_store::{Filter, Label, ListId, Settings};
+use exo_store::{ChatId, Filter, Label, ListId, Settings};
 use jiff::{ToSpan, civil::Date};
 use regex::Regex;
 
@@ -53,6 +55,12 @@ pub enum To {
     },
     /// See Your Week around a day, or else today.
     Week(Option<Date>),
+    /// The Agent view (`/agent`), on the chat with this id if it names one (`/agent/{chat}`).
+    Agent(Option<String>),
+    /// An event's details in the calendar (`/calendar/event/{key}`), on the day it says it is on
+    /// (`?day=YYYY-MM-DD`). An event's key can't be turned back into its day, so a link without
+    /// one is looked for around today.
+    Event { key: String, day: Option<Date> },
 }
 
 /// The list a path names.
@@ -158,8 +166,39 @@ fn place(segments: &[String], params: &str) -> Option<To> {
             let day = rest.first().and_then(|day| week_day(day));
             thread_rest(rest.get(1..).unwrap_or_default(), |_| To::Week(day))
         }
+        // An event's key is whatever the calendar made it, so only its length is checked here,
+        // and the calendar says so when it has no such event. A day that isn't one is left out:
+        // it is read by the week link's parser, and is a day its month has.
+        [calendar, event, key]
+            if calendar == "calendar"
+                && event == "event"
+                && !key.is_empty()
+                && key.len() <= MAX_EVENT_KEY =>
+        {
+            Some(To::Event {
+                key: key.clone(),
+                day: query_param(params, "day").and_then(|day| event_day(&day)),
+            })
+        }
+        [agent] if agent == "agent" => Some(To::Agent(None)),
+        // Anything that isn't a chat's id is the Agent view alone.
+        [agent, chat] if agent == "agent" => Some(To::Agent(
+            Some(chat.clone()).filter(|chat| is_chat_id(chat)),
+        )),
         rest => list(Slug::Home, rest),
     }
+}
+
+/// The longest event key a link may carry, in bytes. Keys are a calendar's id and an event's,
+/// far shorter than this.
+const MAX_EVENT_KEY: usize = 1024;
+
+/// Whether `text` has the shape of a chat's id ([`ChatId`]): 16 lower-case hex digits.
+fn is_chat_id(text: &str) -> bool {
+    text.len() == 16
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// `to` with the conversation `rest` opens (`/thread/{id}`), if that's all `rest` is.
@@ -189,20 +228,37 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
-/// A week link's day, `{year}-{month}-{day}`, where a month or day past its end runs into the
-/// next, as JavaScript's `Date` has it.
-fn week_day(text: &str) -> Option<Date> {
+/// The year, month and day a link writes a day with, `{year}-{month}-{day}`: a year of four
+/// digits (0000 to 9999) and a month and a day of one or two, as numbers. Nothing else is read
+/// as a day, so no link names a year with a sign or a fifth digit, or a time.
+fn day_parts(text: &str) -> Option<(i16, i64, i64)> {
     static DATE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(\d{4})-(\d{1,2})-(\d{1,2})$").expect("valid regex"));
     let parts = DATE.captures(text)?;
+    // A digit that isn't ASCII's is no number.
     let number = |at: usize| parts[at].parse::<i64>().ok();
     let year = i16::try_from(number(1)?).ok()?;
+    Some((year, number(2)?, number(3)?))
+}
+
+/// A week link's day, `{year}-{month}-{day}`, where a month or day past its end runs into the
+/// next, as JavaScript's `Date` has it.
+fn week_day(text: &str) -> Option<Date> {
+    let (year, month, day) = day_parts(text)?;
     Date::new(year, 1, 1)
         .ok()?
-        .checked_add((number(2)? - 1).months())
+        .checked_add((month - 1).months())
         .ok()?
-        .checked_add((number(3)? - 1).days())
+        .checked_add((day - 1).days())
         .ok()
+}
+
+/// An event link's day (`?day=`), written as a week link's is. It is a day the calendar has:
+/// Exo writes these links itself ([`event_url`]), so one that runs past its month's end isn't a
+/// day at all, and the event is looked for without it.
+fn event_day(text: &str) -> Option<Date> {
+    let (year, month, day) = day_parts(text)?;
+    Date::new(year, i8::try_from(month).ok()?, i8::try_from(day).ok()?).ok()
 }
 
 /// `segment` with its `%XX` escapes decoded. A malformed one stays.
@@ -211,9 +267,9 @@ fn decode(segment: &str) -> String {
         .unwrap_or_else(|_| segment.to_owned())
 }
 
-/// Where `route` is, as a link: the account, its list, search or week, the conversation open and
-/// a list's filter. `labels` and `settings` are the account's, and name its labels and splits. A
-/// label or split that's gone is the account's home.
+/// Where `route` is, as a link: the account, its list, search, week or Agent view, the
+/// conversation open and a list's filter. `labels` and `settings` are the account's, and name its
+/// labels and splits. A label or split that's gone is the account's home.
 pub(crate) fn url(route: &Route, labels: &[Label], settings: &Settings) -> String {
     let mut url = format!("{SCHEME}//{}", route.email);
     let mut filter = None;
@@ -224,6 +280,15 @@ pub(crate) fn url(route: &Route, labels: &[Label], settings: &Settings) -> Strin
             url.push_str(&encode_component(query.as_deref().unwrap_or_default()));
         }
         View::Snippets => url.push_str("/label/snippets"),
+        // The Agent view and its chat, without the list and conversation under it.
+        View::Agent(chat) => {
+            url.push_str("/agent");
+            if let Some(ChatId(chat)) = chat {
+                url.push('/');
+                url.push_str(&encode_component(chat));
+            }
+            return url;
+        }
         View::List => {
             if let Some(segment) = route
                 .list
@@ -250,6 +315,17 @@ pub(crate) fn url(route: &Route, labels: &[Label], settings: &Settings) -> Strin
         url.push_str(name);
     }
     url
+}
+
+/// The link to event `key` of `email`'s calendar, on `day`:
+/// `exo://{email}/calendar/event/{key}?day=YYYY-MM-DD`. The day goes with it because a key can't
+/// be turned back into one.
+pub fn event_url(email: &str, key: &str, day: Date) -> String {
+    format!(
+        "{SCHEME}//{email}/calendar/event/{}?day={}",
+        encode_component(key),
+        day.strftime("%Y-%m-%d")
+    )
 }
 
 /// `list`'s part of a path: none for home (Important, or the Inbox), `inbox/{slug}` for Other
@@ -328,6 +404,16 @@ impl crate::Mail {
             To::DeepLink { name, role } => self.open_deep_link(name, role.as_deref()),
             // Over whatever is up, a week link opens the week and does nothing else.
             To::Week(day) => self.calendar_open_week(day.unwrap_or_else(|| self.now.date())),
+            // Over whatever is up, as a week link is: the week on the event's day, and its details.
+            To::Event { key, day } => self.calendar_open_event_link(key, *day),
+            // The Agent view over the list and conversation that are up, on the chat it names.
+            To::Agent(chat) => {
+                let route = Route {
+                    view: View::Agent(chat.clone().map(ChatId)),
+                    ..self.route()
+                };
+                self.go_to_route(&route);
+            }
             To::Search { query, thread } => {
                 let view = View::Search(Some(query.clone()).filter(|query| !query.is_empty()));
                 let route = Route {
@@ -581,6 +667,167 @@ mod tests {
             link(MAYA, To::home()),
             "teams"
         );
+    }
+
+    #[test]
+    fn an_agent_link_names_its_chat() {
+        let (labels, settings) = account();
+        let agent = |chat: Option<&str>| {
+            route(
+                ListId::Important,
+                Some("19a1"),
+                View::Agent(chat.map(|chat| ChatId(chat.to_owned()))),
+                Some(Filter::Unread),
+            )
+        };
+        // Both ways, with the chat and without. The conversation under the view is left out.
+        for (chat, link_text) in [
+            (
+                Some("7f3a9c2e41d05b68"),
+                "exo://maya@brightmoor.co/agent/7f3a9c2e41d05b68",
+            ),
+            (None, "exo://maya@brightmoor.co/agent"),
+        ] {
+            assert_eq!(url(&agent(chat), &labels, &settings), link_text);
+            assert_eq!(
+                parse(link_text),
+                link(MAYA, To::Agent(chat.map(str::to_owned)))
+            );
+        }
+        assert_eq!(
+            parse("exo://agent"),
+            link(None, To::Agent(None)),
+            "no address: the account on screen's"
+        );
+        // What isn't a chat's id is the view alone, whatever it is.
+        for not_an_id in [
+            "7F3A9C2E41D05B68",
+            "7f3a9c2e41d05b6",
+            "7f3a9c2e41d05b680",
+            "7f3a9c2e41d05b6g",
+            "..%2F..%2Fsettings",
+            "\u{17f}f3a9c2e41d05b68",
+        ] {
+            assert_eq!(
+                parse(&format!("exo://maya@brightmoor.co/agent/{not_an_id}")),
+                link(MAYA, To::Agent(None)),
+                "{not_an_id}"
+            );
+        }
+        assert_eq!(
+            parse("exo://maya@brightmoor.co/agent/7f3a9c2e41d05b68/thread/19a1"),
+            link(MAYA, To::home()),
+            "a path Exo doesn't read"
+        );
+    }
+
+    #[test]
+    fn an_event_link_carries_its_day() {
+        let day = Date::new(2026, 12, 8).expect("a day");
+        let written =
+            "exo://maya@brightmoor.co/calendar/event/maya%40brightmoor.co_4k2j9?day=2026-12-08";
+        assert_eq!(
+            parse(written),
+            link(
+                MAYA,
+                To::Event {
+                    key: "maya@brightmoor.co_4k2j9".into(),
+                    day: Some(day),
+                }
+            )
+        );
+        assert_eq!(
+            event_url("maya@brightmoor.co", "maya@brightmoor.co_4k2j9", day),
+            written
+        );
+        // A key with a path's own characters in it, as Outlook's have, reads back whole.
+        let outlook = "AAMkAGI2/TG93+AAA=_1765180800000";
+        assert_eq!(
+            parse(&event_url("maya@brightmoor.co", outlook, day)),
+            link(
+                MAYA,
+                To::Event {
+                    key: outlook.into(),
+                    day: Some(day),
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn an_event_link_without_a_day_still_parses() {
+        let event = |day: Option<Date>| To::Event {
+            key: "maya@brightmoor.co_4k2j9".into(),
+            day,
+        };
+        assert_eq!(
+            parse("exo://maya@brightmoor.co/calendar/event/maya%40brightmoor.co_4k2j9"),
+            link(MAYA, event(None))
+        );
+        // A day that isn't one is left out, and the event is looked for.
+        for day in ["soon", "2026-13-45", ""] {
+            assert_eq!(
+                parse(&format!(
+                    "exo://maya@brightmoor.co/calendar/event/maya%40brightmoor.co_4k2j9?day={day}"
+                )),
+                link(MAYA, event(None)),
+                "{day:?}"
+            );
+        }
+        assert_eq!(
+            parse("exo://maya@brightmoor.co/calendar/event"),
+            link(MAYA, To::home()),
+            "no key: a path Exo doesn't read"
+        );
+        let long = "k".repeat(MAX_EVENT_KEY + 1);
+        assert_eq!(
+            parse(&format!("exo://maya@brightmoor.co/calendar/event/{long}")),
+            link(MAYA, To::home()),
+            "a key no calendar would make"
+        );
+    }
+
+    #[test]
+    fn an_event_links_day_is_written_as_a_weeks_is_and_is_a_real_day() {
+        let parsed = |day: &str| {
+            parse(&format!(
+                "exo://maya@brightmoor.co/calendar/event/maya%40brightmoor.co_4k2j9?day={day}"
+            ))
+        };
+        let event = |day: Option<Date>| {
+            link(
+                MAYA,
+                To::Event {
+                    key: "maya@brightmoor.co_4k2j9".into(),
+                    day,
+                },
+            )
+        };
+        // A month and a day of one digit, as a week link takes them, and the first year.
+        assert_eq!(parsed("2026-12-8"), event(Date::new(2026, 12, 8).ok()));
+        assert_eq!(parsed("2026-2-03"), event(Date::new(2026, 2, 3).ok()));
+        assert_eq!(parsed("0001-01-01"), event(Date::new(1, 1, 1).ok()));
+        // A year before year 0 or past 9999, another way of writing a day, a time after it,
+        // digits that aren't ASCII's, and a day its month doesn't have: each is left out, and
+        // the event is looked for.
+        for day in [
+            "-002026-12-08",
+            "-2026-12-08",
+            "%2B002026-12-08",
+            "12026-12-08",
+            "20261208",
+            "2026-342",
+            "2026-W50-2",
+            "2026-12-08T09:00",
+            "2026-12-08T09:00:00Z",
+            "2026-12-08%20",
+            "\u{662}\u{660}\u{662}\u{666}-12-08",
+            "2026-02-30",
+            "2026-00-10",
+            "2026-12-00",
+        ] {
+            assert_eq!(parsed(day), event(None), "{day:?}");
+        }
     }
 
     #[test]

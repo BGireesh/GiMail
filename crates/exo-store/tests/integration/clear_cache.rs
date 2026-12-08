@@ -1,16 +1,16 @@
 //! Clearing an account's cache (Clear Cache and Restart). Its database is made again and its
 //! mail downloaded again. When the old file still reads, the store keeps what Gmail doesn't have:
-//! the settings, drafts, held sends, queued changes, reminders, unsubscribes to retry and the
-//! calendar's queued changes.
+//! the settings, drafts, held sends, queued changes, reminders, unsubscribes to retry, the
+//! calendar's queued changes, the notes and the agent's chats.
 
 use crate::support;
 
 use std::path::{Path, PathBuf};
 
 use exo_store::{
-    Address, CalendarChange, ContactList, Draft, DraftAction, DraftRecord, Error, ListId, Mutation,
-    NoteChange, NoteFile, ProviderContact, ProviderContacts, SaveNote, Settings, Store, Theme,
-    Unusable,
+    Address, CalendarChange, ChatRole, ChatState, ContactList, Draft, DraftAction, DraftRecord,
+    Error, ListId, Mutation, NewChatMessage, NoteChange, NoteFile, ProviderContact,
+    ProviderContacts, SaveNote, Settings, Store, Theme, Unusable,
 };
 use jiff::Timestamp;
 use support::{ACCOUNT, Harness};
@@ -387,6 +387,98 @@ async fn contacts_are_kept_until_the_cache_is_cleared() {
     );
 }
 
+/// The agent's chats are the user's own and the mail server has no copy, so they are kept: each
+/// chat, its messages and their steps. An answer that was running reads as stopped afterwards.
+#[tokio::test]
+async fn chats_survive_clear_cache() {
+    let harness = Harness::synced().await;
+    let started: Timestamp = "2026-12-06T09:30:00Z".parse().expect("a time");
+    let chat = harness
+        .store
+        .create_chat("Renewals to answer", started)
+        .await
+        .expect("creates");
+    let asked = harness
+        .store
+        .add_chat_message(
+            &chat.id,
+            NewChatMessage {
+                role: ChatRole::User,
+                text: "are there renewal emails I haven't responded to?".into(),
+                context: Vec::new(),
+                state: ChatState::Done,
+            },
+            started,
+        )
+        .await
+        .expect("adds")
+        .expect("the chat is there");
+    let running = harness
+        .store
+        .add_chat_message(
+            &chat.id,
+            NewChatMessage {
+                role: ChatRole::Assistant,
+                text: "Three renewals are".into(),
+                context: Vec::new(),
+                state: ChatState::Running,
+            },
+            started,
+        )
+        .await
+        .expect("adds")
+        .expect("the chat is there");
+    let search = serde_json::json!({"query": "renewal"});
+    harness
+        .store
+        .start_chat_step(&running.id, "search_mail", &search)
+        .await
+        .expect("starts");
+    let Harness {
+        server, dir, store, ..
+    } = harness;
+    drop(store);
+
+    Store::clear_cache(dir.path(), ACCOUNT)
+        .await
+        .expect("clears");
+    let store = support::open(&server, dir.path()).await;
+    assert_eq!(
+        store.chats().await.expect("lists"),
+        std::slice::from_ref(&chat)
+    );
+    let messages = store
+        .chat_messages(&chat.id)
+        .await
+        .expect("reads")
+        .expect("the chat is there");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0], asked, "the question, word for word");
+    assert_eq!(
+        (messages[1].state, messages[1].text.as_str()),
+        (ChatState::Stopped, "Three renewals are"),
+        "the answer the restart cut off, as far as it got"
+    );
+    assert_eq!(
+        messages[1]
+            .steps
+            .iter()
+            .map(|step| (step.number, step.tool.as_str(), &step.arguments))
+            .collect::<Vec<_>>(),
+        [(1, "search_mail", &search)],
+        "and its steps"
+    );
+    assert!(
+        store
+            .list(&ListId::Inbox, None, 50)
+            .await
+            .expect("lists")
+            .threads
+            .is_empty(),
+        "the mail itself is gone"
+    );
+}
+
 /// Every table is either kept by Clear Cache and Restart (`db::KEPT_TABLES`, and `kv`'s own
 /// records) or one Gmail fills again. A new table fails this until it's one or the other.
 #[tokio::test]
@@ -403,6 +495,9 @@ async fn every_table_is_kept_or_refilled() {
         .expect("reads");
     tables.sort();
     let kept = [
+        "agent_chats",
+        "agent_messages",
+        "agent_steps",
         "bulk_actions",
         "calendar_changes",
         "drafts",

@@ -3,6 +3,7 @@
 pub mod account;
 pub mod accounts;
 pub mod achievements;
+mod agent;
 mod app;
 mod attachment_files;
 mod avatar_cache;
@@ -305,6 +306,8 @@ pub struct Mail {
     search_cursor: Option<String>,
     /// The calendar's day view.
     calendar: calendar::Calendar,
+    /// The Agent view: whether it's up, and the chat it shows.
+    agent: agent::Agent,
     /// The filter narrowing the list.
     filter: Option<exo_store::Filter>,
     /// Each list's last filter, which it opens with again.
@@ -427,6 +430,7 @@ impl Mail {
             search_rows_from: None,
             search_cursor: None,
             calendar: calendar::Calendar::default(),
+            agent: agent::Agent::default(),
             filter: None,
             last_filters: std::collections::HashMap::new(),
             ui_tasks,

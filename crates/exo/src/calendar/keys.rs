@@ -19,6 +19,18 @@ const MAIL: &[Region] = &[
 ];
 /// Where the week view's keys work.
 const WEEK: &[Region] = &[Region::SeeYourWeek, Region::SeeYourWeekSidebar];
+/// Where `3` opens the Agent view: wherever `2` opens the week ([`MAIL`]), and the week view
+/// itself ([`WEEK`]).
+pub(crate) const MAIL_AND_WEEK: &[Region] = &[
+    Region::ThreadList,
+    Region::ThreadMessagesHeader,
+    Region::ThreadMessages,
+    Region::ThreadMessageCalendarInvite,
+    Region::ActionPane,
+    Region::ThreadListHeader,
+    Region::SeeYourWeek,
+    Region::SeeYourWeekSidebar,
+];
 /// Where the event form's keys work.
 const FORM: &[Region] = &[Region::CalendarCreate];
 /// Where an alert's keys work.
@@ -1000,4 +1012,20 @@ fn register_week(commands: &mut Commands<AppAction>, details: bool) {
             .keys(["0", "mod+shift+0", "1", "esc"])
             .regions(WEEK),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_works_wherever_two_and_the_week_s_keys_do() {
+        let both: Vec<Region> = MAIL.iter().chain(WEEK).copied().collect();
+        assert_eq!(MAIL_AND_WEEK, both.as_slice());
+        // And nowhere a key types: the Agent view's own input box, a draft, the search bar.
+        assert!(
+            MAIL_AND_WEEK.iter().all(|region| !region.is_text_input()),
+            "{MAIL_AND_WEEK:?}"
+        );
+    }
 }

@@ -499,6 +499,112 @@ pub(crate) struct NoteDraftRow {
     pub updated_at: jiff::Timestamp,
 }
 
+/// One of the agent's chats ([`crate::chats`]). Not provider truth: the mail server has no copy.
+#[derive(toasty::Model)]
+#[table = "agent_chats"]
+pub(crate) struct AgentChatRow {
+    /// 16 lower-case hex digits.
+    #[key]
+    pub id: String,
+    /// The user's own words: its first question cut short, or what they renamed it.
+    pub title: String,
+    pub created_at: jiff::Timestamp,
+    /// When a message was last added to it, or an answer last finished.
+    pub updated_at: jiff::Timestamp,
+}
+
+/// Shows the id, the times and how long the title is, as [`crate::Chat`] does.
+impl std::fmt::Debug for AgentChatRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentChatRow")
+            .field("id", &self.id)
+            .field("title", &crate::chats::characters(&self.title))
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// One message of a chat: the user's question, or the agent's answer as far as it has got.
+#[derive(toasty::Model)]
+#[table = "agent_messages"]
+pub(crate) struct AgentMessageRow {
+    /// 16 lower-case hex digits.
+    #[key]
+    pub id: String,
+    #[index]
+    pub chat_id: String,
+    /// Its number within the chat, from 1.
+    pub number: u32,
+    /// `user` or `assistant`.
+    pub role: String,
+    pub text: String,
+    /// The ids of the threads the user was looking at when they sent it.
+    #[column(type = text)]
+    pub context: Json<Vec<String>>,
+    /// `done`, `running`, `stopped`, `failed` or `step_limit`.
+    pub state: String,
+    /// Why the run failed, when it did.
+    pub note: Option<String>,
+    /// For a running answer, the session of the store that is running it (a number the store
+    /// makes each time it opens). A running answer with another session's number was cut off by
+    /// a quit, and reads as stopped.
+    pub session: Option<i64>,
+    pub created_at: jiff::Timestamp,
+}
+
+/// Shows who it is from, where it stands and how long each part is, and none of its words.
+impl std::fmt::Debug for AgentMessageRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentMessageRow")
+            .field("id", &self.id)
+            .field("chat_id", &self.chat_id)
+            .field("number", &self.number)
+            .field("role", &self.role)
+            .field("text", &crate::chats::characters(&self.text))
+            .field("context", &format_args!("{} threads", self.context.0.len()))
+            .field("state", &self.state)
+            .field("note", &self.note.as_deref().map(crate::chats::characters))
+            .field("session", &self.session.is_some())
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// One tool call the agent made for a message.
+#[derive(toasty::Model)]
+#[table = "agent_steps"]
+#[key(message_id, number)]
+pub(crate) struct AgentStepRow {
+    pub message_id: String,
+    /// Its number within the message, from 1.
+    pub number: u32,
+    /// The tool's name.
+    pub tool: String,
+    /// What the tool was called with.
+    #[column(type = text)]
+    pub arguments: Json<serde_json::Value>,
+    /// How the call ended: JSON `null` while it runs, and for one that never finished.
+    #[column(type = text)]
+    pub outcome: Json<Option<crate::StepOutcome>>,
+}
+
+/// Shows the step's number and how long its tool's name and arguments are, and whether it ended.
+impl std::fmt::Debug for AgentStepRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentStepRow")
+            .field("message_id", &self.message_id)
+            .field("number", &self.number)
+            .field("tool", &crate::chats::characters(&self.tool))
+            .field(
+                "arguments",
+                &format_args!("{} bytes", self.arguments.0.to_string().len()),
+            )
+            .field("outcome", &self.outcome.0)
+            .finish()
+    }
+}
+
 /// Where sync has read the provider's changes up to, one row per scope
 /// ([`crate::provider::Cursors`]).
 #[derive(Debug, toasty::Model)]
@@ -583,9 +689,9 @@ pub(crate) async fn clear(path: &Path) -> Result<()> {
 
 /// What Clear Cache and Restart copies from the old database, which is what Gmail doesn't have: the
 /// settings, the drafts (held and scheduled sends among them), the queued changes, the reminders'
-/// schedule, the calendar's queued changes, the bulk actions' log and the notes.
+/// schedule, the calendar's queued changes, the bulk actions' log, the notes and the agent's chats.
 /// `every_table_is_kept_or_refilled` in `tests/clear_cache.rs` lists the rest.
-const KEPT_TABLES: [&str; 11] = [
+const KEPT_TABLES: [&str; 14] = [
     "settings",
     "drafts",
     "outbox",
@@ -597,6 +703,9 @@ const KEPT_TABLES: [&str; 11] = [
     "note_versions",
     "note_files",
     "note_drafts",
+    "agent_chats",
+    "agent_messages",
+    "agent_steps",
 ];
 /// The `kv` entries kept with them, Exo's own records: which held sends gave their reminder, and
 /// the unsubscribes still to retry.

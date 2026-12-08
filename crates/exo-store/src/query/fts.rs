@@ -90,6 +90,29 @@ pub(super) fn compile(tree: &Node, labels: &LabelIndex, me: &[String]) -> Fts {
     let defaults = default_exclusions(tree);
     let mut fts = Fts::default();
     let mut terms: Vec<Term> = Vec::new();
+    // Alternatives are read as all required below, with one exception: a query that is nothing
+    // but `rfc822msgid:` terms joined by OR, which is how a set of known messages is asked for
+    // (the Agent view's `Open all`). No thread has every one of them, so read as required they
+    // find nothing, though each is in the index. They are one expression, any of which may hold.
+    if let Some(ids) = message_id_alternatives(tree) {
+        let any: Vec<String> = ids
+            .iter()
+            .map(|token| {
+                let value = if token.quoted {
+                    fts5_prefix_or_phrase(token.value())
+                } else {
+                    fts5_value(token.value())
+                };
+                format!("rfc822msgid : {value}")
+            })
+            .collect();
+        for token in &defaults {
+            fts_token(token, labels, me, &mut terms, &mut fts);
+        }
+        fts.matches.insert(0, (false, full_table_match(terms)));
+        fts.matches.push((false, format!("({})", any.join(" OR "))));
+        return fts;
+    }
     for token in tokens.into_iter().chain(&defaults) {
         fts_token(token, labels, me, &mut terms, &mut fts);
     }
@@ -113,6 +136,39 @@ pub(super) fn compile(tree: &Node, labels: &LabelIndex, me: &[String]) -> Fts {
     }
     fts.matches.insert(0, (false, full_table_match(terms)));
     fts
+}
+
+/// The `rfc822msgid:` terms of a query that is two or more of them joined by OR and nothing
+/// else: none negated, none empty, in no group that is. `None` for every other query.
+fn message_id_alternatives(tree: &Node) -> Option<Vec<&Token>> {
+    let mut node = tree;
+    // A group of one is what it holds.
+    loop {
+        match node {
+            Node::And(children, false) if children.len() == 1 => node = &children[0],
+            _ => break,
+        }
+    }
+    let Node::Or(children, false) = node else {
+        return None;
+    };
+    if children.len() < 2 {
+        return None;
+    }
+    children
+        .iter()
+        .map(|child| match child {
+            Node::Leaf(token)
+                if token.kind == Kind::Header
+                    && token.field == "rfc822msgid"
+                    && !token.negated
+                    && !token.value().is_empty() =>
+            {
+                Some(token)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The leaves of `tree`, empty text aside.

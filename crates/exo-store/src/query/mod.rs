@@ -516,8 +516,9 @@ impl SearchQuery {
 
     /// The local index lookup for this query. It reads every token as if they were all joined by
     /// AND, so an `OR` query only finds threads that match both sides locally, and Gmail's results
-    /// add the rest. It leaves out Trash and Spam unless the query names them or `in:all`, and
-    /// Snippets unless the query names them.
+    /// add the rest. The one exception is a query that is nothing but `rfc822msgid:` terms joined
+    /// by `OR`, which finds the thread of each of those messages. It leaves out Trash and Spam
+    /// unless the query names them or `in:all`, and Snippets unless the query names them.
     pub(crate) fn fts(&self, labels: &LabelIndex, me: &[String]) -> Fts {
         fts::compile(&self.tree, labels, me)
     }
@@ -931,6 +932,65 @@ mod tests {
             fts("isread:YES hasattachment:TRUE isflagged:YES").matches[0].1,
             "meta:attachment NOT labels:UNREAD AND labels:STARRED NOT labels:TRASH NOT labels:SPAM NOT labels:SH_SNIPPETS"
         );
+    }
+
+    #[test]
+    fn message_ids_joined_by_or_are_looked_up_as_alternatives() {
+        const REST: &str = "meta:thread NOT labels:TRASH NOT labels:SPAM NOT labels:SH_SNIPPETS";
+        // What the Agent view's `Open all` searches for: no thread has both.
+        let both = fts(
+            "rfc822msgid:renewal-1214@figma.com OR rfc822msgid:CAF3k9-lease@mail.ortizproperty.com",
+        );
+        assert_eq!(
+            both.matches,
+            [
+                (false, REST.to_owned()),
+                (
+                    false,
+                    "(rfc822msgid : \"renewal-1214@figma.com\" OR rfc822msgid : \"CAF3k9-lease@mail.ortizproperty.com\")"
+                        .to_owned()
+                )
+            ]
+        );
+        assert!(both.words.is_empty() && both.loose.is_none() && both.notes.is_empty());
+        // Three, in angle brackets, with one that is a single word.
+        let three = fts("rfc822msgid:<a1@figma.com> or rfc822msgid:b2 OR rfc822msgid:<c3@x.co>");
+        assert_eq!(
+            three.matches[1].1,
+            "(rfc822msgid : \"a1@figma.com\" OR rfc822msgid : b2 OR rfc822msgid : \"c3@x.co\")"
+        );
+        // Whatever a Message-ID holds stays inside one FTS5 string.
+        assert_eq!(
+            fts("rfc822msgid:NEAR OR rfc822msgid:or@x.co").matches[1].1,
+            "(rfc822msgid : \"NEAR\" OR rfc822msgid : \"or@x.co\")"
+        );
+        // One Message-ID alone is as it was, and so is anything that isn't only Message-IDs:
+        // every term is still required.
+        assert_eq!(
+            fts("rfc822msgid:renewal-1214@figma.com").matches,
+            [
+                (false, REST.to_owned()),
+                (false, "rfc822msgid : \"renewal-1214@figma.com\"".to_owned())
+            ]
+        );
+        for mixed in [
+            "rfc822msgid:a1@figma.com OR budget",
+            "rfc822msgid:a1@figma.com OR from:lena",
+            "rfc822msgid:a1@figma.com OR -rfc822msgid:b2@figma.com",
+            "-(rfc822msgid:a1@figma.com OR rfc822msgid:b2@figma.com)",
+            "in:trash (rfc822msgid:a1@figma.com OR rfc822msgid:b2@figma.com)",
+            "subject:a1 OR subject:b2",
+        ] {
+            let read = fts(mixed);
+            assert!(
+                read.matches.iter().all(|(_, expression)| {
+                    !expression.contains("rfc822msgid : \"a1@figma.com\" OR")
+                        && !expression.starts_with("(rfc822msgid")
+                }),
+                "{mixed}: {:?}",
+                read.matches
+            );
+        }
     }
 
     #[test]

@@ -82,7 +82,7 @@ impl History {
 }
 
 /// Whether `visited` was opened from `place`: a conversation from its list or search, search or
-/// the week from anywhere else.
+/// the week or the agent from anywhere else.
 fn opened(visited: &Route, place: &Route) -> bool {
     let conversation = visited.thread.is_some()
         && place.thread.is_none()
@@ -94,6 +94,7 @@ fn opened(visited: &Route, place: &Route) -> bool {
     conversation
         || over(|view| matches!(view, View::Search(_)))
         || over(|view| matches!(view, View::Week(_)))
+        || over(|view| matches!(view, View::Agent(_)))
 }
 
 /// Which way a key goes: ⌘[ and ⌘← back, ⌘] and ⌘→ forward, with ⌘ alone.

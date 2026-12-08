@@ -18,9 +18,14 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 
 /// The most a program may print to standard output, in bytes. More fails the run.
 pub const MAX_ANSWER: usize = 1 << 20;
+
+/// The longest line [`stream`] passes on, in bytes without its line end. A longer one fails the
+/// run.
+pub const MAX_LINE: usize = 4 << 20;
 
 /// The most of a program's standard error that is kept, in bytes: its end. What came before is
 /// read and thrown away, and never fails the run. Codex repeats the whole request there before
@@ -286,6 +291,150 @@ pub async fn run_unless(
     })
 }
 
+/// A new empty folder for one program to run in, as [`run_unless`] makes its own: in the system's
+/// temporary folder, named `exo-ai-` and six random characters, and only this user can open it.
+/// Dropping what this returns removes the folder and all in it.
+pub fn folder() -> Result<tempfile::TempDir, RunError> {
+    tempfile::Builder::new()
+        .prefix("exo-ai-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(RunError::Start)
+}
+
+/// Runs `program` in `dir`, a folder from [`folder`], with only `env`'s three variables, in its
+/// own process group, and sends each whole line it prints to standard output to `lines` as it
+/// arrives, without its line end. Empty lines are left out, and what it printed last is sent
+/// also when no line end follows it. A line over [`MAX_LINE`] is [`RunError::TooMuch`].
+///
+/// It has no time limit of its own: the caller ends the run by dropping the future, which kills
+/// the group, as too long a line does. `stopped` is what it is for [`run_unless`]. The
+/// [`Output`]'s `stdout` is empty, since the lines went to `lines`. Every line is sent before
+/// this returns.
+///
+/// Once the program has exited, whatever is left of its group is killed and its output is read
+/// for at most [`GRACE`] more, as [`run`] does.
+pub async fn stream(
+    program: Program,
+    env: &Env,
+    dir: tempfile::TempDir,
+    stopped: &AtomicBool,
+    lines: mpsc::Sender<Vec<u8>>,
+) -> Result<Output, RunError> {
+    let mut command = Command::new(&program.path);
+    command
+        .args(&program.args)
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", &env.home)
+        .env("USER", &env.user)
+        .env("PATH", &env.path)
+        .stdin(if program.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    let (mut child, mut group) = Group::start(&mut command, dir.path(), stopped)?;
+
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // What is read lives out here, so it is still there when the reading is given up on.
+    let mut complained = Vec::new();
+
+    let status = {
+        let feed = async {
+            if let (Some(mut pipe), Some(text)) = (stdin, program.stdin.as_deref()) {
+                // A program that exits without reading closes the pipe. That isn't a failure.
+                let _ = pipe.write_all(text.as_bytes()).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let reads = async {
+            tokio::try_join!(
+                read_lines(stdout, &lines),
+                read_error(stderr, &mut complained)
+            )
+            .map(|((), ())| ())
+        };
+        tokio::pin!(feed, reads);
+
+        // The program is fed and read while it runs, so it never waits on a full pipe.
+        let mut fed = false;
+        let mut read = false;
+        let status = loop {
+            tokio::select! {
+                status = child.wait() => break status.map_err(RunError::Wait)?,
+                () = &mut feed, if !fed => fed = true,
+                ended = &mut reads, if !read => {
+                    ended?;
+                    read = true;
+                }
+            }
+        };
+
+        // Anything the program left running in its group still holds the pipes open. Kill it
+        // now, while the group's number can't have been given to another program.
+        group.kill();
+        // Past the grace, what was read so far is what the program printed.
+        if !read && let Ok(ended) = tokio::time::timeout(GRACE, &mut reads).await {
+            ended?;
+        }
+        status
+    };
+
+    Ok(Output {
+        code: status.code(),
+        stdout: Vec::new(),
+        stderr: complained,
+        dir,
+    })
+}
+
+/// Reads standard output to its end and sends each line with anything on it to `lines`, without
+/// its line end. A line over [`MAX_LINE`] stops the read. Nobody listening to `lines` any more
+/// doesn't: the output is still read, so the program never waits on a full pipe.
+async fn read_lines(
+    pipe: Option<impl AsyncRead + Unpin>,
+    lines: &mpsc::Sender<Vec<u8>>,
+) -> Result<(), RunError> {
+    let Some(mut pipe) = pipe else {
+        return Ok(());
+    };
+    let mut chunk = vec![0u8; CHUNK];
+    let mut line = Vec::new();
+    loop {
+        // A pipe that can't be read has nothing more to give.
+        let count = pipe.read(&mut chunk).await.unwrap_or(0);
+        if count == 0 {
+            if !line.is_empty() {
+                let _ = lines.send(line).await;
+            }
+            return Ok(());
+        }
+        let mut rest = &chunk[..count];
+        while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+            if line.len() + end > MAX_LINE {
+                return Err(RunError::TooMuch);
+            }
+            line.extend_from_slice(&rest[..end]);
+            let whole = std::mem::take(&mut line);
+            if !whole.is_empty() {
+                let _ = lines.send(whole).await;
+            }
+            rest = &rest[end + 1..];
+        }
+        if line.len() + rest.len() > MAX_LINE {
+            return Err(RunError::TooMuch);
+        }
+        line.extend_from_slice(rest);
+    }
+}
+
 /// Reads standard output into `all` to its end. More than [`MAX_ANSWER`] stops the read without
 /// keeping the part that went over.
 async fn read_answer(
@@ -436,6 +585,63 @@ mod tests {
             !shown.contains("maya") && !shown.contains("thursday"),
             "{shown}"
         );
+    }
+
+    /// The lines `read_lines` sends of `printed`, and how the read ended.
+    async fn lines_of(printed: &[u8]) -> (Vec<Vec<u8>>, Result<(), RunError>) {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let reading = async {
+            let ended = read_lines(Some(printed), &sender).await;
+            drop(sender);
+            ended
+        };
+        let listening = async {
+            let mut lines = Vec::new();
+            while let Some(line) = receiver.recv().await {
+                lines.push(line);
+            }
+            lines
+        };
+        let (ended, lines) = tokio::join!(reading, listening);
+        (lines, ended)
+    }
+
+    #[tokio::test]
+    async fn each_line_printed_is_sent_whole_and_without_its_end() {
+        let printed = b"{\"type\":\"system\"}\n\n{\"type\":\"result\"}\n{\"type\":\"cut";
+        let (lines, ended) = lines_of(printed).await;
+        assert!(ended.is_ok());
+        assert_eq!(
+            lines,
+            [
+                b"{\"type\":\"system\"}".to_vec(),
+                b"{\"type\":\"result\"}".to_vec(),
+                b"{\"type\":\"cut".to_vec(),
+            ]
+        );
+
+        // A line longer than one read is still one line.
+        let long = vec![b'e'; 5 * CHUNK + 7];
+        let mut printed = long.clone();
+        printed.extend_from_slice(b"\nYour plan renews Dec 14\n");
+        let (lines, ended) = lines_of(&printed).await;
+        assert!(ended.is_ok());
+        assert_eq!(lines, [long, b"Your plan renews Dec 14".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_line_over_the_limit_is_too_much() {
+        let mut printed = b"Your plan renews Dec 14\n".to_vec();
+        printed.extend_from_slice(&vec![b'e'; MAX_LINE]);
+        let (lines, ended) = lines_of(&printed).await;
+        assert!(ended.is_ok(), "a line of exactly the limit is passed on");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].len(), MAX_LINE);
+
+        printed.push(b'e');
+        let (lines, ended) = lines_of(&printed).await;
+        assert!(matches!(ended, Err(RunError::TooMuch)), "{ended:?}");
+        assert_eq!(lines, [b"Your plan renews Dec 14".to_vec()]);
     }
 
     /// What `read_error` keeps of `printed`.

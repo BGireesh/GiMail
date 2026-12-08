@@ -3,6 +3,7 @@
 mod support;
 
 mod achievements;
+mod agent;
 mod attachments;
 mod autocorrect;
 mod bulk;

@@ -542,6 +542,8 @@ Outputs (sha256, file: glyph, axes, where its ink goes in the viewBox, color):
       badge FILL=0 wght=400 opsz=20, into 0.5 0.5 9.35 10, #0067ab
   855e11af6cec2380faad0e856ca59edc7962367132bd104cf117aab4ef3d6f3f  legacy/DEPRECATED_zoom.svg
       videocam FILL=1 wght=400 opsz=20, into 0 0 16 16, #0b5cff
+  1121809882a83a7c02df131fda7feed4b7082d893fbe0ba00da8fcd08a367bfc  legacy/agentApp.svg
+      drawn, into 0 0 14 12, #fff
   6226e952f1fb3cf68e5270c616fddb029c18936b79e55929a08ad62bb25baaaf  legacy/avatar.svg
       person FILL=1 wght=700 opsz=20, into 6.44 7.98 49.56 56, #fff
   e663b567eb3399aa7278bb1c646b083b5af04be9bfed563aa1846c7224028cf7  legacy/close.svg

@@ -29,6 +29,7 @@ mod brands;
 mod bulk;
 mod bulk_log;
 mod calendar;
+mod chats;
 mod connection;
 mod contacts;
 mod db;
@@ -61,6 +62,7 @@ mod text;
 mod truth;
 mod unsubscribes;
 mod view;
+mod waiting;
 
 pub use address_book::ScoredContact;
 pub use brands::{BrandCheck, BrandRecord};
@@ -78,6 +80,9 @@ pub use calendar::outbox::{
 };
 pub use calendar::provider::CalendarRemote;
 pub use calendar::recurrence::{End as RecurrenceEnd, Frequency, Nth, Recurrence};
+pub use chats::{
+    Chat, ChatId, ChatMessage, ChatRole, ChatState, ChatStep, NewChatMessage, StepOutcome,
+};
 pub use connection::{Connection, Debounce, Outage};
 pub use contacts::{ContactList, PhotoMetadata, ProviderContact, ProviderContacts};
 pub use drafts::{
@@ -127,3 +132,4 @@ pub use store::{Options, Remote, Store};
 pub use sync::{Arrival, RECENT_THREADS, SyncProgress, SyncReport};
 pub use text::{IndexText, TextSource};
 pub use unsubscribes::PendingUnsubscribe;
+pub use waiting::{Waiting, WaitingPage, WaitingQuery, WaitingThread};

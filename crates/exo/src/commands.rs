@@ -293,6 +293,8 @@ pub enum Action {
     RestoreNote(String),
     /// `Rebuild Notes Folder`: write every thread's notes to the notes folder again.
     RebuildNotesFolder,
+    /// Something the Agent view does (`crate::agent`).
+    Agent(crate::agent::Action),
 }
 
 /// Declarative specification for a static shortcut or palette command.
