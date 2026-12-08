@@ -5,7 +5,7 @@
 //! A chat has messages, numbered from 1 in the order they were added, and an assistant's message
 //! has the steps (tool calls) that led to it. They are in the tables `agent_chats`,
 //! `agent_messages` and `agent_steps`, which Clear Cache and Restart keeps and signing out
-//! deletes with the store.
+//! deletes with the store. What the agent did or proposed in a chat is in [`crate::acts`].
 //!
 //! None of the writes here ticks [`Store::changes`], so the mail list doesn't load again for a
 //! chat. A write to a message or step whose chat was deleted changes nothing, so a run that is
@@ -28,7 +28,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use toasty::Json;
 
-use crate::db::{self, AgentChatRow, AgentMessageRow, AgentStepRow};
+use crate::db::{self, AgentActRow, AgentChatRow, AgentMessageRow, AgentStepRow};
 use crate::error::Result;
 use crate::ids::ThreadId;
 use crate::store::Store;
@@ -325,8 +325,9 @@ impl Store {
         write.commit().await
     }
 
-    /// Deletes chat `id` with its messages and their steps, all at once. What a run still going
-    /// writes to it afterwards changes nothing. Deleting a chat that isn't there does nothing.
+    /// Deletes chat `id` with its messages, their steps and its acts
+    /// ([`chat_acts`](Self::chat_acts)), all at once. What a run still going writes to it
+    /// afterwards changes nothing. Deleting a chat that isn't there does nothing.
     ///
     /// # Errors
     /// On database failures.
@@ -345,6 +346,10 @@ impl Store {
                 .await?;
         }
         AgentMessageRow::filter(AgentMessageRow::fields().chat_id().eq(id.0.as_str()))
+            .delete()
+            .exec(write.exec())
+            .await?;
+        AgentActRow::filter(AgentActRow::fields().chat_id().eq(id.0.as_str()))
             .delete()
             .exec(write.exec())
             .await?;
@@ -690,7 +695,7 @@ impl Store {
 }
 
 /// The number after the highest of `numbers`, from 1.
-fn next(numbers: &[u32]) -> u32 {
+pub(crate) fn next(numbers: &[u32]) -> u32 {
     numbers
         .iter()
         .max()
@@ -702,8 +707,8 @@ pub(crate) fn new_session() -> i64 {
     i64::from_ne_bytes(random())
 }
 
-/// A new id for a chat or a message: 16 lower-case hex digits.
-fn new_id() -> String {
+/// A new id for a chat, a message or an act: 16 lower-case hex digits.
+pub(crate) fn new_id() -> String {
     format!("{:016x}", u64::from_ne_bytes(random()))
 }
 

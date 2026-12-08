@@ -605,6 +605,56 @@ impl std::fmt::Debug for AgentStepRow {
     }
 }
 
+/// One thing the agent did, or proposed for the user to decide on ([`crate::acts`]). Not
+/// provider truth: the mail server has no copy.
+#[derive(toasty::Model)]
+#[table = "agent_acts"]
+pub(crate) struct AgentActRow {
+    /// 16 lower-case hex digits.
+    #[key]
+    pub id: String,
+    #[index]
+    pub chat_id: String,
+    /// The answer that made it.
+    pub message_id: String,
+    /// Its number within the chat, from 1.
+    pub number: u32,
+    /// What it does, like `star` or `send`.
+    pub kind: String,
+    /// `doing`, `done`, `undone`, `proposed`, `approved`, `declined` or `failed`.
+    pub state: String,
+    /// What it changed or would change, and what its card shows.
+    #[column(type = text)]
+    pub payload: Json<serde_json::Value>,
+    /// What is said on its card: how it ended, or why it failed.
+    pub note: Option<String>,
+    pub created_at: jiff::Timestamp,
+    /// When its state last moved: when it was undone, approved, declined or failed.
+    pub decided_at: Option<jiff::Timestamp>,
+}
+
+/// Shows where it stands and how long each part is, and none of its words, as [`crate::Act`]
+/// does.
+impl std::fmt::Debug for AgentActRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentActRow")
+            .field("id", &self.id)
+            .field("chat_id", &self.chat_id)
+            .field("message_id", &self.message_id)
+            .field("number", &self.number)
+            .field("kind", &crate::chats::characters(&self.kind))
+            .field("state", &self.state)
+            .field(
+                "payload",
+                &format_args!("{} bytes", self.payload.0.to_string().len()),
+            )
+            .field("note", &self.note.as_deref().map(crate::chats::characters))
+            .field("created_at", &self.created_at)
+            .field("decided_at", &self.decided_at)
+            .finish()
+    }
+}
+
 /// Where sync has read the provider's changes up to, one row per scope
 /// ([`crate::provider::Cursors`]).
 #[derive(Debug, toasty::Model)]
@@ -689,9 +739,10 @@ pub(crate) async fn clear(path: &Path) -> Result<()> {
 
 /// What Clear Cache and Restart copies from the old database, which is what Gmail doesn't have: the
 /// settings, the drafts (held and scheduled sends among them), the queued changes, the reminders'
-/// schedule, the calendar's queued changes, the bulk actions' log, the notes and the agent's chats.
+/// schedule, the calendar's queued changes, the bulk actions' log, the notes, and the agent's
+/// chats and acts.
 /// `every_table_is_kept_or_refilled` in `tests/clear_cache.rs` lists the rest.
-const KEPT_TABLES: [&str; 14] = [
+const KEPT_TABLES: [&str; 15] = [
     "settings",
     "drafts",
     "outbox",
@@ -706,6 +757,7 @@ const KEPT_TABLES: [&str; 14] = [
     "agent_chats",
     "agent_messages",
     "agent_steps",
+    "agent_acts",
 ];
 /// The `kv` entries kept with them, Exo's own records: which held sends gave their reminder, and
 /// the unsubscribes still to retry.

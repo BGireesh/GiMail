@@ -152,6 +152,11 @@ static FILES: &[MigrationFile] = &[
         "0016_agent_chats.sql",
         include_str!("../migrations/0016_agent_chats.sql"),
     ),
+    MigrationFile::new(
+        0x1063_9d3e_840e_bab5,
+        "0017_agent_acts.sql",
+        include_str!("../migrations/0017_agent_acts.sql"),
+    ),
 ];
 
 /// Brings `db`, the file at `path`, to this build's schema.
@@ -233,9 +238,9 @@ mod tests {
     use super::*;
     use crate::calendar::serde_compat::Compat;
     use crate::db::{
-        self, AgentChatRow, AgentMessageRow, AgentStepRow, CalendarChangeRow, CalendarRow,
-        EventRow, NoteDraftRow, NoteFileRow, NoteRow, NoteThreadRow, NoteVersionRow, ReminderRow,
-        query_i64,
+        self, AgentActRow, AgentChatRow, AgentMessageRow, AgentStepRow, CalendarChangeRow,
+        CalendarRow, EventRow, NoteDraftRow, NoteFileRow, NoteRow, NoteThreadRow, NoteVersionRow,
+        ReminderRow, query_i64,
     };
     use crate::{CalendarProviderKind, Options, Settings, Store, SyncReport, Theme};
 
@@ -838,6 +843,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_agent_acts_migration_starts_empty() {
+        let dir = TempDir::new("migrate-agent-acts");
+        let mut db = upgraded_fixture(&dir.0).await;
+        assert_eq!(
+            query_i64(&mut db, "SELECT count(*) FROM agent_acts")
+                .await
+                .expect("the table is there"),
+            0,
+            "the agent had changed and proposed nothing before"
+        );
+        assert!(
+            AgentActRow::all()
+                .exec(&mut db)
+                .await
+                .expect("reads")
+                .is_empty(),
+            "and the model reads the table"
+        );
+    }
+
+    #[tokio::test]
     async fn the_calendar_changes_migration_starts_empty_and_keeps_what_is_queued() {
         let dir = TempDir::new("migrate-calendar-changes");
         let path = fixture(&dir.0);
@@ -1187,6 +1213,7 @@ mod tests {
                 "0014_note_threads_gone.sql",
                 "0015_guest_cache.sql",
                 "0016_agent_chats.sql",
+                "0017_agent_acts.sql",
                 "9002_extra.sql"
             ]
         );
@@ -1231,6 +1258,7 @@ mod tests {
                 "0014_note_threads_gone.sql",
                 "0015_guest_cache.sql",
                 "0016_agent_chats.sql",
+                "0017_agent_acts.sql",
                 "9002_extra.sql",
                 "9003_remind_at.sql"
             ]

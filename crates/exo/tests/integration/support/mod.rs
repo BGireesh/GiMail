@@ -6,6 +6,7 @@
     reason = "each test binary uses a different part of the fixture"
 )]
 
+pub mod agent;
 pub mod ai;
 pub mod device;
 pub mod logged;
