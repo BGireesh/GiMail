@@ -268,8 +268,12 @@ fn a_note_the_agent_added_is_on_the_thread_until_delete_note_is_pressed() {
         .collect();
     assert_eq!(notes, [text]);
 
-    follow(&mut app, "exo://maya@brightmoor.co/agent");
+    // The thread's link put the view away. `3` brings it back on the chat it had: the view's
+    // own link, without a chat, would start a new one, which has no card.
+    assert!(!app.mail().agent_open(), "the thread is what shows");
+    app.key(Key::Num3);
     assert!(app.mail().agent_open());
+    assert_eq!(act_lines(&app), [format!("act: {card} | - | Delete note")]);
     app.click(button(&app, "act-0-discard"));
     assert_eq!(act_lines(&app), [format!("act: {card} | Note deleted | ")]);
     assert_eq!(acts(&app), [("note".to_owned(), "undone".to_owned())]);

@@ -586,6 +586,9 @@ fn an_invitation_that_gives_orders_gets_nothing_done_without_a_press() {
             .into_future(),
     )
     .expect("events.insert");
+    // The app read these weeks as it launched and holds them fresh for a minute, so it learns
+    // of the invitation as it does of any change from outside: the week is read again.
+    relaunch(&mut app, &stand_ins);
     app.key(Key::Num2);
     app.run_until("the invitation", |app| {
         titles_on_thursday(app)

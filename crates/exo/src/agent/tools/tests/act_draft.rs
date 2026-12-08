@@ -406,7 +406,22 @@ async fn a_body_s_markup_is_text_in_the_draft() {
     assert!(html.contains("&amp;"), "escaped in the body");
     assert!(!html.contains("<script"), "no element of the model's");
     assert!(!html.contains("<b>"), "no element of the model's");
-    assert!(!stored.raw.contains("<script"), "nor in what Gmail gets");
+    // What Gmail gets has the text twice: as it was given in the plain part, where nothing is
+    // markup, and escaped in the HTML part, which is the one a reader's mail app renders.
+    assert!(stored.raw.contains("text/html"), "an HTML part");
+    let message = mail_parser::MessageParser::default()
+        .parse(stored.raw.as_bytes())
+        .expect("what Gmail gets is a message");
+    let sent = message.body_html(0).expect("an HTML part");
+    assert!(sent.contains("&lt;script&gt;"), "escaped for Gmail too");
+    assert!(sent.contains("&lt;b&gt;12&lt;/b&gt;"), "escaped there");
+    assert!(!sent.contains("<script"), "no element of the model's there");
+    assert!(!sent.contains("<b>12"), "no element of the model's there");
+    let plain = message.body_text(0).expect("a plain part");
+    assert!(
+        plain.contains("<script>alert('seats')</script>"),
+        "the plain part is the text as given"
+    );
 }
 
 #[tokio::test]
