@@ -1,0 +1,6 @@
+(version 1)
+(deny default)
+(allow file-read* (subpath "/System") (subpath "/usr/share"))
+(allow sysctl-read)
+(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient" "AppleParavirtDeviceUserClient" "AGXDeviceUserClient"))
+(allow mach-lookup (global-name "com.apple.MTLCompilerService"))

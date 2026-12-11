@@ -38,7 +38,7 @@
 
 **Files:**
 - Create: `crates/exo-attach/Cargo.toml`, `crates/exo-attach/src/lib.rs`
-- Modify: root `Cargo.toml` (workspace deps `zip` with `deflate` only, `quick-xml`, `objc2-pdf-kit`, `objc2-vision` at the versions and features the spike reported), `crates/exo/Cargo.toml` (depend on `exo-attach`, `objc2-pdf-kit`, `objc2-vision`)
+- Modify: root `Cargo.toml` (workspace deps `zip` with `deflate` only, `quick-xml`, `objc2-pdf-kit = "0.3"`, `objc2-vision = "0.3"`, and the `objc2-foundation` features listed in Task 3), `crates/exo/Cargo.toml` (depend on `exo-attach`, `objc2-pdf-kit`, `objc2-vision`)
 
 **Produces (in `lib.rs`, used by every later task, exactly these names):**
 
@@ -149,7 +149,21 @@ Parent: `judge` first (a refusal never starts a helper); then a `tokio::sync::Se
 
 Child (`helper_main`): read all of stdin (at most `MAX_FILE`), `setrlimit` RLIMIT_AS 1 GB and RLIMIT_CPU 20 s, `sandbox_init(profile.sb)`; exit 70 if it fails (never read unlocked). Then `judge` again, and: PDF via PDFKit from data (empty-password unlock tried once; still locked = `Locked`), page text in order up to `MOST_PAGES`, a page with no text goes to Vision up to `MOST_RECOGNISED`, the rest `Skipped`; Image via Vision (accurate, language correction on); everything else `read_plain`. Write each chunk as it is made and flush.
 
-The profile is the spike's final profile, verbatim (see the spike report in task 020's log). If the spike found Vision cannot run locked, `apple.rs` has no Vision path: images and textless pages are `Skipped { why: "Email doesn't read pictures of text yet" }` (spec Decision 6).
+**From the spike (2026-12-11, cloud Mac, both PDFKit and Vision worked locked; all three escapes failed):**
+- The profile is `docs/superpowers/plans/2026-12-11-agent-attachments-profile.sb`, verbatim, copied to `profile.sb`:
+  deny default; read only `/System` and `/usr/share`; `sysctl-read`; the IOSurface and GPU user clients
+  (`IOSurfaceRootUserClient`, `AppleParavirtDeviceUserClient`, `AGXDeviceUserClient`); `mach-lookup` of
+  `com.apple.MTLCompilerService`. No network, no home or user files, no writes.
+- Call `CFBundleGetMainBundle()` and `CFBundleGetInfoDictionary()` before `sandbox_init`, or PDFKit crashes.
+- Crates: `objc2-pdf-kit = "0.3"` and `objc2-vision = "0.3"` (0.3.2, default features); `objc2-foundation` needs the
+  features `NSArray, NSData, NSDictionary, NSString, NSError, NSObject, NSValue, NSEnumerator`.
+- Vision returns no lines, with no error, when the sandbox blocks it. So the helper first recognises a built-in
+  probe image (a few words drawn at start-up); if that gives nothing, images are reported
+  `Skipped { why: "Email couldn't run text recognition" }`, never "no text".
+- An image with an alpha channel gave no lines even unlocked: flatten onto white before Vision.
+- `AGXDeviceUserClient` (real Apple Silicon GPU) was not exercised (the cloud Mac is a VM): the live run on
+  Gireesh's Mac must read one image before the PR.
+Measured: a 2-page PDF in about 4 ms, one page image in about 0.8 s, locked.
 
 - [ ] **Step 1: Failing tests** (`crates/exo/src/attachment_reader/tests.rs`, run on the cloud Mac): `a_pdf_is_read_page_by_page` (a 3-page PDF made in the test with `NSAttributedString` → PDF via `NSPrintOperation`/`CGPDFContext`), `a_picture_of_text_is_read` (render "Total due 4,820.00" into a PNG with CoreGraphics in the test; skip with a note if Vision is out), `the_helper_has_no_network_and_no_files` (with the env var `EXO_READER_ESCAPE_TEST=1`, honoured only under `cfg(debug_assertions)`, the helper after lockdown tries to connect to 1.1.1.1:443, to read a file the test wrote in its own temp folder, and to write `/tmp/exo-escape`; it reports each outcome as a JSON line and all three must be failures), `a_slow_file_returns_what_was_read` (debug-only env var makes the helper sleep after page 1; limit 2 s → `TookTooLong` with 1 chunk), `garbage_on_stdin_is_refused_not_crashed`, `two_reads_at_most_run_at_once`.
 - [ ] **Step 2:** Run; expect failures.
