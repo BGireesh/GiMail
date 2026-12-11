@@ -118,8 +118,15 @@ fn acts(app: &Fixture) -> Vec<(String, String)> {
 /// Runs the app until the chat's act cards are `lines`: a press is carried out over several
 /// frames, and its card says how it ended on the last of them.
 fn wait_for_cards(app: &mut Fixture, lines: &[&str]) {
+    // What the cards said on the way is printed, so a wait that gives up shows what it saw.
+    let mut seen = Vec::new();
     app.run_until("the card to say how the press ended", |app| {
-        act_lines(app) == lines
+        let now = act_lines(app);
+        if now != seen {
+            eprintln!("cards: {now:?}");
+            seen.clone_from(&now);
+        }
+        now == lines
     });
 }
 
