@@ -52,18 +52,14 @@ impl crate::Mail {
                 },
             )
             .collect();
-        let sort_key = |calendar: &ListedCalendar| {
-            (
-                calendar.account != own_key,
-                calendar.account_email.to_lowercase(),
-                calendar.account.to_lowercase(),
+        listed.sort_by_key(|(primary, calendar)| {
+            list_order(
+                own_key,
+                &calendar.account,
+                &calendar.account_email,
+                *primary,
+                &calendar.name,
             )
-        };
-        listed.sort_by(|(a_primary, a), (b_primary, b)| {
-            sort_key(a)
-                .cmp(&sort_key(b))
-                .then(b_primary.cmp(a_primary))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         listed.into_iter().map(|(_, calendar)| calendar).collect()
     }
@@ -302,6 +298,26 @@ fn next_unused<'a>(calendars: impl Iterator<Item = &'a CalendarSetting> + Clone)
     CalendarColor::picker()
         .min_by_key(|color| used(*color))
         .unwrap_or(CalendarColor::BLUE)
+}
+
+/// Where a calendar comes in the list of calendars, as what sorts before what: the calendars of
+/// the mail account (`own_key`) first, then each other calendar account's by its address
+/// (`email`) and its key (`account`), each account's `primary` calendar before its others and
+/// those by `name`.
+pub(super) fn list_order(
+    own_key: &str,
+    account: &str,
+    email: &str,
+    primary: bool,
+    name: &str,
+) -> (bool, String, String, bool, String) {
+    (
+        account != own_key,
+        email.to_lowercase(),
+        account.to_lowercase(),
+        !primary,
+        name.to_lowercase(),
+    )
 }
 
 /// The canonical calendar account key that owns calendar `id`, falling back to `fallback`.

@@ -14,7 +14,7 @@ use super::{
 use crate::{account::Event, commands};
 
 /// How long a send is held for undo.
-const HOLD: SignedDuration = SignedDuration::from_secs(20);
+pub(super) const HOLD: SignedDuration = SignedDuration::from_secs(20);
 /// Hovering the toast holds the send this much longer…
 const HOVER_HOLD: SignedDuration = SignedDuration::from_secs(30);
 /// …asked for at most this often.
@@ -240,7 +240,10 @@ pub(super) fn adopted(message: &MessageDetail, thread: &ThreadDetail) -> Open {
 
 /// The quoted body of `message`, which is the `<body>` contents and attributes of its render,
 /// sanitized, or its raw HTML sanitized when it hasn't been rendered.
-fn quoted_body(message: &MessageDetail, facts: Option<&crate::body::Facts>) -> factory::QuotedBody {
+pub(super) fn quoted_body(
+    message: &MessageDetail,
+    facts: Option<&crate::body::Facts>,
+) -> factory::QuotedBody {
     match facts {
         Some(facts) => factory::QuotedBody {
             inner_html: body_inner(&facts.html),

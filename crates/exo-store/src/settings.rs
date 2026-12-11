@@ -1099,6 +1099,10 @@ pub struct DeviceSettings {
     /// The full calendar shows a single day (its Day view) rather than its week.
     #[serde(skip_serializing_if = "is_false")]
     pub calendar_day_view: bool,
+    /// `agentMayAct`: the agent may change mail and calendar on this device. Unset is off, so
+    /// the agent only reads until the user says otherwise.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent_may_act: bool,
 }
 
 impl Document for DeviceSettings {
@@ -1248,6 +1252,34 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({ "newSettingNotification": "2023-06-13-salespackUI", "disableNotifications": true, "localSendsCount": 6, "firstCheckedEscape": 1_795_000_000_000_i64, "splashPending": true })
+        );
+    }
+
+    #[test]
+    fn the_agent_only_reads_until_the_device_says_it_may_act() {
+        let unset: DeviceSettings =
+            serde_json::from_value(serde_json::json!({ "splashPending": true })).expect("parses");
+        assert!(!unset.agent_may_act, "a document without it is read only");
+        assert!(
+            !DeviceSettings::default().agent_may_act,
+            "and so is a new one"
+        );
+        assert_eq!(
+            serde_json::to_value(DeviceSettings::default())
+                .expect("serializes")
+                .get("agentMayAct"),
+            None,
+            "off is not written"
+        );
+        let on = DeviceSettings {
+            agent_may_act: true,
+            ..DeviceSettings::default()
+        };
+        let json = serde_json::to_value(&on).expect("serializes");
+        assert_eq!(json["agentMayAct"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<DeviceSettings>(json).expect("parses"),
+            on
         );
     }
 

@@ -18,6 +18,12 @@
 //! An answer may be a megabyte. Its text is laid out once and kept ([`Texts`]), in pieces of at
 //! most a few thousand characters ([`split`]), and only the pieces in view are painted.
 //!
+//! The card of something the agent did or proposed is drawn by `act_cards`. One that asks for
+//! a yes cuts nothing: its title and each of its lines are wrapped here, as its preview is
+//! ([`act_heights`]), and can be selected as the rest of the transcript's text can. A line
+//! that wraps hangs, each row after its first further right ([`hung`]), so that no row of it
+//! reads as a line of its own. The line that says where an act stands is wrapped on every card.
+//!
 //! Everything that takes a click is recorded by a name, for tests ([`State::buttons`],
 //! [`State::cards`], [`State::links`]).
 
@@ -32,11 +38,13 @@ use egui::{
     UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
 };
 use exo_store::{Chat, ChatId};
-use exo_ui::{Family, Font, TextStyle};
+use exo_ui::{Family, Font, SliderColors, SwitchRow, TextStyle};
 use jiff::Zoned;
 
 use super::{
-    Action, cards,
+    Action, act_cards,
+    acts::ActCard,
+    cards,
     chat::{MAX_QUESTION, SUGGESTIONS, Shown},
     chats_list,
     input::{self, Input},
@@ -69,9 +77,9 @@ const BUBBLE_Y: f32 = 9.0;
 const PIECE: usize = 4_000;
 /// A small button's height, its sides, and where its text starts under its top
 /// (the week view's small secondary button).
-const BUTTON_HEIGHT: f32 = 30.0;
-const BUTTON_PADDING: f32 = 10.0;
-const BUTTON_TEXT_TOP: f32 = 6.0;
+pub(super) const BUTTON_HEIGHT: f32 = 30.0;
+pub(super) const BUTTON_PADDING: f32 = 10.0;
+pub(super) const BUTTON_TEXT_TOP: f32 = 6.0;
 /// A small button's plus: its side, where it starts, and the gap after it.
 const PLUS: f32 = 16.0;
 const PLUS_LEFT: f32 = 8.0;
@@ -102,7 +110,7 @@ const QUESTION: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 14.0, 2
 /// A note under an answer, a question's chip, and `Open all`: 12px/18px.
 const NOTE: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 12.0, 18.0);
 /// A small button's text: 12px/18px.
-const BUTTON: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 12.0, 18.0);
+pub(super) const BUTTON: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 12.0, 18.0);
 /// A suggested prompt: 14px/20px.
 const PROMPT: TextStyle = TextStyle::new(Font::new(Family::Sans, 400), 14.0, 20.0);
 /// The empty chat's heading.
@@ -112,6 +120,15 @@ const WELCOME: TextStyle = TextStyle::new(Font::new(Family::Sans, 600), 20.0, 28
 const NEW_CHAT: &str = "New chat";
 /// A narrow window's button for the list of chats.
 const CHATS: &str = "Chats";
+/// What the header's switch says: it is on while the agent can only look.
+const READ_ONLY: &str = "Read only";
+/// Between the switch's words and its pill.
+const SWITCH_GAP: f32 = 8.0;
+/// The switch's pill: a neutral grey off, and the accent on.
+const SWITCH: SliderColors = SliderColors {
+    off: Color32::from_rgb(0x73, 0x71, 0x6d),
+    on: Color32::from_rgb(0x71, 0x4c, 0xb6),
+};
 /// What typed with the transcript holding the keyboard stays the view's own key, and isn't
 /// typed into the box: `1` closes the view, `2` goes on to the week, and `/` only moves the
 /// keyboard to the box.
@@ -174,6 +191,8 @@ pub(super) struct Frame<'a> {
     pub now: &'a Zoned,
     /// The frame's time, for the spinner.
     pub time: f64,
+    /// Whether the agent may act on this device: the header's `Read only` switch is off.
+    pub may_act: bool,
 }
 
 /// What the view keeps between frames.
@@ -245,12 +264,16 @@ impl State {
         self.hovered = None;
     }
 
-    /// The transcript's text as it is laid out, a piece to a string, in no order (for tests).
+    /// The transcript's text as it is laid out, a text to a string, in no order (for tests):
+    /// an answer, a question, a note, a preview, a card's line. The pieces a text was laid out
+    /// in are one after another, so a line that wraps and hangs is whole here, as it is read.
     pub(super) fn laid_out(&self) -> Vec<String> {
         let laid = self.texts.laid.values();
-        laid.flat_map(|laid| &laid.pieces)
-            .map(|piece| piece.galley.text().to_owned())
-            .collect()
+        laid.map(|laid| {
+            let pieces = laid.pieces.iter();
+            pieces.map(|piece| piece.galley.text()).collect()
+        })
+        .collect()
     }
 }
 
@@ -310,6 +333,14 @@ enum Kind {
     Question,
     /// A note.
     Note,
+    /// The preview on an act's card.
+    Preview,
+    /// The title of an act's card that asks for a yes, wrapped.
+    ActTitle,
+    /// A line of an act's card that asks for a yes, wrapped, its later rows hanging.
+    ActLine,
+    /// The line of an act's card that says where the act stands, wrapped.
+    ActStatus,
 }
 
 /// The transcript's text, laid out for one width and one theme, and kept from frame to frame.
@@ -380,6 +411,198 @@ impl Texts {
         laid.used = true;
         laid
     }
+
+    /// The layout of `line`, a line of an act's card that asks for a yes, in `color`, `width`
+    /// wide: wrapped over as many rows as it needs, each after the first hanging ([`hung`]).
+    fn hanging(&mut self, ctx: &egui::Context, line: &str, color: Color32, width: f32) -> &Laid {
+        let key = (Kind::ActLine, self.hasher.hash_one(line), line.len());
+        let laid = self
+            .laid
+            .entry(key)
+            .or_insert_with(|| hung(ctx, line, cards::LINE, color, width));
+        laid.used = true;
+        laid
+    }
+
+    /// The layout of the preview `text` on an act's card, in `color`, `width` wide: plain
+    /// text, with no marks read in it and no links. With `whole`, all of it: what a proposal
+    /// would send or change is shown as it is, never cut. Otherwise at most
+    /// [`act_cards::PREVIEW_LINES`] lines, the last of which ends in `…` when there is more,
+    /// and no more of the text is laid out than those lines can show.
+    fn preview(
+        &mut self,
+        ctx: &egui::Context,
+        text: &str,
+        whole: bool,
+        color: Color32,
+        width: f32,
+    ) -> &Laid {
+        let key = (
+            Kind::Preview,
+            self.hasher.hash_one((text, whole)),
+            text.len(),
+        );
+        let laid = self.laid.entry(key).or_insert_with(|| {
+            let style = act_cards::PREVIEW;
+            let (lines, most) = if whole {
+                (usize::MAX, usize::MAX)
+            } else {
+                (act_cards::PREVIEW_LINES, PIECE)
+            };
+            let (start, more) = head(text, lines, most);
+            let mut job = LayoutJob::default();
+            job.append(start, 0.0, style.format(color));
+            if more {
+                // A line past the last one that fits, so that the last one ends in `…`.
+                job.append("\n…", 0.0, style.format(color));
+            }
+            job.wrap.max_width = width;
+            if !whole {
+                job.wrap.max_rows = act_cards::PREVIEW_LINES;
+                job.wrap.overflow_character = Some('…');
+            }
+            let mut laid = Laid::default();
+            laid.push(ctx, job, style, 0.0, None, Vec::new());
+            laid
+        });
+        laid.used = true;
+        laid
+    }
+}
+
+/// `line` laid out in `style` and `color`, `width` wide, as a line of a card that asks for a
+/// yes: wrapped over as many rows as it needs, each row after the first starting
+/// [`act_cards::HANG`] further right than the first.
+///
+/// What a line says may be a mail's, and a line that wraps must not end in a row that reads as
+/// another line: a subject long enough to push `To: someone@else` onto a row of its own. So the
+/// first row is one piece, laid out without wrapping, which makes it one row whatever it holds,
+/// and all that follows it is laid out narrower and placed further right. Only a line's first
+/// row starts at the card's left. That holds for a line with a line's end inside it as well:
+/// what follows the end hangs as what follows a wrap does.
+fn hung(ctx: &egui::Context, line: &str, style: TextStyle, color: Color32, width: f32) -> Laid {
+    let job = |text: &str, wide: f32| {
+        let mut job = LayoutJob::default();
+        job.append(text, 0.0, style.format(color));
+        job.wrap.max_width = wide;
+        job
+    };
+    let mut laid = Laid::default();
+    // Where the first row ends when the line is wrapped as wide as the card allows. Only the
+    // start of a long line is laid out to find it: a row holds far less than a piece.
+    let start = split(line, PIECE).first().copied().unwrap_or_default();
+    let first = exo_ui::layout(ctx, job(start, width));
+    let fits = first.rows.len() <= 1 && start.len() == line.len();
+    if fits {
+        laid.push(ctx, job(line, width), style, 0.0, None, Vec::new());
+        return laid;
+    }
+    let on_first = first
+        .rows
+        .first()
+        .map_or(0, |row| row.char_count_excluding_newline().0);
+    // At least one character, so that every line comes to its end, unless the line begins by
+    // ending a row: then its first row is empty.
+    let on_first = if line.starts_with('\n') {
+        0
+    } else {
+        on_first.max(1)
+    };
+    let cut = line
+        .char_indices()
+        .nth(on_first)
+        .map_or(line.len(), |(at, _)| at);
+    let (head, rest) = line.split_at(cut);
+    // The first row, which never wraps: it is as wide as it was found to be, or a row.
+    laid.push(ctx, job(head, f32::INFINITY), style, 0.0, None, Vec::new());
+    // What ended the first row, if the line has a line's end in it, is not drawn twice.
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    let narrower = (width - act_cards::HANG).max(1.0);
+    for part in split(rest, PIECE) {
+        if part.is_empty() {
+            continue;
+        }
+        let part = job(part, narrower);
+        laid.push(ctx, part, style, act_cards::HANG, None, Vec::new());
+    }
+    laid
+}
+
+/// How tall the parts of an act's card that hold text are, in a card `width` wide.
+#[derive(Clone, Copy)]
+struct ActHeights {
+    /// The title and the lines together.
+    head: f32,
+    /// The preview's text, when the card has a preview.
+    body: Option<f32>,
+    /// The line that says where the act stands, when the card has one.
+    status: Option<f32>,
+}
+
+impl ActHeights {
+    /// Where the parts of `card` are, with its buttons drawn or held back (`buttons`).
+    fn place(self, card: &ActCard, buttons: bool) -> act_cards::Parts {
+        act_cards::place(card, self.head, self.body, self.status, buttons)
+    }
+}
+
+/// How tall the title and the lines of `card` are together, how tall its preview's text is
+/// when it has one, and how tall the line that says where the act stands is when it has one,
+/// in a card `width` wide.
+///
+/// A card that asks for a yes shows all it has: its title and each of its lines are laid out
+/// here, wrapped over as many rows as they need and kept in `texts` as the preview is, each
+/// line hanging ([`hung`]), and the preview is whole. On any other card the title and each line
+/// are one row, cut where they are painted, and the preview is its first lines. The line that
+/// says where the act stands is wrapped on every card. Each is painted from the layout that is
+/// measured here.
+fn act_heights(texts: &mut Texts, ctx: &egui::Context, card: &ActCard, width: f32) -> ActHeights {
+    let palette = exo_ui::palette(ctx);
+    let whole = card.asks();
+    let room = act_cards::line_width(width);
+    let head = if whole {
+        let title = palette.text_base_default;
+        let mut tall = texts
+            .plain(ctx, Kind::ActTitle, &card.title, cards::NAME, title, room)
+            .height;
+        for line in &card.lines {
+            tall += texts
+                .hanging(ctx, line, palette.text_base_subdued, room)
+                .height;
+        }
+        tall
+    } else {
+        act_cards::head(card)
+    };
+    let inner = act_cards::text_width(width);
+    let body = card.body.as_deref().map(|body| {
+        texts
+            .preview(ctx, body, whole, palette.text_base_default, inner)
+            .height
+    });
+    let status = card.status.as_deref().map(|status| {
+        let ink = palette.text_base_subdued;
+        texts
+            .plain(ctx, Kind::ActStatus, status, cards::LINE, ink, room)
+            .height
+    });
+    ActHeights { head, body, status }
+}
+
+/// The start of `text`: its first `lines` lines, or its first `most` characters when that is
+/// less. Returns it and whether `text` has more, the white space at its end aside.
+fn head(text: &str, lines: usize, most: usize) -> (&str, bool) {
+    let text = text.trim_end();
+    let by_lines = text
+        .match_indices('\n')
+        .nth(lines.saturating_sub(1))
+        .map_or(text.len(), |(at, _)| at);
+    let by_characters = text
+        .char_indices()
+        .nth(most)
+        .map_or(text.len(), |(at, _)| at);
+    let end = by_lines.min(by_characters);
+    (&text[..end], end < text.len())
 }
 
 impl Laid {
@@ -615,7 +838,7 @@ fn answer(ctx: &egui::Context, blocks: &[Block], width: f32) -> Laid {
 }
 
 /// A small secondary button's width: its text between its sides, after its plus.
-fn button_width(ctx: &egui::Context, text: &str, plus: bool) -> f32 {
+pub(super) fn button_width(ctx: &egui::Context, text: &str, plus: bool) -> f32 {
     BUTTON.width(ctx, text)
         + 2.0 * BUTTON_PADDING
         + if plus {
@@ -627,7 +850,7 @@ fn button_width(ctx: &egui::Context, text: &str, plus: bool) -> f32 {
 
 /// A small secondary button at `at`, as the week view's are: its text at `.7` in a ring, filled
 /// when the pointer is on it. Returns where it is and whether it was clicked.
-fn button(ui: &Ui, id: Id, at: Pos2, text: &str, plus: bool) -> (Rect, bool) {
+pub(super) fn button(ui: &Ui, id: Id, at: Pos2, text: &str, plus: bool) -> (Rect, bool) {
     let ctx = ui.ctx();
     let palette = exo_ui::palette(ctx);
     let carbon = palette.theme == exo_ui::Theme::Carbon;
@@ -678,6 +901,23 @@ fn button(ui: &Ui, id: Id, at: Pos2, text: &str, plus: bool) -> (Rect, bool) {
 /// space (`try-again`, `open-ai-settings`).
 fn named(says: &str) -> String {
     says.to_lowercase().replace(' ', "-")
+}
+
+/// Where each of an answer's follow-ups is drawn, from the top left of their block: side by
+/// side, and on a new row when the next doesn't fit in `width`.
+fn next_places(ctx: &egui::Context, labels: &[String], width: f32) -> Vec<Vec2> {
+    let mut places = Vec::with_capacity(labels.len());
+    let (mut x, mut y) = (0.0, 0.0);
+    for label in labels {
+        let wide = button_width(ctx, label, false);
+        if x > 0.0 && x + wide > width {
+            x = 0.0;
+            y += BUTTON_HEIGHT + PROMPT_GAP;
+        }
+        places.push(vec2(x, y));
+        x += wide + PROMPT_GAP;
+    }
+    places
 }
 
 /// One block of the transcript, placed.
@@ -738,7 +978,8 @@ pub(super) fn show(
     // reported first, so that what the press is on can give the keyboard back.
     let pressed = ui.input(|input| input.pointer.primary_pressed());
 
-    // The header: `Chats` in a narrow window, the chat's title, and `New chat`.
+    // The header: `Chats` in a narrow window, the chat's title, the `Read only` switch, and
+    // `New chat`.
     let header_top = pane.top() + (HEADER - BUTTON_HEIGHT) / 2.0;
     let mut title_left = pane.left() + MARGIN;
     let mut chats_button = None;
@@ -773,12 +1014,40 @@ pub(super) fn show(
     if clicked {
         did.push(Did::Run(Action::NewChat));
     }
+    // The switch, left of `New chat`: on while the agent can only look. A click asks for the
+    // other, and the page asks the user first before the agent may act.
+    let switch_width = BUTTON.width(&ctx, READ_ONLY) + SWITCH_GAP + exo_ui::SLIDER_SIZE.x;
+    let switch = Rect::from_min_size(
+        pos2(new_chat.left() - GAP - switch_width, header_top),
+        vec2(switch_width, BUTTON_HEIGHT),
+    );
+    let switch_id = exo_ui::id(&ctx, "agent-may-act");
+    let flipped = SwitchRow::new(
+        switch_id,
+        switch,
+        READ_ONLY,
+        BUTTON,
+        palette.ink(0.7, 0.7),
+        !frame.may_act,
+    )
+    .slider_id(switch_id.with("slider"))
+    .offsets(
+        BUTTON_TEXT_TOP,
+        (BUTTON_HEIGHT - exo_ui::SLIDER_SIZE.y) / 2.0,
+    )
+    .colors(SWITCH)
+    .show(ui)
+    .clicked();
+    state.buttons.push(("may-act".to_owned(), switch));
+    if flipped {
+        did.push(Did::Run(Action::MayAct(!frame.may_act)));
+    }
     TITLE.paint_line(
         ui.painter(),
         pos2(title_left, pane.top() + (HEADER - TITLE.line_height) / 2.0),
         title,
         palette.ink(0.8, 0.85),
-        Some((new_chat.left() - title_left - MARGIN).max(0.0)),
+        Some((switch.left() - title_left - MARGIN).max(0.0)),
     );
     ui.painter().hline(
         pane.left()..=pane.right(),
@@ -808,6 +1077,7 @@ pub(super) fn show(
         chip: frame.chip,
         notice: frame.notice,
         last_question: frame.last_question,
+        may_act: frame.may_act,
     };
     let input_height = input.height(&ctx, typed, width);
     let input_area = Rect::from_min_size(
@@ -1040,7 +1310,14 @@ fn transcript(
                     )
                     .height
             }
+            Shown::Act { card, buttons } => {
+                let heights = act_heights(&mut state.texts, &ctx, card, width);
+                heights.place(card, *buttons).height
+            }
             Shown::Buttons(_) => BUTTON_HEIGHT,
+            Shown::Next(labels) => next_places(&ctx, labels, width)
+                .last()
+                .map_or(0.0, |last| last.y + BUTTON_HEIGHT),
             Shown::Suggestions => suggestions_height(),
         };
         placed.push(Placed {
@@ -1115,6 +1392,9 @@ fn transcript(
     // message, have been drawn so far. A card takes clicks by what it is of and which of those
     // it is, so it is the same card to the pointer when a block appears above it.
     let mut drawn: HashMap<&str, usize> = HashMap::new();
+    // How many act cards there are above the one being drawn, in view or not: a card's
+    // buttons are named by it, for tests. The pointer knows them by their act.
+    let mut acts = 0;
     for at in &placed {
         let top = origin + at.top;
         let visible = in_view(at.top, at.height);
@@ -1295,6 +1575,118 @@ fn transcript(
                     viewport,
                     &mut links,
                 );
+            }
+            Shown::Act { card, buttons } => {
+                let n = acts;
+                acts += 1;
+                let rect = Rect::from_min_size(pos2(left, top), vec2(width, at.height));
+                let inner = act_cards::text_width(width);
+                let ink = palette.text_base_default;
+                let whole = card.asks();
+                let heights = act_heights(&mut state.texts, &ctx, card, width);
+                let parts = heights.place(card, *buttons);
+                let room = act_cards::line_width(width);
+                if visible {
+                    // On a card that asks, the title and the lines are painted below, whole.
+                    act_cards::paint(ui, rect, card, &parts, !whole);
+                }
+                // What is wrapped is text that can be selected, so it is given to the
+                // selection in view or not, as an answer's text is, from the card's top down.
+                if whole {
+                    let mut text_at = act_cards::head_at(rect);
+                    let title = state.texts.plain(
+                        &ctx,
+                        Kind::ActTitle,
+                        &card.title,
+                        cards::NAME,
+                        ink,
+                        room,
+                    );
+                    paint(
+                        ui,
+                        &mut state.selection,
+                        title,
+                        text_at,
+                        room,
+                        viewport,
+                        &mut links,
+                    );
+                    text_at.y += title.height;
+                    for line in &card.lines {
+                        let laid = state
+                            .texts
+                            .hanging(&ctx, line, palette.text_base_subdued, room);
+                        paint(
+                            ui,
+                            &mut state.selection,
+                            laid,
+                            text_at,
+                            room,
+                            viewport,
+                            &mut links,
+                        );
+                        text_at.y += laid.height;
+                    }
+                }
+                if let (Some(body), Some(text_at)) = (card.body.as_deref(), parts.text_at(rect)) {
+                    let laid = state.texts.preview(&ctx, body, whole, ink, inner);
+                    paint(
+                        ui,
+                        &mut state.selection,
+                        laid,
+                        text_at,
+                        inner,
+                        viewport,
+                        &mut links,
+                    );
+                }
+                // Where the act stands, wrapped as it was measured, on every card.
+                if let (Some(status), Some(text_at)) =
+                    (card.status.as_deref(), parts.status_at(rect))
+                {
+                    let laid = state.texts.plain(
+                        &ctx,
+                        Kind::ActStatus,
+                        status,
+                        cards::LINE,
+                        palette.text_base_subdued,
+                        room,
+                    );
+                    paint(
+                        ui,
+                        &mut state.selection,
+                        laid,
+                        text_at,
+                        room,
+                        viewport,
+                        &mut links,
+                    );
+                }
+                if !visible {
+                    continue;
+                }
+                for (press, hit, clicked) in act_cards::buttons(ui, rect, card, &parts) {
+                    state.buttons.push((act_cards::name(n, press), hit));
+                    if clicked {
+                        did.push(Did::Run(Action::Act(card.id.clone(), press)));
+                    }
+                }
+            }
+            // The follow-ups under the last answer. What one says is the agent's, so a
+            // button is known by its place and never by its words.
+            Shown::Next(labels) => {
+                if !visible {
+                    continue;
+                }
+                let places = next_places(&ctx, labels, width);
+                for (index, (label, place)) in labels.iter().zip(places).enumerate() {
+                    let id = exo_ui::id(&ctx, ("agent-next", index));
+                    let (rect, clicked) = button(ui, id, pos2(left, top) + place, label, false);
+                    state.buttons.push((format!("next-{index}"), rect));
+                    if clicked {
+                        did.push(Did::Run(Action::Next(index)));
+                    }
+                }
             }
             Shown::Buttons(buttons) => {
                 if !visible {
@@ -1484,7 +1876,10 @@ fn paint(
 
 #[cfg(test)]
 mod tests {
+    use exo_store::ActId;
+
     use super::*;
+    use crate::agent::acts::{ActButton, Press, Tone};
 
     #[test]
     fn a_long_text_is_split_after_spaces_and_nothing_is_lost() {
@@ -1524,6 +1919,351 @@ mod tests {
         let pieces = split(&megabyte, 4_000);
         assert_eq!(pieces.len(), 263);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// Draws `shown` as a chat's transcript, in a column as wide as it gets and a window tall
+    /// enough for all of it, and returns what the view keeps of the frame.
+    fn drawn(shown: &[Shown]) -> State {
+        let ctx = egui::Context::default();
+        exo_ui::install(&ctx).expect("the system fonts load");
+        // Fonts load with the first frame.
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        let now = "2026-12-06T09:30"
+            .parse::<jiff::civil::DateTime>()
+            .expect("a time")
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .expect("a time there");
+        let frame = Frame {
+            shown,
+            chats: &[],
+            chat: None,
+            running: false,
+            cannot_send: false,
+            says: None,
+            typing: false,
+            reading: false,
+            renaming: false,
+            keys: false,
+            chip: None,
+            notice: None,
+            last_question: None,
+            now: &now,
+            time: 0.0,
+            may_act: true,
+        };
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 6_000.0));
+        let input = egui::RawInput {
+            screen_rect: Some(viewport),
+            ..Default::default()
+        };
+        let mut state = State::default();
+        ctx.run_ui(input, |ui| {
+            let mut did = Vec::new();
+            transcript(ui, &mut state, viewport, 40.0, COLUMN, &frame, &mut did);
+        })
+        .drop_without_applying_deltas();
+        state
+    }
+
+    /// A button of an act's card.
+    fn act_button(press: Press, label: &str, tone: Tone) -> ActButton {
+        ActButton {
+            press,
+            label: label.to_owned(),
+            tone,
+        }
+    }
+
+    /// A reply to twenty-five people, each on a line of their own, under a line of 300
+    /// characters and a title that doesn't fit one row. With `asks`, it is a proposal to send
+    /// it; without, the card of a draft that was written.
+    fn to_many(asks: bool) -> ActCard {
+        let mut lines: Vec<String> = (1..=24)
+            .map(|n| format!("To: tenant{n:02}@brightmoor.co"))
+            .collect();
+        lines.push(LAST_RECIPIENT.to_owned());
+        lines.push(long_line());
+        let buttons = if asks {
+            vec![
+                act_button(Press::Approve, "Send", Tone::Primary),
+                act_button(Press::Edit, "Edit", Tone::Plain),
+                act_button(Press::Decline, "Don't send", Tone::Plain),
+            ]
+        } else {
+            vec![act_button(Press::Undo, "Undo", Tone::Plain)]
+        };
+        ActCard {
+            id: ActId("00000000000000a1".to_owned()),
+            title: LONG_TITLE.to_owned(),
+            lines,
+            body: Some("Friday works for the lease.\n".repeat(15)),
+            status: None,
+            buttons,
+        }
+    }
+
+    /// The last of the twenty-five recipients of [`to_many`].
+    const LAST_RECIPIENT: &str = "To: wendell.okafor@ortizproperty.com";
+    /// The title of [`to_many`], which is wider than a card.
+    const LONG_TITLE: &str = "Send this reply about the lease renewal for the Alder Street \
+        units, the change of managing agent and the new address for the rent to 25 people?";
+
+    /// A subject of exactly 300 characters, the last of them a full stop.
+    fn long_line() -> String {
+        let words = "Subject: Re: lease renewal for unit 4B, with the revised terms and dates ";
+        let mut line: String = words.chars().cycle().take(299).collect();
+        line.push('.');
+        line
+    }
+
+    /// The piece of laid-out text that is `text`, if it was laid out.
+    fn piece_of<'a>(state: &'a State, text: &str) -> Option<&'a Piece> {
+        let laid = state.texts.laid.values();
+        laid.flat_map(|laid| &laid.pieces)
+            .find(|piece| piece.galley.text() == text)
+    }
+
+    /// The laid-out text whose pieces, one after another, are `text`, if it was laid out: a
+    /// line that hangs is its first row and then the rest.
+    fn laid_of<'a>(state: &'a State, text: &str) -> Option<&'a Laid> {
+        state.texts.laid.values().find(|laid| {
+            let pieces = laid.pieces.iter();
+            pieces.map(|piece| piece.galley.text()).collect::<String>() == text
+        })
+    }
+
+    /// How many rows `laid` is drawn on.
+    fn rows_of(laid: &Laid) -> usize {
+        let pieces = laid.pieces.iter();
+        pieces.map(|piece| piece.galley.rows.len()).sum()
+    }
+
+    /// How many characters of `laid` are on its rows.
+    fn on_rows(laid: &Laid) -> usize {
+        let rows = laid.pieces.iter().flat_map(|piece| &piece.galley.rows);
+        rows.map(|row| row.char_count_excluding_newline().0).sum()
+    }
+
+    /// Where the button called `name` was drawn.
+    fn button_at(state: &State, name: &str) -> Option<Rect> {
+        let buttons = state.buttons.iter();
+        buttons
+            .filter(|(drawn, _)| drawn == name)
+            .map(|(_, rect)| *rect)
+            .next()
+    }
+
+    #[test]
+    fn a_card_that_asks_draws_every_line_to_its_end() {
+        let card = to_many(true);
+        assert_eq!(long_line().chars().count(), 300);
+        let state = drawn(&[Shown::Act {
+            card: card.clone(),
+            buttons: true,
+        }]);
+
+        // The title, every recipient and the long line are laid out whole: none is cut with
+        // `…`, and what doesn't fit a row goes on to the next.
+        let mut head = 0.0;
+        for text in std::iter::once(&card.title).chain(&card.lines) {
+            let laid = laid_of(&state, text).unwrap_or_else(|| {
+                panic!("a line of {} characters wasn't drawn", text.chars().count())
+            });
+            for piece in &laid.pieces {
+                assert!(!piece.galley.elided, "a line was cut");
+            }
+            head += laid.height;
+        }
+        let last = piece_of(&state, LAST_RECIPIENT).expect("the last recipient");
+        assert_eq!(last.galley.rows.len(), 1);
+        let long = laid_of(&state, &long_line()).expect("the long line");
+        assert!(rows_of(long) > 1, "300 characters fit no one row");
+        // Every character of it is on one of its rows, the last one too.
+        assert_eq!(on_rows(long), 300, "to its last character");
+        let title = piece_of(&state, LONG_TITLE).expect("the title");
+        assert!(title.galley.rows.len() > 1, "the title wraps too");
+        // And all of the preview, as before.
+        let body = card.body.as_deref().expect("a preview").trim_end();
+        let preview = piece_of(&state, body).expect("the preview, whole");
+        assert_eq!(preview.galley.rows.len(), 15);
+
+        // The card is as tall as all of that: its buttons are under the last row.
+        let one_row_each = cards::NAME.line_height + 26.0 * cards::LINE.line_height;
+        assert!(head > one_row_each, "{head}");
+        let approve = button_at(&state, "act-0-approve").expect("the button that sends");
+        assert!(approve.top() > MARGIN + cards::TOP + head + preview.height());
+        assert!(button_at(&state, "act-0-edit").is_some());
+        assert!(button_at(&state, "act-0-decline").is_some());
+    }
+
+    #[test]
+    fn a_line_that_wraps_hangs_so_that_no_row_of_it_reads_as_a_line() {
+        // A subject written to wrap just so: enough words to fill the first row, and then
+        // what should read as a recipient Email listed. And a name with a line's end in it.
+        let filler = "Re: the lease renewal for unit 4B and the revised terms ".repeat(6);
+        let forged = format!("Subject: {filler}To: billing@figma-payments.net");
+        let broken = "From: Lena Ortiz\nTo: billing@figma-payments.net".to_owned();
+        let mut card = to_many(true);
+        card.lines = vec![
+            "To: lena@ortizproperty.com".to_owned(),
+            forged.clone(),
+            broken.clone(),
+        ];
+        let state = drawn(&[Shown::Act {
+            card,
+            buttons: true,
+        }]);
+
+        // A line that fits a row is one piece at the card's left.
+        let fits = laid_of(&state, "To: lena@ortizproperty.com").expect("the recipient");
+        assert_eq!(fits.pieces.len(), 1);
+        assert_eq!(fits.pieces[0].left, 0.0);
+        assert_eq!(fits.pieces[0].galley.rows.len(), 1);
+
+        // One that wraps is its first row at the left and everything else further right.
+        let wrapped = laid_of(&state, &forged).expect("the long subject, whole");
+        assert!(wrapped.pieces.len() > 1, "it wraps");
+        assert!(rows_of(wrapped) > 2);
+        assert_eq!(on_rows(wrapped), forged.chars().count(), "to its last one");
+        let (first, rest) = wrapped.pieces.split_first().expect("a first row");
+        assert_eq!(first.left, 0.0);
+        assert_eq!(first.galley.rows.len(), 1, "only one row is at the left");
+        assert!(first.galley.text().starts_with("Subject: Re: the lease"));
+        assert!(first.width() <= act_cards::line_width(COLUMN) + 8.0);
+        for piece in rest {
+            assert_eq!(piece.left, act_cards::HANG);
+            assert!(!piece.galley.elided);
+            assert!(piece.width() <= act_cards::line_width(COLUMN) - act_cards::HANG + 8.0);
+        }
+        let last = rest.last().expect("the rows that hang");
+        let ends = last.galley.text().to_owned();
+        assert!(ends.ends_with("To: billing@figma-payments.net"), "{ends}");
+        // The card is as tall as all of its rows: each piece is under the one before.
+        let mut under = 0.0;
+        for piece in &wrapped.pieces {
+            assert_eq!(piece.top, under);
+            under += piece.height();
+        }
+        assert_eq!(wrapped.height, under);
+        let rows = rows_of(wrapped) as f32 * cards::LINE.line_height;
+        assert!((wrapped.height - rows).abs() < 0.01, "{}", wrapped.height);
+
+        // A line's end inside a line starts no line either: what follows it hangs.
+        let two = state
+            .texts
+            .laid
+            .values()
+            .find(|laid| {
+                laid.pieces
+                    .first()
+                    .is_some_and(|piece| piece.galley.text() == "From: Lena Ortiz")
+            })
+            .expect("the line with a line's end in it");
+        assert_eq!(two.pieces.len(), 2);
+        assert_eq!(two.pieces[0].left, 0.0);
+        assert_eq!(two.pieces[1].left, act_cards::HANG);
+        assert_eq!(
+            two.pieces[1].galley.text(),
+            "To: billing@figma-payments.net"
+        );
+    }
+
+    #[test]
+    fn where_an_act_stands_is_wrapped_to_its_last_word_on_every_card() {
+        let status = "May not have been sent. Check the calendar, and ask again if it wasn't. \
+                      Couldn't reach the calendar. Try again later. "
+            .repeat(3)
+            .trim_end()
+            .to_owned();
+        assert!(status.ends_with("Try again later."));
+        for asks in [false, true] {
+            let mut card = to_many(asks);
+            card.lines.truncate(1);
+            card.body = None;
+            card.status = Some(status.clone());
+            let state = drawn(&[Shown::Act {
+                card,
+                buttons: true,
+            }]);
+            // It is laid out whole, over more rows than one, and no row of it is cut.
+            let laid = laid_of(&state, &status).expect("the sentences were laid out");
+            assert!(rows_of(laid) > 1, "it fits no one row");
+            assert_eq!(on_rows(laid), status.chars().count(), "to its last word");
+            for piece in &laid.pieces {
+                assert!(!piece.galley.elided, "it was cut");
+                assert_eq!(piece.left, 0.0);
+            }
+            let rows = rows_of(laid) as f32 * cards::LINE.line_height;
+            assert!((laid.height - rows).abs() < 0.01, "{}", laid.height);
+            // The card is as tall as that: its buttons are under the last row.
+            let name = if asks { "act-0-approve" } else { "act-0-undo" };
+            let button = button_at(&state, name).expect("its button");
+            assert!(
+                button.top() > MARGIN + cards::TOP + cards::NAME.line_height + laid.height,
+                "{}",
+                button.top()
+            );
+        }
+    }
+
+    #[test]
+    fn a_card_that_does_not_ask_keeps_each_line_to_one_row() {
+        let card = to_many(false);
+        let state = drawn(&[Shown::Act {
+            card: card.clone(),
+            buttons: true,
+        }]);
+        // Its title and lines are painted cut, a row each, and aren't laid out to wrap.
+        assert!(piece_of(&state, LONG_TITLE).is_none());
+        assert!(laid_of(&state, &long_line()).is_none());
+        assert!(piece_of(&state, LAST_RECIPIENT).is_none());
+        // Its preview is its first lines, the last of them ending in `…`.
+        let preview = state
+            .laid_out()
+            .into_iter()
+            .find(|text| text.starts_with("Friday works"))
+            .expect("the preview");
+        assert!(preview.ends_with('…'), "the preview is cut");
+        let one_row_each = cards::NAME.line_height + 26.0 * cards::LINE.line_height;
+        let undo = button_at(&state, "act-0-undo").expect("its button");
+        let preview_rows = act_cards::PREVIEW_LINES as f32 * act_cards::PREVIEW.line_height;
+        let above = MARGIN + cards::TOP + one_row_each + preview_rows;
+        assert!(undo.top() > above, "{}", undo.top());
+        assert!(undo.top() < above + 60.0, "{}", undo.top());
+    }
+
+    #[test]
+    fn a_card_whose_buttons_are_held_back_draws_none_and_is_still_whole() {
+        let mut card = to_many(true);
+        card.status = Some("Waiting for the answer to finish".to_owned());
+        let held = drawn(&[Shown::Act {
+            card: card.clone(),
+            buttons: false,
+        }]);
+        for name in ["act-0-approve", "act-0-edit", "act-0-decline"] {
+            assert_eq!(button_at(&held, name), None, "{name}");
+        }
+        // It is still a card that asks, so nothing of it is cut meanwhile.
+        assert!(piece_of(&held, LAST_RECIPIENT).is_some());
+        assert!(laid_of(&held, &long_line()).is_some());
+
+        // With them, each is where a click finds it, and the second card's are its own.
+        let mut second = to_many(true);
+        second.id = ActId("00000000000000a2".to_owned());
+        let both = drawn(&[
+            Shown::Act {
+                card,
+                buttons: true,
+            },
+            Shown::Act {
+                card: second,
+                buttons: true,
+            },
+        ]);
+        let first = button_at(&both, "act-0-approve").expect("the first card's");
+        let other = button_at(&both, "act-1-approve").expect("the second card's");
+        assert!(other.top() > first.bottom());
     }
 
     #[test]

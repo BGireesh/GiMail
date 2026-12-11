@@ -507,6 +507,19 @@ fn shared_reachability() -> watch::Receiver<u64> {
         .subscribe()
 }
 
+/// Wakes an account's flush loop, which sends the store's pending changes to the mail server.
+/// It can be sent to another thread and cloned, and the account counts as busy from each wake
+/// until the loop has answered it. Made by [`Account::flush_wake`].
+#[derive(Clone)]
+pub(crate) struct FlushWake(Wake);
+
+impl FlushWake {
+    /// Wakes the loop. Does nothing once the account is gone.
+    pub(crate) fn wake(&self) {
+        self.0.wake();
+    }
+}
+
 impl Account {
     /// Opens the store for `credentials` in `dir` and starts syncing it. `ctx` repaints on new data
     /// while the account is on screen ([`Account::set_on_screen`]), which it is to start with.
@@ -1301,6 +1314,13 @@ impl Account {
     /// Fetches the bytes behind attachments and remote images.
     pub fn loader(&self) -> Loader {
         self.shared.loader.clone()
+    }
+
+    /// A handle that wakes this account's flush loop from any thread. [`Account::apply`] wakes
+    /// the loop itself. This is for a change written straight to the store off the UI thread,
+    /// as the agent's tools write theirs.
+    pub(crate) fn flush_wake(&self) -> FlushWake {
+        FlushWake(self.shared.flush.clone())
     }
 
     /// Reads further down the list on screen (or the search's results), fetching from Gmail past

@@ -142,14 +142,7 @@ impl crate::Mail {
             self.commands.toast(Toast::new(self.rsvp_toast(answer)));
             return;
         }
-        self.account
-            .calendar()
-            .queue(exo_store::CalendarChange::Respond {
-                calendar: event.calendar_id.clone(),
-                event: source,
-                status,
-                all,
-            });
+        self.calendar_queue_answer(event.calendar_id.clone(), source, status, all);
         let text = if self.snapshot.connection.is_online() {
             let scope = if all { "all events" } else { "this event" };
             format!("Responded {} to {scope}.", answer.word())
@@ -157,6 +150,25 @@ impl crate::Mail {
             "RSVP will be sent when online.".to_owned()
         };
         self.commands.toast(Toast::new(text));
+    }
+
+    /// Queues my answer `status` to `event` of `calendar` (to its series when `all`), to go at
+    /// once. It says nothing: whoever asks does.
+    pub(super) fn calendar_queue_answer(
+        &mut self,
+        calendar: String,
+        event: CalendarEvent,
+        status: exo_store::RsvpStatus,
+        all: bool,
+    ) {
+        self.account
+            .calendar()
+            .queue(exo_store::CalendarChange::Respond {
+                calendar,
+                event,
+                status,
+                all,
+            });
     }
 
     /// The links of the mail with invite `uid`, in the open conversation, when the invitation is

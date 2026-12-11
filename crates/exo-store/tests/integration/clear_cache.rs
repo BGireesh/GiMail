@@ -495,6 +495,7 @@ async fn every_table_is_kept_or_refilled() {
         .expect("reads");
     tables.sort();
     let kept = [
+        "agent_acts",
         "agent_chats",
         "agent_messages",
         "agent_steps",

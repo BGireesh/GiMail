@@ -25,6 +25,7 @@ mod options_cache;
 mod patch;
 pub mod places;
 mod popup;
+pub(crate) mod proposed;
 mod provider;
 mod repeat;
 mod save;

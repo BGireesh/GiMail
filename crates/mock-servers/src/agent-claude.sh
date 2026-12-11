@@ -18,6 +18,9 @@
 #
 #   print LINE        print LINE to standard output, as a line of the stream
 #   call REQUEST      send REQUEST to the tool server and wait for one reply
+#   call-last REQUEST as `call`, with each "$last:/json/pointer" string in REQUEST replaced by
+#                     the value there in the `data` of the last reply in `agent-results`
+#                     (`$HOME/agent-last.pl`, which `Script` writes too, does that with perl)
 #   hold              wait for a `sleep` whose process number is in `$HOME/child`
 #   exit CODE         end with CODE
 #   init              print the `init` line here
@@ -107,6 +110,13 @@ while IFS= read -r line <&5; do
   init) init_line ;;
   call)
     ask "$rest"
+    printf '%s\n' "$reply" >> "$HOME/agent-results"
+    ;;
+  call-last)
+    # Left as it is when nothing could fill it: no perl, no program, no last reply.
+    filled=$(printf '%s\n' "$rest" | perl "$HOME/agent-last.pl" "$HOME/agent-results" 2> /dev/null)
+    [ -n "$filled" ] || filled=$rest
+    ask "$filled"
     printf '%s\n' "$reply" >> "$HOME/agent-results"
     ;;
   hold)

@@ -22,6 +22,7 @@
 //! # Ok(()) }
 //! ```
 
+mod acts;
 mod address_book;
 mod api;
 mod authentication;
@@ -64,6 +65,7 @@ mod unsubscribes;
 mod view;
 mod waiting;
 
+pub use acts::{Act, ActId, ActState, NewAct};
 pub use address_book::ScoredContact;
 pub use brands::{BrandCheck, BrandRecord};
 pub use bulk::{BulkTarget, ListCutoff, Progress, Relabelled, Scope, SenderRule, SenderRuleUndo};

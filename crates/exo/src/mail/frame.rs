@@ -274,7 +274,7 @@ impl Mail {
             shell::RailApp::Mail
         };
         // Each switches only to another app, with the hint at its key.
-        let (switched, key, name) = match shell::rail(ui, rail, zero, app, back) {
+        let (switched, key, name) = match shell::rail(ui, rail, zero, app, back, self.agent_dot()) {
             Some(shell::RailAction::Calendar) if app != shell::RailApp::Calendar => {
                 // Mail's and Calendar's rows close the Agent view first.
                 self.run(Action::Agent(agent::Action::Close), now);

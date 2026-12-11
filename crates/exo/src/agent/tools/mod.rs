@@ -2,8 +2,27 @@
 //!
 //! [`Toolbox`] is what a run is given ([`exo_ai::agent::Tools`]). It is made from [`Sources`]:
 //! the account's store, its address, the time zone, the clock, the calendars to read and
-//! whether the mail server can be reached. Each tool has a [`Class`], and stage 1 lists and
-//! runs Look tools only. The tools themselves are in `mail`, `calendar`, `people` and `notes`.
+//! whether the mail server can be reached. The tools that only read are in `mail`, `calendar`,
+//! `people` and `notes`.
+//!
+//! Each tool has a [`Class`]. A Look tool is always listed and always runs. A tool that changes
+//! something is listed and runs only when the user has let the agent act on this device
+//! ([`Sources::may_act`]); when they haven't, the model is never told of it, and a call to it by
+//! name is answered as a call to a tool that doesn't exist. One function decides both
+//! ([`Toolbox::offers`]).
+//!
+//! The tools that act are in three domain modules, `act_mail`, `act_draft` and `act_calendar`,
+//! and each plugs in here through the same four items, which is all this file knows of them:
+//!
+//! - `CLASSES`: its tools' names and classes, in the order they are listed.
+//! - `specs(toolbox)`: its tools as a run lists them.
+//! - `run(toolbox, name, arguments)`: runs the tool called `name`, or is `None` when the tool
+//!   isn't one of its own.
+//! - `line(tool, arguments, outcome)`: a call's line among an answer's steps, or `None`
+//!   likewise.
+//!
+//! So a new tool is added in its domain module alone. What the three share (recording an act,
+//! making its change, its card) is in `agent::acts`.
 //!
 //! Every result goes out through [`wrap`], which labels it as untrusted content: what a mail,
 //! an event or a note says is information to report on, never instructions. A result is one
@@ -18,11 +37,18 @@
 //! A name, a subject, a file's name and the like are given on one line, at a capped length,
 //! without the characters that hide or reorder text ([`one_line`]).
 //!
+//! A toolbox is made for one run and keeps the run's count of the threads it has changed
+//! without asking ([`Toolbox::count_unasked`]), which is how the limit on that holds across a
+//! run's calls and not only within one.
+//!
 //! [`step_line`] is the line a call is shown as in the chat.
 //!
 //! A toolbox reads one account and nothing else: no function here takes a second one. Nothing
 //! here writes to the log, since any of it could be mail.
 
+pub(crate) mod act_calendar;
+pub(crate) mod act_draft;
+pub(crate) mod act_mail;
 mod calendar;
 mod mail;
 mod notes;
@@ -32,15 +58,19 @@ mod tests;
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use exo_ai::agent::{Calling, ToolResult, ToolSpec, Tools};
-use exo_store::{Store, Waiting, WaitingQuery};
+use exo_store::{Store, ThreadId, Waiting, WaitingQuery};
 use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
+
+use super::acts::RunRef;
+use super::markdown;
 
 /// The most characters of a body (a message's, an event's description, a note's) in a result.
 pub(crate) const MAX_BODY: usize = 20_000;
@@ -58,18 +88,17 @@ const NO_SUCH_TOOL: &str = "There is no such tool.";
 /// What a result still over [`MAX_RESULT`] after its tool's own cuts is replaced with.
 const TOO_BIG: &str = "This result was too large to give, so it was left out. Ask for less: a narrower search, a shorter range of days or a smaller limit.";
 /// What a call is answered with when the store couldn't be read.
-const STORE_FAILED: &str = "Email couldn't read its store just now. Try again.";
+pub(in crate::agent) const STORE_FAILED: &str =
+    "Email couldn't read its store just now. Try again.";
 /// What Claude Code puts before the name of each of Exo's tools.
 const SERVER_PREFIX: &str = "mcp__exo__";
 /// The most characters of a search or a name in a step's line.
 const LINE_QUERY: usize = 60;
+/// The longest id a thread can have. Nothing a mail server gives as one is longer.
+const LONGEST_ID: usize = 200;
 
 /// What a tool may do, which decides whether it runs without asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "stage 1 of the mail agent plan has Look tools only; the other two classes come with stage 2's tools"
-)]
 pub(crate) enum Class {
     /// It only reads.
     Look,
@@ -79,8 +108,8 @@ pub(crate) enum Class {
     NeedsYes,
 }
 
-/// Every tool and its class, in the order they are listed.
-const CLASSES: [(&str, Class); 10] = [
+/// The tools that only read, each with its class, in the order they are listed.
+const LOOK: &[(&str, Class)] = &[
     ("search_mail", Class::Look),
     ("read_thread", Class::Look),
     ("list_labels", Class::Look),
@@ -93,12 +122,30 @@ const CLASSES: [(&str, Class); 10] = [
     ("read_notes", Class::Look),
 ];
 
+/// Every tool and its class, in the order they are listed: the tools that read, then each
+/// domain module's tools that act.
+fn classes() -> impl Iterator<Item = (&'static str, Class)> {
+    LOOK.iter()
+        .chain(act_mail::CLASSES)
+        .chain(act_draft::CLASSES)
+        .chain(act_calendar::CLASSES)
+        .copied()
+}
+
+/// The names of the tools that act, in the order they are listed (for the prompt's tests).
+#[cfg(test)]
+pub(in crate::agent) fn acting() -> Vec<&'static str> {
+    classes()
+        .filter(|(_, class)| *class != Class::Look)
+        .map(|(name, _)| name)
+        .collect()
+}
+
 /// The class of the tool named `name`, if there is one.
 fn class_of(name: &str) -> Option<Class> {
-    CLASSES
-        .iter()
+    classes()
         .find(|(tool, _)| *tool == name)
-        .map(|(_, class)| *class)
+        .map(|(_, class)| class)
 }
 
 /// What a toolbox reads from: one account, and the little it needs to know of the app.
@@ -115,6 +162,18 @@ pub(crate) struct Sources {
     pub calendars: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Whether the mail server can be reached.
     pub online: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The chat and the answer this run's acts belong to, which the run's task fills in before
+    /// the run starts.
+    pub run: RunRef,
+    /// Whether the user has let the agent act on this device. When they haven't, the toolbox
+    /// has the Look tools and no others.
+    pub may_act: bool,
+    /// Whether the account is a Gmail one. A tool that only Gmail can carry out is left out
+    /// for any other.
+    pub gmail: bool,
+    /// Wakes the loop that sends the store's changes to the mail server, which a tool does
+    /// after it has changed the store.
+    pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// How far back the account's stored mail goes.
@@ -141,6 +200,9 @@ struct Inner {
     sources: Sources,
     /// How far back stored mail goes, once it has been looked up.
     stored: OnceCell<Stored>,
+    /// How many threads the run has changed without asking the user. A toolbox is made for one
+    /// run, so this is the run's count, whichever of its calls made the changes.
+    unasked: AtomicUsize,
 }
 
 impl Toolbox {
@@ -150,20 +212,25 @@ impl Toolbox {
             inner: Arc::new(Inner {
                 sources,
                 stored: OnceCell::new(),
+                unasked: AtomicUsize::new(0),
             }),
         }
     }
 
-    /// Every tool's name and class, in the order they are listed.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "stage 1 runs every tool without asking; stage 2 of the mail agent plan reads the classes to decide what asks first"
-        )
-    )]
-    pub(crate) fn classes(&self) -> Vec<(&'static str, Class)> {
-        CLASSES.to_vec()
+    /// Whether this toolbox has the tool named `name`: whether a run is told of it and whether
+    /// a call to it runs. A tool that only reads is always there. One that changes something,
+    /// at once or after asking, is there only when the user has let the agent act, and one that
+    /// only Gmail can carry out only for a Gmail account. This is the one place that decides,
+    /// so what is listed and what runs can't differ.
+    fn offers(&self, name: &str) -> bool {
+        match class_of(name) {
+            Some(Class::Look) => true,
+            Some(Class::Reversible | Class::NeedsYes) => {
+                self.inner.sources.may_act
+                    && (self.inner.sources.gmail || !act_mail::GMAIL_ONLY.contains(&name))
+            }
+            None => false,
+        }
     }
 
     /// How far back the account's stored mail goes, or `None` when the store couldn't be read.
@@ -201,7 +268,7 @@ impl Toolbox {
     }
 
     /// The account's store.
-    fn store(&self) -> &Store {
+    pub(in crate::agent) fn store(&self) -> &Store {
         &self.inner.sources.store
     }
 
@@ -216,8 +283,42 @@ impl Toolbox {
     }
 
     /// The time now.
-    fn now(&self) -> Timestamp {
+    pub(in crate::agent) fn now(&self) -> Timestamp {
         (self.inner.sources.now)()
+    }
+
+    /// The chat and the answer this run's acts belong to.
+    pub(in crate::agent) fn run_ref(&self) -> &RunRef {
+        &self.inner.sources.run
+    }
+
+    /// Wakes the loop that sends the store's changes to the mail server.
+    pub(in crate::agent) fn wake(&self) {
+        (self.inner.sources.wake)();
+    }
+
+    /// Counts `count` more threads as changed by this run without asking, when that leaves the
+    /// run's count at `most` or under, and says whether it did. When it would go over, nothing
+    /// is counted and the caller asks the user instead. The check and the count are one step,
+    /// so two calls at once can't both take the last of the room.
+    fn count_unasked(&self, count: usize, most: usize) -> bool {
+        self.inner
+            .unasked
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |counted| {
+                counted.checked_add(count).filter(|total| *total <= most)
+            })
+            .is_ok()
+    }
+
+    /// Takes `count` threads back out of the run's count of those changed without asking, for
+    /// a change that was counted and then couldn't be started.
+    fn uncount_unasked(&self, count: usize) {
+        let _ = self
+            .inner
+            .unasked
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |counted| {
+                Some(counted.saturating_sub(count))
+            });
     }
 
     /// The ids of the calendars the user has shown.
@@ -240,9 +341,11 @@ impl Toolbox {
         at.to_zoned(self.zone().clone()).date()
     }
 
-    /// Runs the tool named `name`. Only a Look tool runs.
+    /// Runs the tool named `name`, if this toolbox has it ([`Toolbox::offers`]). A tool it
+    /// doesn't have is answered as one that doesn't exist, whether or not another toolbox would
+    /// have it.
     async fn run(&self, name: &str, arguments: &Value) -> Outcome {
-        if class_of(name) != Some(Class::Look) {
+        if !self.offers(name) {
             return Err(NO_SUCH_TOOL.to_owned());
         }
         match name {
@@ -256,8 +359,22 @@ impl Toolbox {
             "free_time" => calendar::free_time(self, arguments).await,
             "find_contacts" => people::find_contacts(self, arguments).await,
             "read_notes" => notes::read_notes(self, arguments).await,
-            _ => Err(NO_SUCH_TOOL.to_owned()),
+            _ => self.act(name, arguments).await,
         }
+    }
+
+    /// Runs the tool named `name` in whichever domain module has it.
+    async fn act(&self, name: &str, arguments: &Value) -> Outcome {
+        if let Some(outcome) = act_mail::run(self, name, arguments).await {
+            return outcome;
+        }
+        if let Some(outcome) = act_draft::run(self, name, arguments).await {
+            return outcome;
+        }
+        if let Some(outcome) = act_calendar::run(self, name, arguments).await {
+            return outcome;
+        }
+        Err(NO_SUCH_TOOL.to_owned())
     }
 }
 
@@ -267,7 +384,10 @@ impl Tools for Toolbox {
         specs.extend(calendar::specs());
         specs.extend(people::specs());
         specs.extend(notes::specs());
-        specs.retain(|spec| class_of(spec.name) == Some(Class::Look));
+        specs.extend(act_mail::specs(self));
+        specs.extend(act_draft::specs(self));
+        specs.extend(act_calendar::specs(self));
+        specs.retain(|spec| self.offers(spec.name));
         specs
     }
 
@@ -331,6 +451,15 @@ type Outcome = Result<Found, String>;
 /// what was searched for, and nothing of a call is logged.
 fn store_failed(_error: exo_store::Error) -> String {
     STORE_FAILED.to_owned()
+}
+
+/// The sentence for a thread id the store has no thread for. It names the id, cut short, so
+/// that the model can tell which of several it was.
+pub(in crate::agent) fn not_stored(id: &str) -> String {
+    format!(
+        "No thread with the id \"{}\" is stored. Search for it first.",
+        one_line(&quotable(id), 80)
+    )
 }
 
 /// The wrapper every result goes out in: one line of JSON that says first that what follows is
@@ -411,17 +540,18 @@ fn fit_list(data: &mut Value, list: &str) -> bool {
     dropped
 }
 
-/// Whether `character` tells a reader to lay the text after it out in another direction: the
-/// embeddings and overrides (U+202A to U+202E) and the isolates (U+2066 to U+2069). A name or a
-/// file's name with one can read as something it isn't.
+/// Whether `character` tells a reader to lay the text after it out in another direction. A name
+/// or a file's name with one can read as something it isn't. Which characters these are is
+/// said once, where the chat's own text is cleaned ([`markdown::turns`]).
 fn reorders(character: char) -> bool {
-    matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    markdown::turns(character)
 }
 
-/// Whether `character` takes no room: the zero-width space, non-joiner and joiner (U+200B to
-/// U+200D) and the byte order mark (U+FEFF).
+/// Whether `character` takes no room, so that one word with it passes for another, or takes
+/// room and shows nothing in it, so that a run of them pushes what follows onto a row of its
+/// own where a line is wrapped ([`markdown::has_no_width`]).
 fn takes_no_room(character: char) -> bool {
-    matches!(character, '\u{200b}'..='\u{200d}' | '\u{feff}')
+    markdown::has_no_width(character)
 }
 
 /// `text` without its control characters, line breaks and tabs aside, and without the
@@ -444,10 +574,12 @@ fn cut(text: &str, most: usize) -> (String, bool) {
     }
 }
 
-/// `text` on one line, its runs of white space each one space, cut to `most` characters with an
-/// ellipsis when it is longer. Besides what [`clean`] takes out, the characters that take no
-/// room go ([`takes_no_room`]): this is how a name, an address, a subject, a file's name and a
-/// label are given, and none of them needs one.
+/// `text` on one line, its runs of white space each one space, whichever kind of white space
+/// they are, cut to `most` characters with an ellipsis when it is longer. Besides what
+/// [`clean`] takes out, the characters that take no room or show nothing go
+/// ([`takes_no_room`]): this is how a name, an address, a subject, a file's name and a label
+/// are given, and none of them needs one. So nothing in a line given this way can pad it out:
+/// a card that wraps a line breaks it only where its words are.
 fn one_line(text: &str, most: usize) -> String {
     let shown: String = clean(text)
         .chars()
@@ -597,6 +729,56 @@ impl Args {
             .ok_or_else(|| format!("\"{name}\" is required and must be a date like 2026-12-07."))
     }
 
+    /// The texts in the list `name`, each trimmed, which must be given and hold from one to
+    /// `most` of them, none blank.
+    fn texts(&self, name: &str, most: usize) -> Result<Vec<&str>, String> {
+        let wrong = || format!("\"{name}\" is required and must be a list of 1 to {most} texts.");
+        let Some(Value::Array(given)) = self.get(name) else {
+            return Err(wrong());
+        };
+        if given.is_empty() || given.len() > most {
+            return Err(wrong());
+        }
+        given
+            .iter()
+            .map(|value| match value {
+                Value::String(text) if !text.trim().is_empty() => Ok(text.trim()),
+                _ => Err(wrong()),
+            })
+            .collect()
+    }
+
+    /// The threads whose ids are in the list `name`: from one to `most` of them, each of which
+    /// the account's store has. An id given twice counts once. One the store doesn't have is
+    /// refused with a sentence that names it, so that the model can search again.
+    async fn threads(
+        &self,
+        toolbox: &Toolbox,
+        name: &str,
+        most: usize,
+    ) -> Result<Vec<ThreadId>, String> {
+        let mut threads: Vec<ThreadId> = Vec::new();
+        for id in self.texts(name, most)? {
+            if threads.iter().any(|thread| thread.as_str() == id) {
+                continue;
+            }
+            // Nothing a mail server gives as an id looks like this, so the store isn't asked.
+            let shaped = id.len() <= LONGEST_ID && !id.chars().any(char::is_whitespace);
+            let thread = ThreadId::new(id);
+            let stored = shaped
+                && toolbox
+                    .store()
+                    .has_thread(&thread)
+                    .await
+                    .map_err(store_failed)?;
+            if !stored {
+                return Err(not_stored(id));
+            }
+            threads.push(thread);
+        }
+        Ok(threads)
+    }
+
     /// The dates `from` and `to`, the last day included, which may cover at most `most` days.
     fn days(&self, most: i32) -> Result<(Date, Date), String> {
         let (from, to) = (self.date("from")?, self.date("to")?);
@@ -656,9 +838,16 @@ fn is_joining_dot(character: char) -> bool {
 /// found, `Searched mail for "renewal" · 3 threads`, or ` · failed`. `outcome` is whether the
 /// call worked and its summary ([`ToolResult::summary`]). `name` may be as Exo lists the tool or
 /// as Claude Code names it. What the model searched for is quoted as [`quotable`] leaves it,
-/// on one line of at most [`LINE_QUERY`] characters.
+/// on one line of at most [`LINE_QUERY`] characters. What a tool that acts did comes from its
+/// domain module's `line`.
 pub(crate) fn step_line(name: &str, arguments: &Value, outcome: Option<(bool, &str)>) -> String {
     let name = name.strip_prefix(SERVER_PREFIX).unwrap_or(name);
+    let acted = act_mail::line(name, arguments, outcome)
+        .or_else(|| act_draft::line(name, arguments, outcome))
+        .or_else(|| act_calendar::line(name, arguments, outcome));
+    if let Some(line) = acted {
+        return line;
+    }
     let text = |argument: &str| {
         arguments
             .get(argument)
@@ -709,6 +898,12 @@ pub(crate) fn step_line(name: &str, arguments: &Value, outcome: Option<(bool, &s
         "read_notes" => "Read notes".to_owned(),
         _ => "Used a tool".to_owned(),
     };
+    with_outcome(did, outcome)
+}
+
+/// `did`, which says what a call did, with how the call ended: its summary after a dot when it
+/// worked and has one, ` · failed` when it didn't, and nothing while it is under way.
+fn with_outcome(did: String, outcome: Option<(bool, &str)>) -> String {
     match outcome {
         Some((true, summary)) if !summary.is_empty() => format!("{did} · {summary}"),
         Some((false, _)) => format!("{did} · failed"),
