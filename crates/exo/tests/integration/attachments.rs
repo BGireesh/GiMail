@@ -123,10 +123,7 @@ fn a_download_says_so_and_offers_show_until_it_goes() {
     exo::downloads::choose(&app.harness.ctx, folder.clone()).expect("chosen");
     open_board_deck(&mut app);
     cmd_click(&mut app, pos2(320.0, 368.0));
-    // The notification comes a moment after the file is written.
-    wait_for(&mut app, |app| {
-        !app.mail().file_notifications().is_empty()
-    });
+    wait_for(&mut app, |_| !saved(&folder).is_empty());
     assert_eq!(saved(&folder), [DECK]);
     assert_eq!(
         app.mail().file_notifications(),
