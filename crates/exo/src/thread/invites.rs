@@ -273,12 +273,21 @@ impl ThreadView {
     }
 
     /// The conversation's invitation you can answer: the
-    /// invite of the message whose id is the thread's, else of its first message. Once the
-    /// organizer has sent it again (at another time, say), it's the newest one.
+    /// invite of the message whose id is the thread's, else of its first message. Once its sender
+    /// has sent it again (at another time, say) or called it off, it's their newest. Anyone can
+    /// reply here with an `.ics` that copies its UID and organizer, so another sender's never
+    /// takes its place, and neither does one in Spam or Trash.
     pub fn conversation_invite(&self) -> Option<&invite::Invite> {
         let first = self.detail.as_ref()?.messages.first()?;
         let invites = &self.invite_state.invites;
-        let original = invites.get(&self.id).or_else(|| invites.get(&first.id))?;
+        let (original_id, original) = invites
+            .get_key_value(&self.id)
+            .or_else(|| invites.get_key_value(&first.id))?;
+        let sender = |message: &MessageDetail| {
+            let from = message.from.as_ref()?;
+            Some(from.email.trim().to_ascii_lowercase()).filter(|email| !email.is_empty())
+        };
+        let original_sender = self.message(original_id).and_then(sender);
         let organizer = |parsed: &invite::Invite| {
             parsed
                 .organizer
@@ -288,8 +297,19 @@ impl ThreadView {
         self.messages()
             .iter()
             .rev()
+            .filter(|message| {
+                original_sender.is_some()
+                    && sender(message) == original_sender
+                    && !message.has_label(exo_store::labels::SPAM)
+                    && !message.has_label(exo_store::labels::TRASH)
+            })
             .filter_map(|message| invites.get(&message.id))
-            .find(|parsed| parsed.uid == original.uid && organizer(parsed) == organizer(original))
+            .find(|parsed| {
+                (parsed.request || parsed.cancelled)
+                    && !parsed.occurrence
+                    && parsed.uid == original.uid
+                    && organizer(parsed) == organizer(original)
+            })
             .or(Some(original))
             .filter(|parsed| parsed.can_respond(self.invite_me(parsed)))
     }

@@ -430,6 +430,8 @@ impl CalendarProvider for GoogleCalendar {
                 Some(event) if !invite.invites_to(&event) => {
                     return Err(Error::InviteMismatch);
                 }
+                // `Add To Calendar` of an event that's there already keeps the answer it has.
+                Some(_) if status == RsvpStatus::NeedsAction => return Ok(None),
                 Some(event) => event,
                 // Calendar won't take an unknown sender's event, which the mail answers.
                 None if links.is_some() => return Err(Error::UnknownSender),

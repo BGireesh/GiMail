@@ -120,6 +120,8 @@ pub struct Invite {
     pub counter: bool,
     /// It repeats (`RRULE`, `EXRULE`, `RDATE` or `EXDATE`).
     pub recurring: bool,
+    /// It's about one occurrence of a series (`RECURRENCE-ID`), not the whole of it.
+    pub occurrence: bool,
     /// The calendar that made it (`PRODID`).
     pub product: String,
     /// Attendees: name, address, answer.
@@ -281,6 +283,7 @@ pub fn parse(ics: &str) -> Option<Invite> {
         cancelled: false,
         counter: false,
         recurring: false,
+        occurrence: false,
         product: String::new(),
         attendees: Vec::new(),
         organizer: None,
@@ -322,6 +325,7 @@ pub fn parse(ics: &str) -> Option<Invite> {
             "COMMENT" if comment.is_none() => comment = Some(unescape(value)),
             "STATUS" => status = value.trim().to_ascii_uppercase(),
             "RRULE" | "EXRULE" | "RDATE" | "EXDATE" => invite.recurring = true,
+            "RECURRENCE-ID" => invite.occurrence = true,
             "DTSTART" => {
                 parsed_start = Some(when_of(value, params.get("TZID"), params.get("VALUE"))?);
             }
