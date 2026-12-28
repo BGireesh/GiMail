@@ -93,12 +93,11 @@ fn cmd_click(app: &mut Fixture, at: egui::Pos2) {
     app.settle();
 }
 
-/// Waits until `done` holds, at most five seconds.
+/// Waits until `done` holds, at most ten seconds.
 fn wait_for(app: &mut Fixture, mut done: impl FnMut(&Fixture) -> bool) {
-    for _ in 0..20 {
-        if done(app) {
-            return;
-        }
+    // The app's time passes at once here, but files are written in real time.
+    let started = std::time::Instant::now();
+    while !done(app) && started.elapsed() < std::time::Duration::from_secs(10) {
         app.wait(0.25);
     }
 }
@@ -124,7 +123,10 @@ fn a_download_says_so_and_offers_show_until_it_goes() {
     exo::downloads::choose(&app.harness.ctx, folder.clone()).expect("chosen");
     open_board_deck(&mut app);
     cmd_click(&mut app, pos2(320.0, 368.0));
-    wait_for(&mut app, |_| !saved(&folder).is_empty());
+    // The notification comes a moment after the file is written.
+    wait_for(&mut app, |app| {
+        !app.mail().file_notifications().is_empty()
+    });
     assert_eq!(saved(&folder), [DECK]);
     assert_eq!(
         app.mail().file_notifications(),
@@ -210,7 +212,8 @@ fn download_all_zips_a_messages_files_into_the_download_folder() {
     );
     let at = download_all(&mut app);
     app.click(at);
-    wait_for(&mut app, |_| !saved(&folder).is_empty());
+    // The notification comes a moment after the file is written.
+    wait_for(&mut app, |app| !app.mail().file_notifications().is_empty());
     assert_eq!(saved(&folder), ["offsite_venue_and_agenda_1.zip"]);
     assert_eq!(
         app.mail().file_notifications(),
