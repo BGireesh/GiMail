@@ -1567,6 +1567,11 @@ mod tests {
                 "{method}"
             );
         }
+        assert_eq!(
+            answered("eve@evil.example", &inbox, ics("CANCEL", original, me, "")).as_deref(),
+            Some(original),
+            "a forged cancellation"
+        );
         // One occurrence called off leaves the series to answer. The whole event called off
         // leaves nothing.
         let occurrence = "RECURRENCE-ID:20261118T150000Z\r\n";

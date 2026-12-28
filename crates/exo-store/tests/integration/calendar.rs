@@ -1178,6 +1178,21 @@ async fn adding_an_invite_thats_on_the_calendar_keeps_my_answer() {
         .insert_event(ACCOUNT, &wire, None)
         .await
         .expect("inserts");
+    harness
+        .store
+        .sync_events(ACCOUNT, date(2026, 11, 20)..date(2026, 11, 21), &new_york())
+        .await
+        .expect("syncs");
+    let cached = async || {
+        friday(&harness)
+            .await
+            .into_iter()
+            .find(|stored| stored.event.id.as_deref() == Some("e0event0008"))
+            .expect("cached")
+            .event
+            .my_rsvp(ACCOUNT)
+    };
+    assert_eq!(cached().await, Some(RsvpStatus::Accepted));
     // The file names no organizer, and the event is mine.
     let file = Event {
         ical_uid: Some("e0event0008@google.com".into()),
@@ -1202,7 +1217,9 @@ async fn adding_an_invite_thats_on_the_calendar_keeps_my_answer() {
         )
         .await
         .expect("queues");
+    assert_eq!(cached().await, Some(RsvpStatus::Accepted), "while it waits");
     let outcomes = flush(&harness).await;
+    assert_eq!(cached().await, Some(RsvpStatus::Accepted), "once it's sent");
     assert!(
         !outcomes
             .iter()
