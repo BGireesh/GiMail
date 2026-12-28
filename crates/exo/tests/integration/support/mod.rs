@@ -324,6 +324,7 @@ fn launch(
 ) -> Harness<'static, App> {
     let now = now.clone();
     let clock = Clock::new(move || now.lock().expect("the clock's lock").clone());
+    let opened = clock.now().timestamp();
     let credentials = credentials(endpoints, microsoft);
     let assets = exo::assets_dir();
     let store_dir = dir.to_owned();
@@ -332,8 +333,8 @@ fn launch(
         .with_os(egui::os::OperatingSystem::Mac)
         .with_step_dt(1.0 / 60.0)
         .build_eframe(move |cc| {
-            let account =
-                Account::open(&store_dir, credentials, cc.egui_ctx.clone()).expect("store opens");
+            let account = Account::open_at(&store_dir, credentials, cc.egui_ctx.clone(), opened)
+                .expect("store opens");
             App::new(cc, &assets, Start::Mail(Box::new(account)), clock).expect("launches")
         });
     // Tests run side by side, in this process and others, and the cache in the temp directory is

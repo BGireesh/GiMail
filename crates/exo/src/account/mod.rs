@@ -534,6 +534,25 @@ impl Account {
         Self::open_on(dir, credentials, ctx, new_runtime()?)
     }
 
+    /// [`open`](Self::open) on a local mock whose clock says `now`. How far back All Mail goes is
+    /// measured from then rather than from today, so the store holds the same of the mock's mail
+    /// whatever day it is. Real accounts take no notice of it.
+    pub fn open_at(
+        dir: &Path,
+        credentials: Credentials,
+        ctx: egui::Context,
+        now: jiff::Timestamp,
+    ) -> Result<Self, OpenError> {
+        Self::open_on_with_pace(
+            dir,
+            credentials,
+            ctx,
+            new_runtime()?,
+            PaceIntervals::default(),
+            Some(now),
+        )
+    }
+
     /// Opens the store on an existing Tokio `runtime` shared across an [`crate::App`] session.
     pub(crate) fn open_on(
         dir: &Path,
@@ -541,7 +560,14 @@ impl Account {
         ctx: egui::Context,
         runtime: Arc<Runtime>,
     ) -> Result<Self, OpenError> {
-        Self::open_on_with_pace(dir, credentials, ctx, runtime, PaceIntervals::default())
+        Self::open_on_with_pace(
+            dir,
+            credentials,
+            ctx,
+            runtime,
+            PaceIntervals::default(),
+            None,
+        )
     }
 
     pub(crate) fn open_on_with_pace(
@@ -550,6 +576,7 @@ impl Account {
         ctx: egui::Context,
         runtime: Arc<Runtime>,
         pace_intervals: PaceIntervals,
+        mock_now: Option<jiff::Timestamp>,
     ) -> Result<Self, OpenError> {
         let (email, key, provider) = (
             credentials.email().to_owned(),
@@ -573,6 +600,7 @@ impl Account {
                     down: std::time::Duration::ZERO,
                     bounce: std::time::Duration::ZERO,
                 },
+                backfill_now: mock_now,
                 ..exo_store::Options::default()
             };
             block_on_runtime(
@@ -2507,6 +2535,7 @@ mod tests {
                 fast: Duration::from_millis(250),
                 medium: Duration::from_secs(5),
             },
+            None,
         )
         .expect("opens");
         let power = PowerSource::fixed(Power::Battery);
