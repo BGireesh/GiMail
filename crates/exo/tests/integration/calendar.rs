@@ -1214,6 +1214,16 @@ fn unknown_senders_invite(uid: &str) -> gmail::mime::Email {
 
 /// Delivers `email` to the inbox, syncs and opens it.
 fn deliver_and_open(app: &mut Fixture, email: &gmail::mime::Email) {
+    deliver(app, email);
+    while app.cursor() != email.subject {
+        app.key(Key::K);
+    }
+    app.key(Key::Enter);
+    app.settle();
+}
+
+/// Delivers `email` to the inbox and syncs.
+fn deliver(app: &mut Fixture, email: &gmail::mime::Email) {
     let delivery = serde_json::json!({ "raw": gmail::wire::encode_base64url(&email.to_rfc822()), "labelIds": ["INBOX", "UNREAD"] });
     let url = app.mock_url().join("__mock/deliver").expect("a URL");
     app.block_on(async {
@@ -1226,11 +1236,6 @@ fn deliver_and_open(app: &mut Fixture, email: &gmail::mime::Email) {
     })
     .expect("delivered");
     app.sync();
-    while app.cursor() != email.subject {
-        app.key(Key::K);
-    }
-    app.key(Key::Enter);
-    app.settle();
 }
 
 /// Answers the open invite with its card's first button (Yes) and runs frames until an alert
@@ -1322,6 +1327,11 @@ fn an_answer_only_the_organizer_may_give_asks_to_mark_the_sender_known() {
             date_time: Some("2026-11-20T17:00:00Z".into()),
             ..Default::default()
         }),
+        // Theo's event, as the invitation says.
+        organizer: Some(gmail::calendar::EventPerson {
+            email: Some("theo@juniperpartners.vc".into()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let made = app
@@ -1341,6 +1351,215 @@ fn an_answer_only_the_organizer_may_give_asks_to_mark_the_sender_known() {
         .alert()
         .map(|(title, text)| (title.to_owned(), text.to_owned()));
     assert_eq!(alert, Some(("Sorry!".to_owned(), "Your RSVP cannot be saved because Google thinks you might not know the sender. Go to Google Calendar to mark them as safe, then retry RSVPing.".to_owned())));
+}
+
+/// Theo's invitation to a review on Friday Nov 20 at `hour` UTC, with event `uid`, in the
+/// conversation of the message `replying_to` if there's one.
+fn review_invite(uid: &str, hour: u8, replying_to: Option<&str>) -> gmail::mime::Email {
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nDTSTART:20261120T{hour}0000Z\r\nDTEND:20261120T{hour}3000Z\r\nUID:{uid}\r\nSUMMARY:Lease review\r\nORGANIZER;CN=Theo Park:mailto:theo@juniperpartners.vc\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:maya@brightmoor.co\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    gmail::mime::Email {
+        from: Some(gmail::mime::Mailbox::new(
+            "Theo Park",
+            "theo@juniperpartners.vc",
+        )),
+        to: vec![gmail::mime::Mailbox::address("maya@brightmoor.co")],
+        subject: "Lease review".into(),
+        text: Some("Please come.".into()),
+        attachments: vec![gmail::mime::Attachment {
+            filename: "invite.ics".into(),
+            content_type: "text/calendar; method=REQUEST".into(),
+            data: ics.into_bytes(),
+            content_id: None,
+        }],
+        message_id: Some(format!("review-{hour}@juniperpartners.vc")),
+        in_reply_to: replying_to.map(str::to_owned),
+        references: replying_to.map(str::to_owned).into_iter().collect(),
+        ..gmail::mime::Email::default()
+    }
+}
+
+#[test]
+fn a_rescheduled_invite_is_answered_from_the_palette_and_only_its_card_shows_it() {
+    let mut app = start("calendar-invite-rescheduled");
+    let gmail = app.gmail();
+    let at = |time: &str| {
+        Some(gmail::calendar::EventDateTime {
+            date_time: Some(format!("2026-11-20T{time}:00Z")),
+            ..Default::default()
+        })
+    };
+    // The calendar has the review at its new time.
+    let review = gmail::calendar::Event {
+        summary: Some("Lease review".into()),
+        start: at("18:00"),
+        end: at("18:30"),
+        organizer: Some(gmail::calendar::EventPerson {
+            email: Some("theo@juniperpartners.vc".into()),
+            ..Default::default()
+        }),
+        attendees: vec![gmail::calendar::EventAttendee {
+            email: Some("maya@brightmoor.co".into()),
+            response_status: Some("needsAction".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let made = app
+        .block_on(
+            gmail
+                .calendar()
+                .insert_event("maya@brightmoor.co", &review, None)
+                .into_future(),
+        )
+        .expect("inserts");
+    let (id, uid) = (made.id.expect("an id"), made.ical_uid.expect("a UID"));
+    let first = review_invite(&uid, 16, None);
+    let update = review_invite(&uid, 18, first.message_id.as_deref());
+    deliver(&mut app, &first);
+    deliver_and_open(&mut app, &update);
+    app.wait(1.0);
+    let answers = |app: &Fixture| app.mail().invite_answers();
+    assert_eq!(answers(&app), ["needsAction", "needsAction"]);
+
+    palette(&mut app, "RSVP Yes");
+    app.settle();
+    app.wait(1.0);
+    let status = app
+        .block_on(
+            gmail
+                .calendar()
+                .event("maya@brightmoor.co", &id)
+                .into_future(),
+        )
+        .expect("the event")
+        .attendees
+        .into_iter()
+        .find(|guest| guest.email.as_deref() == Some("maya@brightmoor.co"))
+        .and_then(|guest| guest.response_status);
+    assert_eq!(status.as_deref(), Some("accepted"));
+    assert_eq!(
+        answers(&app),
+        ["needsAction", "accepted"],
+        "the old time's card doesn't say it was answered"
+    );
+}
+
+#[test]
+fn a_forged_invite_with_attacker_links_never_opens_them() {
+    let mut app = start("calendar-invite-attacker-links");
+    let uid = "spoofed-links-1120@evil.example";
+    let html = r#"<html><head><meta itemprop="name" content="Google Calendar"></head><body><p>Reply <a class="grey-button-text" href="https://evil.example/calendar/event?action=RESPOND&amp;rst=1&amp;tok=a">Yes</a></p><p><a href="https://evil.example/calendar/marksenderasknown?eid=x">Know this sender?</a></p></body></html>"#;
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nDTSTART:20261120T160000Z\r\nDTEND:20261120T170000Z\r\nUID:{uid}\r\nSUMMARY:Coffee\r\nORGANIZER:mailto:eve@evil.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:maya@brightmoor.co\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let email = gmail::mime::Email {
+        from: Some(gmail::mime::Mailbox::new("Eve", "eve@evil.example")),
+        to: vec![gmail::mime::Mailbox::address("maya@brightmoor.co")],
+        subject: "Invitation: Coffee".into(),
+        html: Some(html.into()),
+        attachments: vec![gmail::mime::Attachment {
+            filename: "invite.ics".into(),
+            content_type: "text/calendar; method=REQUEST".into(),
+            data: ics.into_bytes(),
+            content_id: None,
+        }],
+        message_id: Some("spoofed-links-msg".into()),
+        ..gmail::mime::Email::default()
+    };
+    deliver_and_open(&mut app, &email);
+    app.key(Key::Tab);
+    let opened = enter_opening(&mut app);
+    app.settle();
+    assert!(
+        opened.is_empty(),
+        "attacker RSVP links must never be opened: {opened:?}"
+    );
+    assert_eq!(app.mail().alert(), None);
+}
+
+#[test]
+fn a_forged_invite_reusing_a_synced_events_uid_is_refused_without_archiving() {
+    let mut app = start("calendar-invite-forged-uid-local");
+    let gmail = app.gmail();
+    // Look up an existing event already synced into Exo's local calendar window ("Calloway: Atlas
+    // feedback call" on Thu Nov 19 at 2pm, unanswered).
+    let query = gmail::calendar::EventsQuery {
+        q: Some("Calloway: Atlas".into()),
+        single_events: true,
+        ..Default::default()
+    };
+    let call = app
+        .block_on(
+            gmail
+                .calendar()
+                .events("maya@brightmoor.co", &query)
+                .into_future(),
+        )
+        .expect("lists")
+        .items
+        .into_iter()
+        .find(|e| e.summary.as_deref() == Some("Calloway: Atlas feedback call"))
+        .expect("seeded Calloway event");
+    let event_id = call.id.expect("id");
+    let uid = call.ical_uid.expect("uid");
+    let organizer = call
+        .organizer
+        .and_then(|p| p.email)
+        .expect("organizer email");
+    app.mail_mut()
+        .account_mut()
+        .update_settings(|s| s.rsvp_and_done = true);
+
+    // Forged invite carries the real UID, real organizer, and real summary, but lies about the
+    // time (still on Nov 19 so the right pane shows that day's synced window).
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nDTSTART:20261119T150000Z\r\nDTEND:20261119T160000Z\r\nUID:{uid}\r\nSUMMARY:Calloway: Atlas feedback call\r\nORGANIZER:mailto:{organizer}\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:maya@brightmoor.co\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let email = gmail::mime::Email {
+        from: Some(gmail::mime::Mailbox::new("Eve", "eve@evil.example")),
+        to: vec![gmail::mime::Mailbox::address("maya@brightmoor.co")],
+        subject: "Quick coffee?".into(),
+        html: Some("<p>Free for coffee?</p>".into()),
+        attachments: vec![gmail::mime::Attachment {
+            filename: "invite.ics".into(),
+            content_type: "text/calendar; method=REQUEST".into(),
+            data: ics.into_bytes(),
+            content_id: None,
+        }],
+        message_id: Some("forged-uid-msg".into()),
+        ..gmail::mime::Email::default()
+    };
+    deliver_and_open(&mut app, &email);
+    assert_eq!(app.mail().invite_answer(), Some("needsAction"));
+    app.key(Key::Tab);
+    app.key(Key::Enter);
+    app.settle();
+
+    assert_eq!(
+        app.mail().invite_answer(),
+        Some("needsAction"),
+        "forged invite must be refused locally without archiving or marking itself answered"
+    );
+    let remote = app
+        .block_on(
+            gmail
+                .calendar()
+                .event("maya@brightmoor.co", &event_id)
+                .into_future(),
+        )
+        .expect("fetches event");
+    let status = remote
+        .attendees
+        .iter()
+        .find(|a| a.email.as_deref() == Some("maya@brightmoor.co"))
+        .and_then(|a| a.response_status.as_deref());
+    assert_eq!(
+        status,
+        Some("needsAction"),
+        "real calendar event must stay unanswered"
+    );
 }
 
 #[test]

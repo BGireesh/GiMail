@@ -215,7 +215,7 @@ pub(super) fn empty_days(
     while day <= to {
         let next = day.tomorrow().ok();
         // An event touches a day it overlaps, or starts in when it has no length.
-        if let (Some(opens), Some(closes)) = (midnight(day), next.and_then(&midnight))
+        if let (Some(opens), Some(closes)) = (midnight(day), next.and_then(midnight))
             && !spans
                 .iter()
                 .any(|(start, end)| *start < closes && (*end > opens || *start >= opens))

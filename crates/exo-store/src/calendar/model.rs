@@ -250,6 +250,17 @@ impl EventTime {
         Self::Timed { at, time_zone }
     }
 
+    /// Whether two boundaries name the same civil date (all-day) or instant (timed), ignoring
+    /// time-zone display metadata.
+    #[must_use]
+    pub fn same_moment(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::AllDay(a), Self::AllDay(b)) => a == b,
+            (Self::Timed { at: a, .. }, Self::Timed { at: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
     /// Constructs an [`EventTime`] from `zoned`, as all-day or timed.
     #[must_use]
     pub fn from_zoned(zoned: &Zoned, all_day: bool) -> Self {
@@ -858,6 +869,58 @@ pub struct CalendarEvent {
 }
 
 impl CalendarEvent {
+    /// This event's non-empty trimmed iCalendar `UID`, if any.
+    #[must_use]
+    pub fn trimmed_uid(&self) -> Option<&str> {
+        self.ical_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty())
+    }
+
+    /// Whether `event` on the calendar is the event this invitation describes.
+    ///
+    /// An invitation names its target by `ical_uid`, which any sender can copy into a forged
+    /// `.ics`. Requiring matching `ical_uid`, `organizer`, `summary`, and (for non-recurring
+    /// events) `start`/`end` ensures an invitation only binds to an event whose identity matches
+    /// across server RSVPs, optimistic cache updates, and UI status reads. An invitation that
+    /// names no organizer matches only an event with none or that's mine, which is what adding
+    /// such a file to the calendar makes.
+    #[must_use]
+    pub fn invites_to(&self, event: &Self) -> bool {
+        fn organizer(ev: &CalendarEvent) -> Option<&str> {
+            ev.organizer
+                .as_ref()
+                .and_then(|person| person.email.as_deref())
+                .map(str::trim)
+                .filter(|email| !email.is_empty())
+        }
+        let same_uid = self
+            .trimmed_uid()
+            .zip(event.trimmed_uid())
+            .is_some_and(|(a, b)| a == b);
+        let same_organizer = match (organizer(self), organizer(event)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            (None, Some(_)) => event.organizer.as_ref().is_some_and(|who| who.is_self),
+            (Some(_), None) => false,
+        };
+        let same_summary = self.summary.as_deref().map(str::trim).unwrap_or_default()
+            == event.summary.as_deref().map(str::trim).unwrap_or_default();
+        let same_when = event.is_recurring()
+            || (self
+                .start
+                .as_ref()
+                .zip(event.start.as_ref())
+                .is_some_and(|(a, b)| a.same_moment(b))
+                && self
+                    .end
+                    .as_ref()
+                    .zip(event.end.as_ref())
+                    .is_some_and(|(a, b)| a.same_moment(b)));
+        same_uid && same_organizer && same_summary && same_when
+    }
+
     /// Whether `me` organizes this event.
     #[must_use]
     pub fn is_me_organizer(&self, me: &str) -> bool {
@@ -1042,6 +1105,109 @@ mod tests {
 
     use super::*;
     use crate::calendar::recurrence::{End, Frequency};
+
+    #[test]
+    fn an_invitation_answers_only_the_event_it_shows() {
+        let start: Timestamp = "2026-11-20T16:00:00Z".parse().expect("ts");
+        let end: Timestamp = "2026-11-20T17:00:00Z".parse().expect("ts");
+        let later: Timestamp = "2026-11-20T18:00:00Z".parse().expect("ts");
+        let person = |email: &str| EventPerson {
+            email: Some(email.into()),
+            ..EventPerson::default()
+        };
+        let invite = CalendarEvent {
+            ical_uid: Some("uid-1".into()),
+            summary: Some("Lunch".into()),
+            start: Some(EventTime::timed(start, None)),
+            end: Some(EventTime::timed(end, None)),
+            organizer: Some(person("Bob@Example.com")),
+            ..CalendarEvent::default()
+        };
+        let matching = CalendarEvent {
+            summary: Some("Lunch ".into()),
+            start: Some(EventTime::timed(start, Some("America/New_York".into()))),
+            end: Some(EventTime::timed(end, Some("America/New_York".into()))),
+            organizer: Some(person("bob@example.com")),
+            ..invite.clone()
+        };
+        assert!(invite.invites_to(&matching));
+
+        for mismatched in [
+            CalendarEvent {
+                organizer: Some(person("eve@example.com")),
+                ..matching.clone()
+            },
+            CalendarEvent {
+                organizer: None,
+                ..matching.clone()
+            },
+            CalendarEvent {
+                summary: Some("Board meeting".into()),
+                ..matching.clone()
+            },
+            CalendarEvent {
+                start: Some(EventTime::timed(later, None)),
+                ..matching.clone()
+            },
+            CalendarEvent {
+                end: Some(EventTime::timed(later, None)),
+                ..matching.clone()
+            },
+            CalendarEvent {
+                ical_uid: Some("uid-2".into()),
+                ..matching.clone()
+            },
+        ] {
+            assert!(!invite.invites_to(&mismatched));
+        }
+
+        // An invitation without an organizer or UID answers nothing.
+        assert!(
+            !CalendarEvent {
+                organizer: None,
+                ..invite.clone()
+            }
+            .invites_to(&matching)
+        );
+        // Unless the event is on nobody's name or mine, as one added from such a file is.
+        let unorganized = CalendarEvent {
+            organizer: None,
+            ..invite.clone()
+        };
+        let mine = CalendarEvent {
+            organizer: Some(EventPerson {
+                is_self: true,
+                ..person("me@example.com")
+            }),
+            ..matching.clone()
+        };
+        assert!(unorganized.invites_to(&unorganized));
+        assert!(unorganized.invites_to(&mine));
+        assert!(!invite.invites_to(&mine), "it names another organizer");
+        assert!(
+            !unorganized.invites_to(&CalendarEvent {
+                start: Some(EventTime::timed(later, None)),
+                ..mine
+            }),
+            "at another time"
+        );
+        let blank_uid = CalendarEvent {
+            ical_uid: Some("   ".into()),
+            ..invite.clone()
+        };
+        assert!(!blank_uid.invites_to(&CalendarEvent {
+            ical_uid: Some("   ".into()),
+            ..matching.clone()
+        }));
+
+        // Recurring occurrences share the series UID/organizer/title across different dates.
+        assert!(invite.invites_to(&CalendarEvent {
+            recurring_event_id: Some("series-1".into()),
+            start: Some(EventTime::timed(later, None)),
+            end: Some(EventTime::timed(later, None)),
+            ..matching
+        }));
+    }
 
     #[test]
     fn account_keys_separate_google_and_microsoft_same_email() {

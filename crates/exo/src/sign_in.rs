@@ -301,6 +301,7 @@ impl SignIn {
             ctx.clone(),
             self.runtime.clone(),
             self.pace,
+            None,
         )?;
         account.follow_power(&self.power);
         account.sign_in_calendars_with(calendars);

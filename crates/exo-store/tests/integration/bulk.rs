@@ -237,18 +237,25 @@ async fn undoing_a_bulk_action_leaves_what_already_had_it() {
         .cloned()
         .collect();
     assert!(stored.len() < everything.len());
-    // Threads Gmail's query finds that the store has outside Done (drafts, sent-only mail)
-    // aren't rows of Done, so they're left alone.
+    // Threads Gmail's query finds that the store has outside Done (drafts, unmuted inbox threads
+    // with a message out of the inbox) aren't rows of Done, so they're left alone. Stored Done
+    // threads below Done's display coverage floor are still real rows of Done and are labelled.
     let mut elsewhere = Vec::new();
     for thread in everything.difference(&stored) {
-        if harness
+        let Some(detail) = harness
             .store
             .thread(&exo_store::ThreadId::new(thread.clone()))
             .await
             .unwrap()
-            .is_some()
-            && !before.contains(thread)
-        {
+        else {
+            continue;
+        };
+        let outside_done = (!detail.muted && detail.labels.iter().any(|label| label == "INBOX"))
+            || detail
+                .messages
+                .iter()
+                .all(exo_store::MessageDetail::is_draft);
+        if outside_done && !before.contains(thread) {
             elsewhere.push(thread.clone());
         }
     }

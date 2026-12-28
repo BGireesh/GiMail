@@ -98,7 +98,10 @@ impl Harness {
     }
 
     /// A fresh mock built from `config`, and an empty store opened with `options`.
-    pub async fn start_with(config: Config, options: Options) -> Self {
+    pub async fn start_with(config: Config, mut options: Options) -> Self {
+        if options.backfill_now == Some(Config::default().now.timestamp()) {
+            options.backfill_now = Some(config.now.timestamp());
+        }
         let server = MockServer::start(config).await.expect("mock starts");
         let dir = TempDir::new();
         let store = Store::open_with(

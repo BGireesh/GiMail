@@ -150,9 +150,10 @@ impl Inner {
                     })
                 });
         }
+        let now = self.backfill_now.unwrap_or_else(Timestamp::now);
         if cursor
             .as_ref()
-            .is_some_and(|cursor| finished(cursor, limit, self.backfill_now()))
+            .is_some_and(|cursor| finished(cursor, limit, now))
         {
             return Ok(Page {
                 listed: 0,
@@ -212,16 +213,8 @@ impl Inner {
         Ok(Page {
             listed: ids.len(),
             seen: updated.seen,
-            more: !finished(&updated, limit, self.backfill_now()),
+            more: !finished(&updated, limit, now),
         })
-    }
-}
-
-impl Inner {
-    /// The time the All Mail pass's window is measured from
-    /// ([`Options::backfill_now`](crate::Options::backfill_now)).
-    fn backfill_now(&self) -> Timestamp {
-        self.backfill_now.unwrap_or_else(Timestamp::now)
     }
 
     /// Whether `list` has [`WARM`] threads stored without a gap, or everything Gmail has.
@@ -457,5 +450,21 @@ mod tests {
             order(None),
             "lists without a pass don't change the round"
         );
+    }
+
+    #[test]
+    fn window_limit_uses_reference_time() {
+        let now: Timestamp = "2026-11-17T14:00:00Z".parse().expect("ts");
+        let cursor = |oldest_ms: i64| ListCursor {
+            id: ListId::All.key().to_owned(),
+            page_token: Some("next".into()),
+            min_sort: Some(oldest_ms),
+            complete: false,
+            seen: 10,
+            before: None,
+        };
+        let cutoff = now.as_millisecond() - WINDOW_MS;
+        assert!(!finished(&cursor(cutoff), Limit::Window(WINDOW_MS), now));
+        assert!(finished(&cursor(cutoff - 1), Limit::Window(WINDOW_MS), now));
     }
 }

@@ -252,32 +252,65 @@ impl ThreadView {
         Some(Submitted::Answer(answered, response))
     }
 
-    /// Shows the calendar's answer to the invite with UID `uid` on its cards, rather than the
-    /// `.ics`'s answer. It's what was answered before, from here or elsewhere.
-    pub fn show_calendar_answer(&mut self, uid: &str, response: invite::Response) {
+    /// Sets or clears the calendar's answer on message `id`'s invite card, overriding the `.ics`'s
+    /// original answer when `Some` and restoring it when `None`.
+    pub fn show_calendar_answer(&mut self, id: &str, response: Option<invite::Response>) {
+        if let Some(parsed) = self.invite_state.invites.get_mut(id) {
+            parsed.saved = response;
+        }
+    }
+
+    /// The cards of the invite with UID `uid` go back to the `.ics`'s original answer.
+    pub fn clear_calendar_answer(&mut self, uid: &str) {
         for parsed in self
             .invite_state
             .invites
             .values_mut()
             .filter(|parsed| parsed.uid == uid)
         {
-            let me = parsed
-                .calendar_account(&self.me, &self.invite_state.calendar_accounts)
-                .to_owned();
-            if parsed.answer_of(&me) != Some(response) {
-                parsed.answer(&me, response);
-            }
+            parsed.saved = None;
         }
     }
 
     /// The conversation's invitation you can answer: the
-    /// invite of the message whose id is the thread's, else of its first message.
+    /// invite of the message whose id is the thread's, else of its first message. Once its sender
+    /// has sent it again (at another time, say) or called it off, it's their newest. Anyone can
+    /// reply here with an `.ics` that copies its UID and organizer, so another sender's never
+    /// takes its place, and neither does one in Spam or Trash.
     pub fn conversation_invite(&self) -> Option<&invite::Invite> {
         let first = self.detail.as_ref()?.messages.first()?;
-        self.invite_state
-            .invites
-            .get(&self.id)
-            .or_else(|| self.invite_state.invites.get(&first.id))
+        let invites = &self.invite_state.invites;
+        let (original_id, original) = invites
+            .get_key_value(&self.id)
+            .or_else(|| invites.get_key_value(&first.id))?;
+        let sender = |message: &MessageDetail| {
+            let from = message.from.as_ref()?;
+            Some(from.email.trim().to_ascii_lowercase()).filter(|email| !email.is_empty())
+        };
+        let original_sender = self.message(original_id).and_then(sender);
+        let organizer = |parsed: &invite::Invite| {
+            parsed
+                .organizer
+                .as_ref()
+                .map(|(_, email)| email.trim().to_lowercase())
+        };
+        self.messages()
+            .iter()
+            .rev()
+            .filter(|message| {
+                original_sender.is_some()
+                    && sender(message) == original_sender
+                    && !message.has_label(exo_store::labels::SPAM)
+                    && !message.has_label(exo_store::labels::TRASH)
+            })
+            .filter_map(|message| invites.get(&message.id))
+            .find(|parsed| {
+                (parsed.request || parsed.cancelled)
+                    && !parsed.occurrence
+                    && parsed.uid == original.uid
+                    && organizer(parsed) == organizer(original)
+            })
+            .or(Some(original))
             .filter(|parsed| parsed.can_respond(self.invite_me(parsed)))
     }
 
@@ -312,6 +345,20 @@ impl ThreadView {
             .iter()
             .find(|(_, parsed)| parsed.uid == uid)
             .map(|(id, _)| id.as_str())
+    }
+
+    /// Message `id`'s parsed invite.
+    pub fn message_invite(&self, id: &str) -> Option<&invite::Invite> {
+        self.invite_state.invites.get(id)
+    }
+
+    /// The thread's parsed invites, each with its message's id.
+    pub fn invites(&self) -> Vec<(String, invite::Invite)> {
+        self.invite_state
+            .invites
+            .iter()
+            .map(|(id, parsed)| (id.clone(), parsed.clone()))
+            .collect()
     }
 
     /// The UIDs of the thread's invites.

@@ -386,6 +386,20 @@ impl crate::Mail {
             .map(Response::status)
     }
 
+    /// My answer on each of the open conversation's invite cards, oldest first (for tests).
+    pub fn invite_answers(&self) -> Vec<&'static str> {
+        let Some(thread) = &self.thread else {
+            return Vec::new();
+        };
+        thread
+            .messages()
+            .iter()
+            .filter_map(|message| thread.message_invite(&message.id))
+            .filter_map(|invite| invite.answer_of(&self.calendar_invite_account(invite)))
+            .map(Response::status)
+            .collect()
+    }
+
     /// `email`'s calendar as the cache of colleagues' calendars holds it, if it does (for tests).
     pub fn calendar_cached(&self, email: &str) -> Option<exo_store::CachedGuest> {
         self.account.calendar_cached(email)
@@ -1328,7 +1342,11 @@ impl crate::Mail {
 
     /// The events the data holds, as the calendar shows them: declined ones only when the
     /// settings show them, or when they're `invite` or the one whose details are open.
-    pub(super) fn calendar_events(&self, now: &Zoned, invite: Option<&str>) -> Vec<Event> {
+    pub(super) fn calendar_events(
+        &self,
+        now: &Zoned,
+        invite: Option<&exo_store::CalendarEvent>,
+    ) -> Vec<Event> {
         let open = self
             .calendar
             .details
@@ -1347,20 +1365,20 @@ impl crate::Mail {
         data.events
             .iter()
             .filter_map(|stored| {
+                let matches_invite = invite.is_some_and(|inv| inv.invites_to(&stored.event));
                 // Me on another account's calendar is that account.
                 let list = lists.get(stored.calendar_id.as_str()).copied();
-                Event::new(
+                let event = Event::new(
                     stored,
                     list.map(|calendar| &calendar.calendar),
                     &colors,
                     list.map_or(email, |calendar| calendar.email.as_str()),
                     now.time_zone(),
-                )
-            })
-            .filter(|event| {
-                event.shown(settings.calendar.show_declined_events)
-                    || (invite.is_some() && event.ical_uid.as_deref() == invite)
-                    || open == Some(event.key.as_str())
+                )?;
+                (event.shown(settings.calendar.show_declined_events)
+                    || matches_invite
+                    || open == Some(event.key.as_str()))
+                .then_some(event)
             })
             .collect()
     }

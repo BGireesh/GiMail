@@ -1502,6 +1502,99 @@ mod tests {
     }
 
     #[test]
+    fn only_the_senders_own_update_replaces_a_conversations_invitation() {
+        let ics = |method: &str, time: &str, guest: &str, extra: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\nUID:evt-42@brightmoor.co\r\nSUMMARY:Design review\r\nDTSTART:20261118T{time}Z\r\nORGANIZER;CN=Alex:mailto:alex@brightmoor.co\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:{guest}\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let (me, original, moved) = ("maya@brightmoor.co", "150000", "180000");
+        // The start of the invitation answered once a second message comes `from`, with `labels`
+        // and `ics`.
+        let answered = |from: &str, labels: &[&str], second: String| {
+            let mut view = ThreadView::new("m1".into(), now(), me.into(), PathBuf::new());
+            let mut later = message("m2", labels);
+            later.from = Some(Contact {
+                name: None,
+                email: from.into(),
+                is_me: from == me,
+            });
+            view.set_detail(Arc::new(ThreadDetail {
+                id: exo_store::ThreadId::new("m1"),
+                subject: "Design review".into(),
+                labels: vec!["INBOX".into()],
+                muted: false,
+                reminder: None,
+                messages: vec![message("m1", &["INBOX"]), later],
+            }));
+            view.set_invite("m1", ics("REQUEST", original, me, "").as_bytes());
+            view.set_invite("m2", second.as_bytes());
+            view.conversation_invite()
+                .map(|invite| invite.start.strftime("%H%M%S").to_string())
+        };
+        let update = || ics("REQUEST", moved, me, "");
+        let inbox = ["INBOX"];
+        assert_eq!(
+            answered("Alex@Brightmoor.co", &inbox, update()).as_deref(),
+            Some(moved),
+            "the organizer's update"
+        );
+        // A forged one copies the UID and the organizer, and only its sender differs.
+        for forger in ["eve@evil.example", "alex@brightmoor.co.evil.example", me] {
+            assert_eq!(
+                answered(forger, &inbox, update()).as_deref(),
+                Some(original),
+                "from {forger}"
+            );
+        }
+        for label in ["SPAM", "TRASH"] {
+            assert_eq!(
+                answered("alex@brightmoor.co", &[label], update()).as_deref(),
+                Some(original),
+                "in {label}"
+            );
+        }
+        // A guest's answer or proposal isn't an invitation.
+        for method in ["REPLY", "COUNTER"] {
+            assert_eq!(
+                answered(
+                    "alex@brightmoor.co",
+                    &inbox,
+                    ics(method, moved, "sam@brightmoor.co", "")
+                )
+                .as_deref(),
+                Some(original),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            answered("eve@evil.example", &inbox, ics("CANCEL", original, me, "")).as_deref(),
+            Some(original),
+            "a forged cancellation"
+        );
+        // One occurrence called off leaves the series to answer. The whole event called off
+        // leaves nothing.
+        let occurrence = "RECURRENCE-ID:20261118T150000Z\r\n";
+        assert_eq!(
+            answered(
+                "alex@brightmoor.co",
+                &inbox,
+                ics("CANCEL", moved, me, occurrence)
+            )
+            .as_deref(),
+            Some(original)
+        );
+        assert_eq!(
+            answered(
+                "alex@brightmoor.co",
+                &inbox,
+                ics("CANCEL", original, me, "")
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn invite_state_tracks_parsed_invites_and_rsvp_keyboard_focus() {
         let mut view = ThreadView::new(
             "t1".into(),
