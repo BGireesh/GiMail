@@ -1156,6 +1156,72 @@ async fn a_forged_invite_with_mismatched_organizer_title_time_or_blank_uid_is_re
     assert_eq!(status, Some("needsAction"));
 }
 
+#[tokio::test]
+async fn adding_an_invite_thats_on_the_calendar_keeps_my_answer() {
+    let harness = Harness::start().await;
+    let wire = GoogleEvent {
+        id: Some("e0event0008".into()),
+        ical_uid: Some("e0event0008@google.com".into()),
+        summary: Some("Offsite".into()),
+        start: Some(friday_at_google(9)),
+        end: Some(friday_at_google(10)),
+        attendees: vec![gmail::calendar::EventAttendee {
+            email: Some(ACCOUNT.into()),
+            response_status: Some("accepted".into()),
+            ..Default::default()
+        }],
+        ..GoogleEvent::default()
+    };
+    harness
+        .gmail
+        .calendar()
+        .insert_event(ACCOUNT, &wire, None)
+        .await
+        .expect("inserts");
+    // The file names no organizer, and the event is mine.
+    let file = Event {
+        ical_uid: Some("e0event0008@google.com".into()),
+        summary: Some("Offsite".into()),
+        start: Some(friday_at(9)),
+        end: Some(friday_at(10)),
+        ..Event::default()
+    };
+    harness
+        .store
+        .queue_calendar_change(
+            1,
+            CalendarChange::RespondToInvite {
+                calendar: ACCOUNT.into(),
+                account: Some(ACCOUNT.into()),
+                invite: file,
+                status: RsvpStatus::NeedsAction,
+                thread: Some("t1".into()),
+                links: None,
+            },
+            None,
+        )
+        .await
+        .expect("queues");
+    let outcomes = flush(&harness).await;
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, CalendarOutcome::Refused { .. })),
+        "{outcomes:?}"
+    );
+    let status = harness
+        .gmail
+        .calendar()
+        .event(ACCOUNT, "e0event0008")
+        .await
+        .expect("still there")
+        .attendees
+        .into_iter()
+        .find(|guest| guest.email.as_deref() == Some(ACCOUNT))
+        .and_then(|guest| guest.response_status);
+    assert_eq!(status.as_deref(), Some("accepted"));
+}
+
 /// Another Google account of the user's, signed in for its calendars (mock-servers gives it a
 /// primary calendar of its own and the holidays calendar).
 const PERSONAL: &str = "maya.lin@example.com";
