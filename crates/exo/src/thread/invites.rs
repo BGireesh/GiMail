@@ -252,27 +252,45 @@ impl ThreadView {
         Some(Submitted::Answer(answered, response))
     }
 
-    /// Sets or clears the calendar's answer to the invite with UID `uid` on its cards, overriding
-    /// the `.ics`'s original answer when `Some` and restoring it when `None`.
-    pub fn show_calendar_answer(&mut self, uid: &str, response: Option<invite::Response>) {
+    /// Sets or clears the calendar's answer on message `id`'s invite card, overriding the `.ics`'s
+    /// original answer when `Some` and restoring it when `None`.
+    pub fn show_calendar_answer(&mut self, id: &str, response: Option<invite::Response>) {
+        if let Some(parsed) = self.invite_state.invites.get_mut(id) {
+            parsed.saved = response;
+        }
+    }
+
+    /// The cards of the invite with UID `uid` go back to the `.ics`'s original answer.
+    pub fn clear_calendar_answer(&mut self, uid: &str) {
         for parsed in self
             .invite_state
             .invites
             .values_mut()
             .filter(|parsed| parsed.uid == uid)
         {
-            parsed.saved = response;
+            parsed.saved = None;
         }
     }
 
     /// The conversation's invitation you can answer: the
-    /// invite of the message whose id is the thread's, else of its first message.
+    /// invite of the message whose id is the thread's, else of its first message. Once the
+    /// organizer has sent it again (at another time, say), it's the newest one.
     pub fn conversation_invite(&self) -> Option<&invite::Invite> {
         let first = self.detail.as_ref()?.messages.first()?;
-        self.invite_state
-            .invites
-            .get(&self.id)
-            .or_else(|| self.invite_state.invites.get(&first.id))
+        let invites = &self.invite_state.invites;
+        let original = invites.get(&self.id).or_else(|| invites.get(&first.id))?;
+        let organizer = |parsed: &invite::Invite| {
+            parsed
+                .organizer
+                .as_ref()
+                .map(|(_, email)| email.trim().to_lowercase())
+        };
+        self.messages()
+            .iter()
+            .rev()
+            .filter_map(|message| invites.get(&message.id))
+            .find(|parsed| parsed.uid == original.uid && organizer(parsed) == organizer(original))
+            .or(Some(original))
             .filter(|parsed| parsed.can_respond(self.invite_me(parsed)))
     }
 
@@ -314,9 +332,13 @@ impl ThreadView {
         self.invite_state.invites.get(id)
     }
 
-    /// The thread's parsed invites.
-    pub fn invites(&self) -> Vec<invite::Invite> {
-        self.invite_state.invites.values().cloned().collect()
+    /// The thread's parsed invites, each with its message's id.
+    pub fn invites(&self) -> Vec<(String, invite::Invite)> {
+        self.invite_state
+            .invites
+            .iter()
+            .map(|(id, parsed)| (id.clone(), parsed.clone()))
+            .collect()
     }
 
     /// The UIDs of the thread's invites.

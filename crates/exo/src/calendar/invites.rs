@@ -245,7 +245,7 @@ impl crate::Mail {
             InviteMatch::Conflict
         ) {
             if let Some(thread) = &mut self.thread {
-                thread.show_calendar_answer(&invite.uid, None);
+                thread.clear_calendar_answer(&invite.uid);
             }
             self.commands
                 .toast(Toast::new("RSVP not saved because event has changed."));
@@ -291,7 +291,9 @@ impl crate::Mail {
     }
 
     /// The open thread's invite cards show my answer as given here since it opened, else as the
-    /// calendar has it (or `None` to fall back to the `.ics`'s original answer).
+    /// calendar the answer goes to has it, else the `.ics`'s original one. A card whose event the
+    /// calendar has with other details (an earlier time, or a forgery with its UID) shows the
+    /// `.ics`'s own, whatever the other cards with its UID were answered.
     pub(super) fn calendar_read_answers(&mut self) {
         let Some(thread) = &self.thread else {
             self.calendar.answers = (String::new(), BTreeMap::new());
@@ -305,20 +307,19 @@ impl crate::Mail {
             return;
         }
         let data = self.account.calendar().data();
-        for invite in invites {
-            let uid = invite.uid.clone();
-            let api_invite = invite_event(&invite);
-            let calendar = || {
-                let InviteMatch::Matched(stored) = match_invite(&data.events, None, &api_invite)
-                else {
-                    return None;
-                };
-                let me = self.calendar_account(&stored.calendar_id);
-                stored.event.my_rsvp(&me).map(Response::from_store)
+        for (message, invite) in invites {
+            let (target, _) = self.calendar_invite_target(&invite);
+            let given = self.calendar.answers.1.get(&invite.uid).copied();
+            let answer = match match_invite(&data.events, Some(&target), &invite_event(&invite)) {
+                InviteMatch::Matched(stored) => given.or_else(|| {
+                    let me = self.calendar_account(&stored.calendar_id);
+                    stored.event.my_rsvp(&me).map(Response::from_store)
+                }),
+                InviteMatch::Absent => given,
+                InviteMatch::Conflict => None,
             };
-            let answer = self.calendar.answers.1.get(&uid).copied().or_else(calendar);
             if let Some(thread) = &mut self.thread {
-                thread.show_calendar_answer(&uid, answer);
+                thread.show_calendar_answer(&message, answer);
             }
         }
     }

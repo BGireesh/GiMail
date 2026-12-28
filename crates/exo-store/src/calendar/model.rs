@@ -883,7 +883,9 @@ impl CalendarEvent {
     /// An invitation names its target by `ical_uid`, which any sender can copy into a forged
     /// `.ics`. Requiring matching `ical_uid`, `organizer`, `summary`, and (for non-recurring
     /// events) `start`/`end` ensures an invitation only binds to an event whose identity matches
-    /// across server RSVPs, optimistic cache updates, and UI status reads.
+    /// across server RSVPs, optimistic cache updates, and UI status reads. An invitation that
+    /// names no organizer matches only an event with none or that's mine, which is what adding
+    /// such a file to the calendar makes.
     #[must_use]
     pub fn invites_to(&self, event: &Self) -> bool {
         fn organizer(ev: &CalendarEvent) -> Option<&str> {
@@ -897,9 +899,12 @@ impl CalendarEvent {
             .trimmed_uid()
             .zip(event.trimmed_uid())
             .is_some_and(|(a, b)| a == b);
-        let same_organizer = organizer(self)
-            .zip(organizer(event))
-            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        let same_organizer = match (organizer(self), organizer(event)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            (None, Some(_)) => event.organizer.as_ref().is_some_and(|who| who.is_self),
+            (Some(_), None) => false,
+        };
         let same_summary = self.summary.as_deref().map(str::trim).unwrap_or_default()
             == event.summary.as_deref().map(str::trim).unwrap_or_default();
         let same_when = event.is_recurring()
