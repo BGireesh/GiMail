@@ -422,6 +422,11 @@ impl CalendarChange {
                     }
                 }
             }
+            // `Add To Calendar` of an event that's there already keeps the answer it has.
+            Self::RespondToInvite {
+                status: RsvpStatus::NeedsAction,
+                ..
+            } => {}
             Self::RespondToInvite {
                 calendar,
                 account,
