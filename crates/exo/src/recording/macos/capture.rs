@@ -1220,7 +1220,7 @@ impl Session {
         // A chosen display that's gone (unplugged, say) gives way to the main one.
         let display = start
             .display
-            .and_then(&has)
+            .and_then(has)
             // SAFETY: takes no arguments and only reads the display list.
             .or_else(|| has(unsafe { CGMainDisplayID() }))
             .or(displays.first());
