@@ -1164,6 +1164,28 @@ mod tests {
             }
             .invites_to(&matching)
         );
+        // Unless the event is on nobody's name or mine, as one added from such a file is.
+        let unorganized = CalendarEvent {
+            organizer: None,
+            ..invite.clone()
+        };
+        let mine = CalendarEvent {
+            organizer: Some(EventPerson {
+                is_self: true,
+                ..person("me@example.com")
+            }),
+            ..matching.clone()
+        };
+        assert!(unorganized.invites_to(&unorganized));
+        assert!(unorganized.invites_to(&mine));
+        assert!(!invite.invites_to(&mine), "it names another organizer");
+        assert!(
+            !unorganized.invites_to(&CalendarEvent {
+                start: Some(EventTime::timed(later, None)),
+                ..mine
+            }),
+            "at another time"
+        );
         let blank_uid = CalendarEvent {
             ical_uid: Some("   ".into()),
             ..invite.clone()

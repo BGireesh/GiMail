@@ -309,6 +309,11 @@ impl ThreadView {
             .map(|(id, _)| id.as_str())
     }
 
+    /// Message `id`'s parsed invite.
+    pub fn message_invite(&self, id: &str) -> Option<&invite::Invite> {
+        self.invite_state.invites.get(id)
+    }
+
     /// The thread's parsed invites.
     pub fn invites(&self) -> Vec<invite::Invite> {
         self.invite_state.invites.values().cloned().collect()

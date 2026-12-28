@@ -1214,6 +1214,16 @@ fn unknown_senders_invite(uid: &str) -> gmail::mime::Email {
 
 /// Delivers `email` to the inbox, syncs and opens it.
 fn deliver_and_open(app: &mut Fixture, email: &gmail::mime::Email) {
+    deliver(app, email);
+    while app.cursor() != email.subject {
+        app.key(Key::K);
+    }
+    app.key(Key::Enter);
+    app.settle();
+}
+
+/// Delivers `email` to the inbox and syncs.
+fn deliver(app: &mut Fixture, email: &gmail::mime::Email) {
     let delivery = serde_json::json!({ "raw": gmail::wire::encode_base64url(&email.to_rfc822()), "labelIds": ["INBOX", "UNREAD"] });
     let url = app.mock_url().join("__mock/deliver").expect("a URL");
     app.block_on(async {
@@ -1226,11 +1236,6 @@ fn deliver_and_open(app: &mut Fixture, email: &gmail::mime::Email) {
     })
     .expect("delivered");
     app.sync();
-    while app.cursor() != email.subject {
-        app.key(Key::K);
-    }
-    app.key(Key::Enter);
-    app.settle();
 }
 
 /// Answers the open invite with its card's first button (Yes) and runs frames until an alert
@@ -1346,6 +1351,99 @@ fn an_answer_only_the_organizer_may_give_asks_to_mark_the_sender_known() {
         .alert()
         .map(|(title, text)| (title.to_owned(), text.to_owned()));
     assert_eq!(alert, Some(("Sorry!".to_owned(), "Your RSVP cannot be saved because Google thinks you might not know the sender. Go to Google Calendar to mark them as safe, then retry RSVPing.".to_owned())));
+}
+
+/// Theo's invitation to a review on Friday Nov 20 at `hour` UTC, with event `uid`, in the
+/// conversation of the message `replying_to` if there's one.
+fn review_invite(uid: &str, hour: u8, replying_to: Option<&str>) -> gmail::mime::Email {
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nDTSTART:20261120T{hour}0000Z\r\nDTEND:20261120T{hour}3000Z\r\nUID:{uid}\r\nSUMMARY:Lease review\r\nORGANIZER;CN=Theo Park:mailto:theo@juniperpartners.vc\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:maya@brightmoor.co\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    gmail::mime::Email {
+        from: Some(gmail::mime::Mailbox::new(
+            "Theo Park",
+            "theo@juniperpartners.vc",
+        )),
+        to: vec![gmail::mime::Mailbox::address("maya@brightmoor.co")],
+        subject: "Lease review".into(),
+        text: Some("Please come.".into()),
+        attachments: vec![gmail::mime::Attachment {
+            filename: "invite.ics".into(),
+            content_type: "text/calendar; method=REQUEST".into(),
+            data: ics.into_bytes(),
+            content_id: None,
+        }],
+        message_id: Some(format!("review-{hour}@juniperpartners.vc")),
+        in_reply_to: replying_to.map(str::to_owned),
+        references: replying_to.map(str::to_owned).into_iter().collect(),
+        ..gmail::mime::Email::default()
+    }
+}
+
+#[test]
+fn a_rescheduled_invite_is_answered_from_the_palette_and_only_its_card_shows_it() {
+    let mut app = start("calendar-invite-rescheduled");
+    let gmail = app.gmail();
+    let at = |time: &str| {
+        Some(gmail::calendar::EventDateTime {
+            date_time: Some(format!("2026-11-20T{time}:00Z")),
+            ..Default::default()
+        })
+    };
+    // The calendar has the review at its new time.
+    let review = gmail::calendar::Event {
+        summary: Some("Lease review".into()),
+        start: at("18:00"),
+        end: at("18:30"),
+        organizer: Some(gmail::calendar::EventPerson {
+            email: Some("theo@juniperpartners.vc".into()),
+            ..Default::default()
+        }),
+        attendees: vec![gmail::calendar::EventAttendee {
+            email: Some("maya@brightmoor.co".into()),
+            response_status: Some("needsAction".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let made = app
+        .block_on(
+            gmail
+                .calendar()
+                .insert_event("maya@brightmoor.co", &review, None)
+                .into_future(),
+        )
+        .expect("inserts");
+    let (id, uid) = (made.id.expect("an id"), made.ical_uid.expect("a UID"));
+    let first = review_invite(&uid, 16, None);
+    let update = review_invite(&uid, 18, first.message_id.as_deref());
+    deliver(&mut app, &first);
+    deliver_and_open(&mut app, &update);
+    app.wait(1.0);
+    let answers = |app: &Fixture| app.mail().invite_answers();
+    assert_eq!(answers(&app), ["needsAction", "needsAction"]);
+
+    palette(&mut app, "RSVP Yes");
+    app.settle();
+    app.wait(1.0);
+    let status = app
+        .block_on(
+            gmail
+                .calendar()
+                .event("maya@brightmoor.co", &id)
+                .into_future(),
+        )
+        .expect("the event")
+        .attendees
+        .into_iter()
+        .find(|guest| guest.email.as_deref() == Some("maya@brightmoor.co"))
+        .and_then(|guest| guest.response_status);
+    assert_eq!(status.as_deref(), Some("accepted"));
+    assert_eq!(
+        answers(&app),
+        ["needsAction", "accepted"],
+        "the old time's card doesn't say it was answered"
+    );
 }
 
 #[test]

@@ -386,6 +386,20 @@ impl crate::Mail {
             .map(Response::status)
     }
 
+    /// My answer on each of the open conversation's invite cards, oldest first (for tests).
+    pub fn invite_answers(&self) -> Vec<&'static str> {
+        let Some(thread) = &self.thread else {
+            return Vec::new();
+        };
+        thread
+            .messages()
+            .iter()
+            .filter_map(|message| thread.message_invite(&message.id))
+            .filter_map(|invite| invite.answer_of(&self.calendar_invite_account(invite)))
+            .map(Response::status)
+            .collect()
+    }
+
     /// `email`'s calendar as the cache of colleagues' calendars holds it, if it does (for tests).
     pub fn calendar_cached(&self, email: &str) -> Option<exo_store::CachedGuest> {
         self.account.calendar_cached(email)
